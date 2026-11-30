@@ -1,10 +1,12 @@
 import { env } from 'cloudflare:workers';
+import { newId } from '@knoqra/core';
 import { call, callEvent, ledgerEntry, timelineEvent, withTenant } from '@knoqra/db';
 import { and, eq, inArray } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import { findSweepOrgs, SWEPT_SIGNAL, sweepStaleCalls } from '../src/events/stale-calls';
 import worker from '../src/index';
+import { ensureWallet } from '../src/services/ledger';
 import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
 
 /*
@@ -163,6 +165,49 @@ describe('stale-call sweep', () => {
     expect(settlements).toHaveLength(1);
     expect(settlements[0]).toMatchObject({ kind: 'capture', balanceDeltaMicros: -100_000 });
     expect(await lockHolder(u.userId)).toBeNull();
+  });
+
+  it('charges nothing for an inbound call answered at the provider that the wallet refused', async () => {
+    // The provider answered it, the wallet could not hold its first block, so it holds no minutes
+    // and carries a cut-off. Its events then stopped, so only the sweep ends it.
+    const u = await newUser('sweep-refused');
+    await withAppDb((db) =>
+      withTenant(db, u.orgId, (tx) => ensureWallet(tx, u.orgId, { starterCredit: true })),
+    );
+    const now = new Date();
+    const fiveHoursAgo = new Date(now.getTime() - 5 * HOUR);
+    const callId = newId('cl');
+    await withAdminDb((db) =>
+      db.insert(call).values({
+        id: callId,
+        organizationId: u.orgId,
+        userId: u.userId,
+        direction: 'inbound',
+        state: 'connected',
+        fromE164: '+12025550125',
+        toE164: '+12025550126',
+        provider: 'fake',
+        clientState: crypto.randomUUID().replaceAll('-', ''),
+        answeredAt: fiveHoursAgo,
+        updatedAt: fiveHoursAgo,
+        cutoffReason: 'insufficient_funds',
+        cutoffAt: fiveHoursAgo,
+      }),
+    );
+
+    expect(await sweepStaleCalls(workerEnv, { now, orgIds: [u.orgId] })).toEqual({
+      swept: 1,
+      failed: 0,
+      metered: 0,
+    });
+
+    // It had no paid minutes, so it is billed none, as the meter's own cut-off would bill it.
+    expect(await callRow(callId)).toMatchObject({
+      state: 'failed',
+      billableSeconds: 0,
+      costMicros: 0,
+    });
+    expect(await settlementsOf(u.orgId, callId)).toEqual([]);
   });
 
   it('leaves fresh calls alone: a new pre-connect call and a connected call idle for 1 hour', async () => {

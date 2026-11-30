@@ -13,6 +13,7 @@ import {
   type Message,
   type MessageProvider,
   message,
+  messageAttachment,
   messageStatusEvent,
   type Tx,
   timelineEvent,
@@ -20,6 +21,7 @@ import {
 import type { MessageFailure } from '@knoqra/providers';
 import { and, desc, eq, inArray, isNull, notExists, sql } from 'drizzle-orm';
 import { findContact } from '../lib/contact-access';
+import type { IncludedUsage } from '../lib/included-usage';
 import { latestPermissionEvents } from '../lib/permissions';
 import { settleMessageCost } from './cost';
 
@@ -172,6 +174,8 @@ export async function insertMessage(tx: Tx, input: InsertMessageInput): Promise<
 
 export interface ApplyReceiptInput {
   orgId: string;
+  /** The edition's included texts, whose holds a receipt may close (none in the core). */
+  included: IncludedUsage;
   providerMessageId: string;
   provider: string;
   incoming: MessageStatus;
@@ -197,16 +201,25 @@ interface StatusUpdate {
  * open hold: the earlier non-final `sent` applied the status but settled nothing. The capture key
  * makes a repeat a no-op, and a message that moved on (delivered, read, failed) is left alone.
  */
-async function captureFinalSent(tx: Tx, current: MessageRow, input: StatusUpdate): Promise<void> {
+async function captureFinalSent(
+  tx: Tx,
+  current: MessageRow,
+  input: StatusUpdate,
+  included: IncludedUsage,
+): Promise<void> {
   if (input.incoming !== 'sent' || input.final !== true || current.status !== 'sent') return;
-  await settleMessageCost(tx, {
-    orgId: current.organizationId,
-    messageId: current.id,
-    channel: current.channel,
-    direction: current.direction,
-    status: 'sent',
-    final: true,
-  });
+  await settleMessageCost(
+    tx,
+    {
+      orgId: current.organizationId,
+      messageId: current.id,
+      channel: current.channel,
+      direction: current.direction,
+      status: 'sent',
+      final: true,
+    },
+    included,
+  );
 }
 
 /**
@@ -222,6 +235,7 @@ async function applyStatus(
   tx: Tx,
   current: MessageRow,
   input: StatusUpdate,
+  included: IncludedUsage,
 ): Promise<'applied' | 'ignored'> {
   const next = nextStatus(current.status, input.incoming);
   await tx.insert(messageStatusEvent).values({
@@ -234,7 +248,7 @@ async function applyStatus(
     errorCode: input.error?.code ?? null,
   });
   if (!next.changed) {
-    await captureFinalSent(tx, current, input);
+    await captureFinalSent(tx, current, input, included);
     return 'ignored';
   }
 
@@ -270,14 +284,18 @@ async function applyStatus(
       occurredAt: input.occurredAt,
     });
   }
-  await settleMessageCost(tx, {
-    orgId: current.organizationId,
-    messageId: current.id,
-    channel: current.channel,
-    direction: current.direction,
-    status: next.status,
-    final: input.final === true && next.status === 'sent',
-  });
+  await settleMessageCost(
+    tx,
+    {
+      orgId: current.organizationId,
+      messageId: current.id,
+      channel: current.channel,
+      direction: current.direction,
+      status: next.status,
+      final: input.final === true && next.status === 'sent',
+    },
+    included,
+  );
   return 'applied';
 }
 
@@ -298,7 +316,7 @@ export async function applyReceipt(
     .limit(1)
     .for('update');
   if (!current) return 'unknown_message';
-  return applyStatus(tx, current, input);
+  return applyStatus(tx, current, input, input.included);
 }
 
 export const PROVIDER_ERROR = {
@@ -392,6 +410,7 @@ export async function recordProviderResult(
   tx: Tx,
   messageId: string,
   result: ProviderSendResult,
+  included: IncludedUsage,
 ): Promise<void> {
   if (result.ok) {
     await tx
@@ -409,12 +428,12 @@ export async function recordProviderResult(
   const error = result.failure
     ? { code: result.failure.code, message: result.failure.message }
     : PROVIDER_ERROR;
-  const outcome = await applyStatus(tx, current, {
-    incoming: 'failed',
-    occurredAt: new Date(),
-    rawEventId: null,
-    error,
-  });
+  const outcome = await applyStatus(
+    tx,
+    current,
+    { incoming: 'failed', occurredAt: new Date(), rawEventId: null, error },
+    included,
+  );
   // Only the write that moved the message records the opt-out: a repeat must not append it again.
   if (outcome === 'applied' && result.failure?.code === 'opted_out') {
     await recordReportedOptOut(tx, current);
@@ -433,14 +452,21 @@ async function reassignConversation(tx: Tx, source: ConversationRow, targetId: s
 /**
  * Both contacts hold a thread on the channel: the source's messages move into the target's thread,
  * whose summary is recomputed from its messages (latest by (occurred_at, id) for the preview,
- * direction and status; newest inbound for the window); unread counts add up. The emptied source
- * thread is deleted. Message ids do not change, so delivery history keeps pointing at them.
+ * direction and status; newest inbound for the window); unread counts add up. The source's files
+ * move too: sent and received ones with their messages, and unsent uploads, which must stay rows so
+ * they keep counting toward the workspace's cap and the draft sweep can still remove their stored
+ * files. The emptied source thread is deleted. Message and file ids do not change, so delivery
+ * history and storage keys keep pointing at them.
  */
 async function foldConversation(tx: Tx, source: ConversationRow, kept: ConversationRow) {
   await tx
     .update(message)
     .set({ conversationId: kept.id, contactId: kept.contactId })
     .where(eq(message.conversationId, source.id));
+  await tx
+    .update(messageAttachment)
+    .set({ conversationId: kept.id })
+    .where(eq(messageAttachment.conversationId, source.id));
   const [latest] = await tx
     .select({ body: message.body, direction: message.direction, status: message.status })
     .from(message)
@@ -467,7 +493,8 @@ async function foldConversation(tx: Tx, source: ConversationRow, kept: Conversat
         : {}),
     })
     .where(eq(conversation.id, kept.id));
-  // message → conversation cascades on delete: only an emptied thread may go.
+  // message → conversation and message_attachment → conversation cascade on delete: only an
+  // emptied thread may go. A cascaded attachment row would leave its stored file behind for good.
   const deleted = await tx
     .delete(conversation)
     .where(
@@ -476,10 +503,16 @@ async function foldConversation(tx: Tx, source: ConversationRow, kept: Conversat
         notExists(
           tx.select({ one: sql`1` }).from(message).where(eq(message.conversationId, source.id)),
         ),
+        notExists(
+          tx
+            .select({ one: sql`1` })
+            .from(messageAttachment)
+            .where(eq(messageAttachment.conversationId, source.id)),
+        ),
       ),
     )
     .returning({ id: conversation.id });
-  if (deleted.length !== 1) throw new Error('folded conversation still holds messages');
+  if (deleted.length !== 1) throw new Error('folded conversation still holds messages or files');
 }
 
 /** Conversation ids a merge touched: re-pointed whole (`moved`) or folded into a target thread. */

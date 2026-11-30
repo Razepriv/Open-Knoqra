@@ -54,6 +54,15 @@ export const SetupSchema = z
     dismissedAt: z.iso.datetime().nullable(),
     completedAt: z.iso.datetime().nullable(),
     checks: z.array(SetupCheckSchema),
+    credentialSource: z
+      .enum(['own', 'managed'])
+      .nullable()
+      .openapi({
+        description:
+          "Whose provider account the stored connection is on: the workspace's `own`, or `managed` " +
+          'when the edition provisioned it with the numbers it provides (its key and account are not ' +
+          "the workspace's to manage). Null when no connection is stored.",
+      }),
   })
   .openapi('Setup');
 export type SetupJson = z.infer<typeof SetupSchema>;

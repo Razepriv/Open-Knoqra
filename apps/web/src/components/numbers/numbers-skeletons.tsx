@@ -37,12 +37,12 @@ export function CapabilityTilesSkeleton() {
   );
 }
 
-/** The rows' footprint, used while the checks load. */
-export function SetupChecksSkeleton() {
+/** The rows' footprint, used while the checks load: six, or five without the credential check. */
+export function SetupChecksSkeleton({ rows = 6 }: { rows?: number }) {
   return (
     <Panel className="flex flex-col gap-4 p-5 sm:p-6">
       <Skeleton lines={1} widths={[30]} height={22} label="Loading setup checks heading" />
-      {['one', 'two', 'three', 'four', 'five', 'six'].map((id) => (
+      {['one', 'two', 'three', 'four', 'five', 'six'].slice(0, rows).map((id) => (
         <div
           key={id}
           className={`${CHECK_ROW_HEIGHT} flex items-center gap-4 rounded-[20px] bg-[color:var(--cell)] p-4`}

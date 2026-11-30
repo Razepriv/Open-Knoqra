@@ -8,7 +8,7 @@ import { type CallRow, call, callRoute, createDb, type Database, withTenant } fr
 import type { NormalizedCallEvent } from '@knoqra/providers';
 import { and, gt, inArray, lt, notInArray, or, sql } from 'drizzle-orm';
 import { connectionString, type Env } from '../env';
-import { paidMinutesOf } from '../lib/call-json';
+import { meteredMinutesOf } from '../lib/call-json';
 import { logger } from '../lib/logger';
 import { type CallBilling, callBillingOf } from '../lib/pricing';
 import { reportError } from '../observability/report';
@@ -90,11 +90,15 @@ async function staleCallIds(db: Database, orgId: string, now: Date): Promise<str
   });
 }
 
-/** Billing (R29): answered_at to the sweep time, capped at the minutes the call's holds cover. */
+/**
+ * Billing (R29): answered_at to the sweep time, capped at the minutes the call's holds cover. A
+ * call that holds nothing and was cut off (an inbound call answered at the provider whose first
+ * block the wallet refused) is capped at 0, as the meter's own cut-off bills it.
+ */
 function sweptSeconds(row: CallRow, now: Date): number | null {
   if (row.answeredAt === null) return null;
   const elapsed = Math.ceil((now.getTime() - row.answeredAt.getTime()) / 1000);
-  const paid = paidMinutesOf(row) ?? CALL_RESERVE_MINUTES;
+  const paid = meteredMinutesOf(row) ?? CALL_RESERVE_MINUTES;
   return Math.min(Math.max(0, elapsed), paid * 60);
 }
 

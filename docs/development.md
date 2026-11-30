@@ -290,12 +290,14 @@ select id, provider, event_type, status, park_reason, attempts, received_at
 
 `attempts` counts the deliveries that worked on the row. Bodies stay in the `body` column, so query them only on a database you own: they contain phone numbers. Connect as the owner role (`MIGRATION_DATABASE_URL`); `provider_event_raw` is a system table, not under row-level security.
 
+A row belongs to a workspace (`organization_id`) when it came through that workspace's own webhook URL, or once the consumer applied it there. Closing the workspace deletes its rows. A row that reaches no workspace (ignored, parked, dead-lettered, or never consumed) keeps no `organization_id`, and the daily `raw-event-purge` job deletes it 7 days after it arrived, well past any provider's redelivery window.
+
 | Status | Meaning | What to do |
 | --- | --- | --- |
 | `parked`, `unknown_call` | No call or number route matched. Normal for `outbound-answered`, or for an inbound number nobody owns | Usually nothing |
 | `parked`, `call_id_mismatch` | The call is already bound to a different provider call id | Investigate: this should not happen |
 | `parked`, `no_owner` | A new inbound call for an organization with no owner | Fix the membership |
-| `dead_lettered` | The consumer failed five times and the dead-letter consumer gave up | Read the `queue.process_failed` log lines for the id and fix the cause. Do not wait for the provider: it got a 200 at ingest and will not redeliver. To replay, set the row back to `status = 'pending'` and send `{ "rawEventId": "<id>" }` to the provider-events queue with a one-off script (anything with the `PROVIDER_EVENTS` binding). A built-in replay command is a follow-up |
+| `dead_lettered` | The consumer failed five times and the dead-letter consumer gave up | Read the `queue.process_failed` log lines for the id and fix the cause. Do not wait for the provider: it got a 200 at ingest and will not redeliver. To replay, set the row back to `status = 'pending'` and send `{ "rawEventId": "<id>" }` to the provider-events queue with a one-off script (anything with the `PROVIDER_EVENTS` binding), within 7 days of `received_at` when it has no `organization_id` (the purge deletes it after that). A built-in replay command is a follow-up |
 | `ignored` | The event carries nothing to apply | Nothing |
 
 A `parked` row is claimed again if the provider redelivers the same event.

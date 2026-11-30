@@ -8,9 +8,12 @@ import {
 } from '@knoqra/db';
 import { desc, max } from 'drizzle-orm';
 import type { Env } from '../env';
-import { loadConnection, selectVoiceProvider } from '../lib/voice-provider';
+import { connectionRefused, loadConnection, selectVoiceProvider } from '../lib/voice-provider';
 
-type FactsEnv = Pick<Env, 'PROVIDER' | 'APP_ENV' | 'FAKE_WEBHOOK_SECRET' | 'TELNYX_PUBLIC_KEY'>;
+type FactsEnv = Pick<
+  Env,
+  'PROVIDER' | 'APP_ENV' | 'FAKE_WEBHOOK_SECRET' | 'TELNYX_PUBLIC_KEY' | 'EXTENSIONS'
+>;
 
 // Worst to best, so a higher index is the better state.
 const TEN_DLC_RANK: readonly TenDlcState[] = [
@@ -40,7 +43,9 @@ const isAssigned = (row: PhoneNumberRow) => row.assignedUse !== 'unassigned';
  */
 export async function gatherSetupFacts(tx: Tx, env: FactsEnv): Promise<SetupFacts> {
   const connection = await loadConnection(tx);
-  const choice = selectVoiceProvider(env, connection);
+  // A connection the edition refuses places no call and sends nothing: paused, not connected.
+  const paused = connection !== null && (await connectionRefused(tx, env, connection));
+  const choice = paused ? ({ kind: 'none' } as const) : selectVoiceProvider(env, connection);
   const [snapshot] = await tx
     .select({ status: providerBalanceSnapshot.status })
     .from(providerBalanceSnapshot)
@@ -58,6 +63,7 @@ export async function gatherSetupFacts(tx: Tx, env: FactsEnv): Promise<SetupFact
   return {
     provider: choice.kind,
     credentialStored: connection !== null,
+    credentialPaused: paused,
     lastPoll: snapshot?.status ?? null,
     numbersSynced: numbers.length,
     assignedForCalls: active.some(usesCalls),

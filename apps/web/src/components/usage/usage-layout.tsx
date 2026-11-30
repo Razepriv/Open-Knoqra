@@ -1,5 +1,6 @@
 import { Panel, Skeleton } from '@knoqra/ui';
 import type { ReactNode } from 'react';
+import { editionProvidesNumbers } from '../../lib/setup-steps';
 import { USAGE_CHANNELS } from '../../lib/usage-channels';
 
 /**
@@ -152,7 +153,12 @@ export function PanelHeading({ title, aside }: { title: string; aside?: ReactNod
 // --- Row skeletons of the real panels ---------------------------------------------------------
 
 /** The same grid, cell sizes and gaps as the loaded cards, so nothing shifts when they arrive. */
+/**
+ * The balance row's outline: the wallet and the provider balance, or the wallet alone where the
+ * edition provides numbers (its workspaces mostly have no provider account of their own).
+ */
 export function BalanceCardsSkeleton() {
+  const walletOnly = editionProvidesNumbers();
   const figure = (extra?: boolean) => (
     <div className={`${cellSurface} flex min-w-0 flex-col ${extra ? 'gap-3' : 'gap-2'}`}>
       <Slot height={11} width="50%" label="Loading balance" />
@@ -161,7 +167,12 @@ export function BalanceCardsSkeleton() {
     </div>
   );
   return (
-    <div className="grid grid-cols-1 gap-4 lg:grid-cols-[3fr_2fr]" aria-busy="true">
+    <div
+      className={
+        walletOnly ? 'grid grid-cols-1 gap-4' : 'grid grid-cols-1 gap-4 lg:grid-cols-[3fr_2fr]'
+      }
+      aria-busy="true"
+    >
       <Panel className="flex flex-col gap-4 p-5 sm:p-6">
         <Slot height={22} width={120} label="Loading wallet" />
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -170,10 +181,12 @@ export function BalanceCardsSkeleton() {
           {figure()}
         </div>
       </Panel>
-      <Panel className="flex flex-col gap-4 p-5 sm:p-6">
-        <Slot height={22} width={160} label="Loading provider balance" />
-        {figure(true)}
-      </Panel>
+      {walletOnly ? null : (
+        <Panel className="flex flex-col gap-4 p-5 sm:p-6">
+          <Slot height={22} width={160} label="Loading provider balance" />
+          {figure(true)}
+        </Panel>
+      )}
     </div>
   );
 }

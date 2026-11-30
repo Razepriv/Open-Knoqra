@@ -11,21 +11,40 @@ import {
 } from '../account/delete-account';
 import { runBackgroundTask } from '../lib/auth-context';
 import type { AppEnv } from '../lib/context';
+import { emailSenderFor, reachesInbox } from '../lib/email';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { logger } from '../lib/logger';
 import { loadPrefs, Prefs } from '../lib/prefs';
-import { safeText } from '../lib/schemas';
+import { closeUserSockets } from '../lib/realtime';
+import { DisplayName } from '../lib/schemas';
 import { insertUserAudit } from '../lib/user-audit';
 
 const Me = z
   .object({
-    user: z.object({ id: z.string(), name: z.string(), email: z.string() }),
+    user: z.object({
+      id: z.string(),
+      name: z.string(),
+      email: z.string(),
+      emailConfirmationNeeded: z.boolean().openapi({
+        description:
+          'True while the email address is not confirmed and this deployment can mail a link to confirm it (two-factor sign-in waits for it). The Desk then offers a fresh link. False once it is confirmed, and where mail does not reach inboxes.',
+      }),
+    }),
     organization: z.object({ id: z.string(), name: z.string(), role: z.string() }),
     prefs: Prefs,
   })
   .openapi('Me');
 
-const UpdateProfile = z.object({ name: safeText({ min: 1, max: 120 }) }).openapi('UpdateProfile');
+const UpdateProfile = z.object({ name: DisplayName }).openapi('UpdateProfile');
+
+/**
+ * Whether the Desk should offer a link to confirm the address: it is not confirmed, and mail from
+ * this deployment reaches inboxes. Where it does not (local development, or a self-hosted
+ * deployment without Resend) nobody could open the link, and two-factor does not wait for it.
+ */
+function emailConfirmationNeeded(env: AppEnv['Bindings'], emailVerified: boolean): boolean {
+  return !emailVerified && reachesInbox(emailSenderFor(env));
+}
 
 const route = createRoute({
   method: 'get',
@@ -100,11 +119,16 @@ export const me = new OpenAPIHono<AppEnv>()
       .limit(1);
     // The membership was just verified, and member.organization_id cascades on delete.
     if (!org) return fail(c, 409, 'no_active_org', 'Select an organization you belong to.');
-    const { id, name, email } = session.user;
+    const { id, name, email, emailVerified } = session.user;
     const prefs = await loadPrefs(c.var.db, id);
+    const confirm = emailConfirmationNeeded(c.env, emailVerified);
     return ok(
       c,
-      { user: { id, name, email }, organization: { ...org, role: tenant.role }, prefs },
+      {
+        user: { id, name, email, emailConfirmationNeeded: confirm },
+        organization: { ...org, role: tenant.role },
+        prefs,
+      },
       200,
     );
   })
@@ -117,7 +141,12 @@ export const me = new OpenAPIHono<AppEnv>()
         .update(user)
         .set({ name, updatedAt: new Date() })
         .where(eq(user.id, tenant.userId))
-        .returning({ id: user.id, name: user.name, email: user.email });
+        .returning({
+          id: user.id,
+          name: user.name,
+          email: user.email,
+          emailVerified: user.emailVerified,
+        });
       await insertUserAudit(tx, tenant, 'user.profile.update', ['name']);
       return rows;
     });
@@ -129,7 +158,19 @@ export const me = new OpenAPIHono<AppEnv>()
       .limit(1);
     if (!org) return fail(c, 409, 'no_active_org', 'Select an organization you belong to.');
     const prefs = await loadPrefs(db, tenant.userId);
-    return ok(c, { user: updated, organization: { ...org, role: tenant.role }, prefs }, 200);
+    const { emailVerified, ...profile } = updated;
+    return ok(
+      c,
+      {
+        user: {
+          ...profile,
+          emailConfirmationNeeded: emailConfirmationNeeded(c.env, emailVerified),
+        },
+        organization: { ...org, role: tenant.role },
+        prefs,
+      },
+      200,
+    );
   })
   .openapi(deleteRoute, async (c) => {
     const { db, auth, session } = c.var;
@@ -164,6 +205,9 @@ export const me = new OpenAPIHono<AppEnv>()
     }
     const newsletter = await newsletterLeaveFor(db, session.user);
     await deleteAccount(db, extensions, userId, plan, keepProviderAccess);
+    // The user row took every session with it (cascade), which Better Auth's session hook never
+    // sees: close the user's realtime sockets in each workspace they were in.
+    await closeUserSockets(c.env, [...plan.close, ...plan.leave], userId, Date.now());
     runBackgroundTask(afterAccountDeleted(c.env, plan.close, newsletter), (p) => {
       c.executionCtx.waitUntil(p);
     });

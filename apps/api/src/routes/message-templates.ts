@@ -8,8 +8,13 @@ import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { canManage } from '../lib/roles';
 import { safeText } from '../lib/schemas';
 import { auditMessagingAlone, insertMessagingAudit } from '../messaging/audit';
-import { META_FIELDS_REQUIRED } from '../messaging/send';
+import { META_FIELDS_REQUIRED, needsSendFields } from '../messaging/send';
 import { senderFor } from '../messaging/senders';
+import {
+  syncWhatsAppTemplates,
+  TEMPLATE_MANUAL_SYNC_MS,
+  templateAccountOf,
+} from '../messaging/whatsapp-templates';
 
 const TEMPLATE_ID_PATTERN = /^mt_[0-9a-f]{32}$/;
 const UNIQUE_VIOLATION = '23505';
@@ -26,11 +31,30 @@ const TemplateSchema = z
     channel: z.enum(MESSAGING_CHANNELS),
     body: z.string(),
     placeholders: z.array(z.string()),
-    approvalStatus: z.enum(['pending', 'approved', 'rejected']),
+    /**
+     * `paused` and `disabled` are Meta's quality holds on a live WhatsApp template; neither can be
+     * sent. A live WhatsApp template's status is read from Meta by the template sync.
+     */
+    approvalStatus: z.enum(['pending', 'approved', 'rejected', 'paused', 'disabled']),
     archivedAt: z.iso.datetime().nullable(),
     createdAt: z.iso.datetime(),
     whatsappTemplateName: z.string().nullable(),
     whatsappLanguage: z.string().nullable(),
+    /** Meta's category (`marketing`, `utility`, `authentication`), once read. */
+    whatsappCategory: z.string().nullable(),
+    /** Meta's own status as last read, or `NOT_FOUND` when the WhatsApp account has no such template. */
+    whatsappStatus: z.string().nullable(),
+    /** Meta's reason for a rejection, when it gave one. */
+    whatsappRejectionReason: z.string().nullable(),
+    /** Meta's quality rating for the template (GREEN, YELLOW, RED, UNKNOWN). */
+    whatsappQuality: z.string().nullable(),
+    /** When Meta's status was last read. */
+    whatsappSyncedAt: z.iso.datetime().nullable(),
+    /**
+     * True for a WhatsApp template read from Meta whose blanks KNOQRA can't fill in yet (numbered
+     * blanks, or a header or button with one): it can't be sent from KNOQRA for now.
+     */
+    needsFields: z.boolean(),
   })
   .openapi('MessageTemplate');
 type TemplateJson = z.infer<typeof TemplateSchema>;
@@ -128,9 +152,38 @@ const approveRoute = createRoute({
   },
 });
 
+const SyncResultSchema = z
+  .object({
+    /**
+     * `synced`: Meta's statuses were read now. `recent`: they were read in the last 30 seconds, so
+     * the stored ones are returned. `no_account`: there is no live WhatsApp sender whose account
+     * is known yet. `provider_error`: the provider could not be reached; try again later.
+     */
+    result: z.enum(['synced', 'recent', 'no_account', 'provider_error']),
+    items: z.array(TemplateSchema),
+  })
+  .openapi('MessageTemplateSync');
+
+const syncRoute = createRoute({
+  method: 'post',
+  path: '/api/v1/messaging/templates/sync',
+  tags: ['messaging'],
+  summary: "Read Meta's status for the WhatsApp templates now (owners and admins)",
+  security,
+  responses: {
+    200: { description: 'Templates, after the read', content: json(okEnvelope(SyncResultSchema)) },
+    401: errorResponse('No valid session'),
+    403: errorResponse('Only owners and admins can check templates'),
+    409: errorResponse('No active organization'),
+  },
+});
+
+const SYNC_FORBIDDEN = 'Only owners and admins can check templates with Meta.';
 const APPROVE_FORBIDDEN = 'Only owners and admins can approve templates.';
 const APPROVE_WHATSAPP_ONLY = 'Only WhatsApp templates are approved by Meta.';
 const APPROVE_ARCHIVED = 'This template is archived.';
+const APPROVE_META_SYNCED =
+  "Meta's approval is read from your WhatsApp account automatically. Use Check with Meta to read it now.";
 
 type ApproveOutcome =
   | { kind: 'approved'; row: MessageTemplate }
@@ -160,6 +213,12 @@ function toJson(row: MessageTemplate): TemplateJson {
     createdAt: row.createdAt.toISOString(),
     whatsappTemplateName: row.whatsappTemplateName,
     whatsappLanguage: row.whatsappLanguage,
+    whatsappCategory: row.whatsappCategory,
+    whatsappStatus: row.whatsappStatus,
+    whatsappRejectionReason: row.whatsappRejectionReason,
+    whatsappQuality: row.whatsappQuality,
+    whatsappSyncedAt: row.whatsappSyncedAt?.toISOString() ?? null,
+    needsFields: row.channel === 'whatsapp' && needsSendFields(row.body, row.whatsappComponents),
   };
 }
 
@@ -332,7 +391,12 @@ export const messageTemplates = new OpenAPIHono<AppEnv>()
         .for('update')
         .limit(1);
       if (!existing) return { kind: 'not_found' };
-      const problem = approveProblem(existing);
+      const sender =
+        existing.channel === 'whatsapp' ? await senderFor(tx, c.env, 'whatsapp') : null;
+      const problem =
+        sender?.provider === 'telnyx' && sender.liveEnabled
+          ? { reason: 'meta_synced', message: APPROVE_META_SYNCED }
+          : approveProblem(existing);
       if (problem) {
         await insertMessagingAudit(tx, tenant, {
           action: 'template.approve',
@@ -364,4 +428,46 @@ export const messageTemplates = new OpenAPIHono<AppEnv>()
     if (result.kind === 'not_found') return templateNotFound(c, id, undefined, 'template.approve');
     if (result.kind === 'refused') return fail(c, 422, 'validation_error', result.message);
     return ok(c, toJson(result.row), 200);
+  })
+  .openapi(syncRoute, async (c) => {
+    const { db, tenant } = c.var;
+    if (!canManage(tenant.role)) {
+      await auditMessagingAlone(db, tenant, {
+        action: 'template.sync',
+        entityType: 'message_template',
+        outcome: 'denied',
+        metadata: { reason: 'role' },
+      });
+      return fail(c, 403, 'forbidden', SYNC_FORBIDDEN);
+    }
+    const state = await withTenant(db, tenant.orgId, async (tx) => {
+      const account = await templateAccountOf(tx, c.env);
+      if (!account) return 'no_account' as const;
+      const last = account.templatesSyncedAt;
+      const recent = last !== null && Date.now() - last.getTime() < TEMPLATE_MANUAL_SYNC_MS;
+      return recent ? ('recent' as const) : ('due' as const);
+    });
+    let result: 'synced' | 'recent' | 'no_account' | 'provider_error' =
+      state === 'due' ? 'synced' : state;
+    if (state === 'due') {
+      const outcome = await syncWhatsAppTemplates(db, c.env, tenant.orgId, {
+        actorUserId: tenant.userId,
+      });
+      result =
+        outcome.kind === 'synced'
+          ? 'synced'
+          : outcome.kind === 'provider_error'
+            ? 'provider_error'
+            : outcome.kind === 'changed'
+              ? 'recent'
+              : 'no_account';
+    }
+    const rows = await withTenant(db, tenant.orgId, (tx) =>
+      tx
+        .select()
+        .from(messageTemplate)
+        .where(and(eq(messageTemplate.channel, 'whatsapp'), isNull(messageTemplate.archivedAt)))
+        .orderBy(asc(sql`lower(${messageTemplate.name})`), asc(messageTemplate.id)),
+    );
+    return ok(c, { result, items: rows.map(toJson) }, 200);
   });

@@ -39,6 +39,30 @@ test.describe('reset link', () => {
     expect(sentToken).toBe('simulated-token');
   });
 
+  test('a link with the token in the fragment works and leaves no token behind', async ({
+    page,
+  }) => {
+    let sentToken: string | undefined;
+    await page.route('**/api/auth/reset-password', (route) => {
+      sentToken = route.request().postDataJSON()?.token;
+      return route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ status: true }),
+      });
+    });
+    await page.goto('/reset-password#token=fragment-token');
+    await expect(page.getByLabel('New password', { exact: true })).toBeVisible();
+    await expect(page).not.toHaveURL(/token=/);
+    expect(await page.evaluate(() => window.location.hash)).toBe('');
+
+    await page.getByLabel('New password', { exact: true }).fill('a-brand-new-password');
+    await page.getByLabel('Confirm new password').fill('a-brand-new-password');
+    await page.getByRole('button', { name: 'Set new password' }).click();
+    await expect(page).toHaveURL(/sign-in/);
+    expect(sentToken).toBe('fragment-token');
+  });
+
   test('a failed attempt still leaves no token in the address bar', async ({ page }) => {
     await page.goto('/reset-password?token=not-a-real-token');
     await page.getByLabel('New password', { exact: true }).fill('a-brand-new-password');

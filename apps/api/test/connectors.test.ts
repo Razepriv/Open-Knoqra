@@ -16,12 +16,19 @@ import {
   signPlivoV3,
 } from '@knoqra/providers';
 import { and, eq, inArray } from 'drizzle-orm';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import type { Env } from '../src/env';
 import { handleProviderEvents } from '../src/queue/consumer';
 import { ingestWebhook } from '../src/routes/webhooks';
-import { get, signUp, signUpTeammate, uniqueEmail, withAdminDb } from './helpers';
+import {
+  credentialConnectionsFetch,
+  get,
+  signUp,
+  signUpTeammate,
+  uniqueEmail,
+  withAdminDb,
+} from './helpers';
 
 const executionCtx = {
   waitUntil: () => undefined,
@@ -61,6 +68,10 @@ const clearRoutes = () =>
 
 // Another suite in the shared database may have left one of these numbers routed: start clean.
 beforeAll(clearRoutes);
+
+// Real providers run here, so saving a Telnyx connection asks Telnyx whether the key holds it.
+beforeEach(() => vi.stubGlobal('fetch', credentialConnectionsFetch().impl));
+afterEach(() => vi.unstubAllGlobals());
 
 afterAll(async () => {
   await withAdminDb((db) =>

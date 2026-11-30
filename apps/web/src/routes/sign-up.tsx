@@ -37,8 +37,6 @@ interface FieldErrors {
 
 const TERMS_URL = `${BRAND_URL}/terms/`;
 const PRIVACY_URL = `${BRAND_URL}/privacy/`;
-const ACCEPT_TERMS_REQUIRED =
-  'Agree to the Terms of Service and Privacy Policy to create an account.';
 
 function validate(
   name: string,
@@ -51,7 +49,7 @@ function validate(
   if (nameError) errors.name = nameError;
   if (!looksLikeEmail(email)) errors.email = copy.emailInvalid;
   if (password.length < MIN_PASSWORD_LENGTH) errors.password = copy.passwordTooShort;
-  if (!acceptTerms) errors.acceptTerms = ACCEPT_TERMS_REQUIRED;
+  if (!acceptTerms) errors.acceptTerms = copy.termsRequired;
   return errors;
 }
 
@@ -68,7 +66,8 @@ function SignUp() {
     const name = String(form.get('name') ?? '').trim();
     const email = String(form.get('email') ?? '').trim();
     const password = String(form.get('password') ?? '');
-    // Off unless ticked. The API stores the choice with its time and sends the welcome email.
+    // Off unless ticked. The API stores the choice with its time but holds the opt-in back until
+    // the email address is confirmed; the welcome email waits for that confirmation too.
     const newsletter = form.get('newsletter') === 'on';
     // An explicit consent action (India's DPDP Act): the API records when and which version.
     const acceptTerms = form.get('acceptTerms') === 'on';
@@ -106,7 +105,7 @@ function SignUp() {
 
   return (
     <AuthLayout
-      headline="Make your first call in five minutes."
+      headline="Your business number, on the web and on your phone."
       lede="Calls, texts and WhatsApp for your whole team, with every contact's history in one calm place."
       eyebrow="Create your workspace"
       title="Start with your name"

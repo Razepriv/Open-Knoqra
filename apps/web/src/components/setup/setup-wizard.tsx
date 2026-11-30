@@ -3,12 +3,14 @@ import { Link } from '@tanstack/react-router';
 import { Check } from 'lucide-react';
 import { useEffect, useRef } from 'react';
 import {
+  firstStepToDo,
   nextStep,
   SETUP_STEP_LABELS,
   SETUP_STEPS,
   type Setup,
   type SetupStep,
   useUpdateSetup,
+  wizardSteps,
 } from '../../lib/setup';
 import { shouldFocusStepHeading } from '../../lib/setup-focus';
 import { focusRing } from '../../lib/ui-classes';
@@ -31,10 +33,18 @@ export interface SetupWizardProps {
   onClose: () => void;
 }
 
-function Stepper({ setup, step, onStep }: Pick<SetupWizardProps, 'setup' | 'step' | 'onStep'>) {
+function Stepper({
+  setup,
+  step,
+  onStep,
+  steps,
+}: Pick<SetupWizardProps, 'setup' | 'step' | 'onStep'> & { steps: readonly SetupStep[] }) {
   return (
-    <ol aria-label="Setup steps" className="grid gap-2 sm:grid-cols-4">
-      {SETUP_STEPS.map((id, index) => {
+    <ol
+      aria-label="Setup steps"
+      className={`grid gap-2 ${steps.length === SETUP_STEPS.length ? 'sm:grid-cols-4' : 'sm:grid-cols-2'}`}
+    >
+      {steps.map((id, index) => {
         const done = setup.steps.find((item) => item.id === id)?.done ?? false;
         const current = id === step;
         return (
@@ -71,7 +81,14 @@ function Stepper({ setup, step, onStep }: Pick<SetupWizardProps, 'setup' | 'step
   );
 }
 
-function Summary({ onClose }: { onClose: () => void }) {
+/** What setup did, in the workspace's terms: a managed connection is not a provider it connected. */
+export function summaryText(setup: Pick<Setup, 'credentialSource'>): string {
+  return setup.credentialSource === 'managed'
+    ? 'Your number is ready, your audio works and a test call went through.'
+    : 'Your phone provider is connected, a number is chosen, your audio works and a test call went through.';
+}
+
+function Summary({ setup, onClose }: { setup: Setup; onClose: () => void }) {
   return (
     <Panel className="flex flex-col gap-4 p-6 sm:p-8">
       <section aria-label="Setup complete" className="flex flex-col gap-4">
@@ -79,8 +96,7 @@ function Summary({ onClose }: { onClose: () => void }) {
           You're set up.
         </h2>
         <p className="max-w-[52ch] text-[14px] text-[color:var(--muted)] leading-relaxed">
-          Your phone provider is connected, a number is chosen, your audio works and a test call
-          went through.
+          {summaryText(setup)}
         </p>
         <div className="flex flex-wrap gap-2">
           <Link
@@ -104,9 +120,14 @@ function Summary({ onClose }: { onClose: () => void }) {
   );
 }
 
-/** The four-step first-run wizard: a stepper, the current step, and a summary once all are done. */
+/**
+ * The four-step first-run wizard: a stepper, the current step, and a summary once all are done.
+ * When the edition provides numbers, the Numbers page does the connect and number steps, and the
+ * wizard has the other two.
+ */
 export function SetupWizard({ setup, step, onStep, onClose }: SetupWizardProps) {
-  const allDone = setup.steps.every((item) => item.done);
+  const steps = wizardSteps();
+  const allDone = firstStepToDo(setup) === null;
   const next = nextStep(step);
   const heading = useRef<HTMLHeadingElement>(null);
   const shownStep = useRef<SetupStep | null>(null);
@@ -128,11 +149,12 @@ export function SetupWizard({ setup, step, onStep, onClose }: SetupWizardProps) 
           Setup
         </h1>
         <p className="max-w-[52ch] text-[15px] text-[color:var(--muted)] leading-relaxed">
-          Four short steps. You can leave and come back; your progress is saved.
+          {steps.length === SETUP_STEPS.length ? 'Four short steps.' : 'Two short steps.'} You can
+          leave and come back; your progress is saved.
         </p>
       </Panel>
-      <Stepper setup={setup} step={step} onStep={onStep} />
-      {allDone ? <Summary onClose={onClose} /> : null}
+      <Stepper setup={setup} step={step} onStep={onStep} steps={steps} />
+      {allDone ? <Summary setup={setup} onClose={onClose} /> : null}
       <Panel className="flex flex-col gap-6 p-6 sm:p-8">
         <section aria-labelledby="setup-step-heading" className="flex flex-col gap-6">
           <header className="flex flex-col gap-2">

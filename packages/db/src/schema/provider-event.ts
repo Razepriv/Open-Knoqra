@@ -41,7 +41,10 @@ export const providerEventRaw = pgTable(
     attempts: integer('attempts').notNull().default(0),
     /**
      * Set when the event came through a connection's own webhook URL and was verified with that
-     * workspace's key: the event may only change that organization. Null for the platform URL.
+     * workspace's key: the event may only change that organization. Null for the platform URL
+     * until the event is applied to a workspace, which then writes itself in as the row becomes
+     * final, so closing the workspace deletes the row. A row still null 7 days after it arrived is
+     * purged (the raw-event-purge cron job).
      */
     organizationId: text('organization_id'),
   },

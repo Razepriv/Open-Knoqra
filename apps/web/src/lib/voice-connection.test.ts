@@ -193,4 +193,13 @@ describe('voiceConnectionErrorCopy', () => {
       "This number can't be connected to this workspace.",
     );
   });
+
+  it('explains a connection id that is not on the key’s Telnyx account', () => {
+    expect(voiceConnectionErrorCopy(new ApiError(422, 'raw', 'validation_error'))).toBe(
+      "This connection id isn't on the Telnyx account of this API key. Check both in the Telnyx portal.",
+    );
+    expect(voiceConnectionErrorCopy(new ApiError(422, 'raw', 'provider_auth'))).toBe(
+      'Telnyx did not accept this API key. Check it and try again.',
+    );
+  });
 });

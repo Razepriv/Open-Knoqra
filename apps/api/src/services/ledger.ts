@@ -10,7 +10,7 @@ import {
   type SpendDecision,
 } from '@knoqra/core';
 import { type LedgerEntryRow, ledgerEntry, type Tx, type WalletRow, wallet } from '@knoqra/db';
-import { and, eq, inArray, ne, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, sql } from 'drizzle-orm';
 
 /** Development and test organizations start with $5 so the fake provider can place calls. */
 export const STARTER_CREDIT_MICROS = 5_000_000;
@@ -462,6 +462,8 @@ export interface CallExtensionInput {
   fromPaidMinutes: number;
   /** One more billed minute: the call's price plus the platform fee. */
   perMinuteMicros: number;
+  /** The most minutes to hold (default one block): fewer when included minutes cover the rest. */
+  maxMinutes?: number;
 }
 
 export type CallExtensionResult =
@@ -479,10 +481,44 @@ export async function extendCallHold(
   tx: Tx,
   input: CallExtensionInput,
 ): Promise<CallExtensionResult> {
+  return holdCallMinutesUpTo(tx, {
+    orgId: input.orgId,
+    callId: input.callId,
+    idempotencyKey: callExtendKey(input.callId, input.fromPaidMinutes),
+    perMinuteMicros: input.perMinuteMicros,
+    ...(input.maxMinutes === undefined ? {} : { maxMinutes: input.maxMinutes }),
+    actorUserId: null,
+    note: 'Call extended',
+  });
+}
+
+export interface CallMinutesHoldInput {
+  orgId: string;
+  callId: string;
+  idempotencyKey: string;
+  /** One more billed minute: the call's price plus the platform fee. */
+  perMinuteMicros: number;
+  /** The most minutes to hold (default one block). */
+  maxMinutes?: number;
+  actorUserId: string | null;
+  /** The entry's note, before the minutes ("Call extended" becomes "Call extended, 7 min"). */
+  note: string;
+}
+
+/**
+ * Holds as many whole minutes of a call as the wallet and the monthly stop cap allow, up to one
+ * block (`planCallExtension`), under the wallet lock. Refused with the reason when not even one
+ * minute fits. A replay of the key returns the first hold. Used by mid-call extensions, and by the
+ * first block of a call that included minutes already cover in part, so such a call starts even
+ * when the wallet can hold none of the rest.
+ */
+export async function holdCallMinutesUpTo(
+  tx: Tx,
+  input: CallMinutesHoldInput,
+): Promise<CallExtensionResult> {
   assertMicros(input.perMinuteMicros, 1);
   const walletRow = await walletOf(tx, input.orgId, true);
-  const key = callExtendKey(input.callId, input.fromPaidMinutes);
-  const existing = await entryByKey(tx, input.orgId, key);
+  const existing = await entryByKey(tx, input.orgId, input.idempotencyKey);
   if (existing) {
     if (existing.kind !== 'reserve' || existing.walletId !== walletRow.id) {
       throw new LedgerError('idempotency_conflict');
@@ -498,6 +534,7 @@ export async function extendCallHold(
     warnCapMicros: walletRow.warnCapMicros,
     stopCapMicros: walletRow.stopCapMicros,
     perMinuteMicros: input.perMinuteMicros,
+    ...(input.maxMinutes === undefined ? {} : { maxMinutes: input.maxMinutes }),
   });
   if (plan.kind === 'refuse') return { kind: 'refused', reason: plan.reason };
   const [entry] = await tx
@@ -509,8 +546,9 @@ export async function extendCallHold(
       ...planReserve(plan.amountMicros),
       refType: 'call',
       refId: input.callId,
-      idempotencyKey: key,
-      note: `Call extended, ${plan.minutes} min`,
+      idempotencyKey: input.idempotencyKey,
+      note: `${input.note}, ${plan.minutes} min`,
+      actorUserId: input.actorUserId,
     })
     .returning();
   if (!entry) throw new Error('reserve insert returned no row');
@@ -520,39 +558,90 @@ export async function extendCallHold(
 export interface CallSettleInput {
   orgId: string;
   callId: string;
-  /** The hold placed when the call was authorized or answered (`call.reservation_id`). */
-  reservationId: string;
+  /**
+   * The hold placed when the call was authorized or answered (`call.reservation_id`). Null when
+   * included minutes covered that whole first block: then the call's first wallet hold, if any,
+   * carries the cost.
+   */
+  reservationId: string | null;
+  /** What the wallet is charged: the billed minutes the included minutes did not cover. */
   costMicros: number;
+}
+
+/** The key of the hold written at settlement for a call that has no wallet hold to charge. */
+export const callSettleHoldKey = (callId: string): string => `call:${callId}:hold:settle`;
+
+/** The call's wallet holds, oldest first. */
+async function callHolds(tx: Tx, orgId: string, callId: string): Promise<LedgerEntryRow[]> {
+  return tx
+    .select()
+    .from(ledgerEntry)
+    .where(
+      and(
+        eq(ledgerEntry.organizationId, orgId),
+        eq(ledgerEntry.kind, 'reserve'),
+        eq(ledgerEntry.refType, 'call'),
+        eq(ledgerEntry.refId, callId),
+      ),
+    )
+    .orderBy(asc(ledgerEntry.createdAt), asc(ledgerEntry.id));
 }
 
 /**
  * Closes every hold of a call exactly once: the first hold is settled with the whole cost (a
- * capture, which may exceed that hold, or a release at cost 0) under `callSettleKey`, and each hold
- * added mid-call is released under its own key. The balance moves by the cost alone, held drops by
- * everything the call held, and a replay changes nothing. Returns the first hold's close.
+ * capture, which may exceed that hold, or a release at cost 0) under `callSettleKey`, and each other
+ * hold is released under its own key. The balance moves by the cost alone, held drops by everything
+ * the call held, and a replay changes nothing. Returns the first hold's close.
+ *
+ * The first hold is `reservationId`, or (when included minutes covered the call's first block) the
+ * oldest hold added mid-call. A call that holds nothing on the wallet and still costs something
+ * (it ran past its included minutes before a hold could be added) gets a hold written now, without
+ * a spend check because the minutes were already used, and captured at once, like a capture that
+ * exceeds its hold. A call with no wallet hold and no cost writes nothing and returns null.
  */
-export async function settleCallHolds(tx: Tx, input: CallSettleInput): Promise<LedgerEntryRow> {
+export async function settleCallHolds(
+  tx: Tx,
+  input: CallSettleInput,
+): Promise<LedgerEntryRow | null> {
+  assertMicros(input.costMicros, 0);
+  let mainId = input.reservationId;
+  if (mainId === null) {
+    const walletRow = await walletOf(tx, input.orgId, true);
+    const [oldest] = await callHolds(tx, input.orgId, input.callId);
+    if (oldest) {
+      mainId = oldest.id;
+    } else if (input.costMicros > 0) {
+      const key = callSettleHoldKey(input.callId);
+      await tx
+        .insert(ledgerEntry)
+        .values({
+          organizationId: input.orgId,
+          walletId: walletRow.id,
+          kind: 'reserve',
+          ...planReserve(input.costMicros),
+          refType: 'call',
+          refId: input.callId,
+          idempotencyKey: key,
+          note: 'Call minutes past the included ones',
+        })
+        .onConflictDoNothing();
+      const hold = await entryByKey(tx, input.orgId, key);
+      if (hold?.kind !== 'reserve') throw new LedgerError('idempotency_conflict');
+      mainId = hold.id;
+    } else {
+      return null;
+    }
+  }
   const main = await settleReservation(tx, {
     orgId: input.orgId,
-    reservationId: input.reservationId,
+    reservationId: mainId,
     costMicros: input.costMicros,
     idempotencyKey: callSettleKey(input.callId),
     refType: 'call',
     refId: input.callId,
   });
-  const extensions = await tx
-    .select()
-    .from(ledgerEntry)
-    .where(
-      and(
-        eq(ledgerEntry.organizationId, input.orgId),
-        eq(ledgerEntry.kind, 'reserve'),
-        eq(ledgerEntry.refType, 'call'),
-        eq(ledgerEntry.refId, input.callId),
-        ne(ledgerEntry.id, input.reservationId),
-      ),
-    );
-  for (const hold of extensions) {
+  for (const hold of await callHolds(tx, input.orgId, input.callId)) {
+    if (hold.id === mainId) continue;
     await settleReservation(tx, {
       orgId: input.orgId,
       reservationId: hold.id,

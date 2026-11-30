@@ -8,6 +8,7 @@ import {
   timelineEvent,
 } from '@knoqra/db';
 import { and, desc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
+import { visibleTimelineBody } from '../lib/timeline-body';
 
 export interface OttoSource {
   kind: 'contact' | 'timeline' | 'task' | 'notification';
@@ -51,12 +52,15 @@ interface TimelineLike {
   kind: keyof typeof KIND_LABELS;
   title: string;
   body: string | null;
+  refType: string | null;
   occurredAt: Date;
 }
 
 function timelineSource(row: TimelineLike, prefix?: string): OttoSource {
   let base = row.title;
-  if (row.body) base = row.kind === 'note' ? row.body : `${row.title}: ${row.body}`;
+  // Some entries never show their body to anyone, Otto included (lib/timeline-body.ts).
+  const body = visibleTimelineBody(row);
+  if (body) base = row.kind === 'note' ? body : `${row.title}: ${body}`;
   return {
     kind: 'timeline',
     ref: row.id,
@@ -137,6 +141,7 @@ export async function digestSources(
       kind: timelineEvent.kind,
       title: timelineEvent.title,
       body: timelineEvent.body,
+      refType: timelineEvent.refType,
       occurredAt: timelineEvent.occurredAt,
       contactName: contact.displayName,
     })

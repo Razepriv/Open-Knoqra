@@ -1,7 +1,8 @@
 import { createRoute, z } from '@hono/zod-openapi';
-import { CALL_OUTCOMES } from '@knoqra/core';
+import { CALL_ATTESTATIONS, CALL_OUTCOMES } from '@knoqra/core';
 import { CallContactSchema, CallSchema } from '../lib/call-json';
-import { errorResponse, okEnvelope } from '../lib/envelope';
+import { ERROR_CODES, errorResponse, okEnvelope } from '../lib/envelope';
+import { CallGuardSchema } from '../lib/outbound-call-guard';
 import { safeText } from '../lib/schemas';
 import { SpendDecisionSchema } from './wallet';
 
@@ -45,7 +46,13 @@ const PreflightSchema = z
     contact: CallContactSchema.nullable(),
     decision: DecisionSchema.nullable(),
     spend: SpendDecisionSchema,
+    /** What the call would hold on the wallet: the minutes the included ones do not cover. */
     reserveMicros: z.number().int(),
+    /**
+     * Included minutes (an edition's, such as a paid plan's) the call would start with, out of
+     * its first 10. 0 when none are included or none are left.
+     */
+    includedMinutes: z.number().int().min(0),
     /** The destination's price per minute, as the call would be authorized now. */
     rate: z
       .object({
@@ -55,6 +62,12 @@ const PreflightSchema = z
         priceMicrosPerMinute: z.number().int(),
       })
       .nullable(),
+    /**
+     * An edition's call guard, as it would answer now with no reason given yet: a refusal to show,
+     * or the reasons to choose from. Null when it allows the call, consent blocks it, or no guard
+     * is installed. A union, not `.nullable()` (see routes/number-purchase.ts).
+     */
+    guard: z.union([CallGuardSchema, z.null()]),
   })
   .openapi('CallPreflight');
 
@@ -73,9 +86,27 @@ export const CreateBody = z
   .object({
     ...TargetFields,
     reviewConfirmed: z.boolean().optional(),
+    /**
+     * The caller's reason for a call an edition's guard asks about (`us_call_confirmation_required`).
+     * The core keeps it in the call's audit row; the guard keeps its own evidence. When the call's
+     * consent needs review, `reviewConfirmed: true` is still needed too: without it the API answers
+     * 409 `needs_review` before the guard sees the reason.
+     */
+    attestation: z.enum(CALL_ATTESTATIONS).optional(),
     idempotencyKey: safeText({ min: 8, max: 80 }),
   })
   .openapi('CreateCall');
+
+/**
+ * A 422: an edition's call guard carries its reason; every other 422 has no data. A union, not
+ * `.nullable()` (see routes/number-purchase.ts).
+ */
+const CallRefusalSchema = z
+  .object({
+    data: z.union([z.object({ guard: CallGuardSchema }), z.null()]),
+    error: z.object({ code: z.enum(ERROR_CODES), message: z.string() }),
+  })
+  .openapi('CallRefusal');
 
 const OutcomeBody = z
   .object({ outcome: z.enum(CALL_OUTCOMES), note: safeText({ max: 1000 }).optional() })
@@ -134,7 +165,11 @@ export const createCallRoute = createRoute({
     409: errorResponse(
       'Consent needs review, another call is active, voice is not set up, or no active organization',
     ),
-    422: errorResponse('Consent blocks the call, or the number is invalid'),
+    422: {
+      description:
+        'Consent blocks the call, the number is invalid, or a call guard refused it (calling hours, the daily cap, a reason needed)',
+      content: json(CallRefusalSchema),
+    },
     429: errorResponse('Too many requests'),
   },
 });

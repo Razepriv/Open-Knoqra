@@ -1,11 +1,13 @@
 import type { OpenAPIHono } from '@hono/zod-openapi';
 import type { CallState, MessagingChannel } from '@knoqra/core';
-import type { Database, Tx } from '@knoqra/db';
+import type { Database, ProviderCredentialRow, Tx } from '@knoqra/db';
 import type { CronJob } from './cron/jobs';
 import type { NewsletterChange } from './email/newsletter';
 import type { Env } from './env';
 import type { CallJson } from './lib/call-json';
 import type { AppEnv } from './lib/context';
+import type { IncludedUsage } from './lib/included-usage';
+import type { OutboundCallGuard } from './lib/outbound-call-guard';
 import type { CallPricing } from './lib/pricing';
 import type { ProviderAccess } from './lib/provider-access';
 import type { OttoPlanAccess } from './otto/access';
@@ -39,6 +41,16 @@ export interface AppliedCallEvent {
   ended: boolean;
   /** The voicemail this event stored, or null. */
   voicemailId: string | null;
+}
+
+/**
+ * An outgoing call the call guard must stop (an emergency number, or no KNOQRA authorization) but
+ * cannot trace to a workspace: an event on a shared webhook URL whose caller id is no workspace's
+ * number (events/call-guard.ts).
+ */
+export interface UntracedCall {
+  /** The Telnyx connection that placed the call, when Telnyx reported it. */
+  connectionId: string | null;
 }
 
 /** A new inbound message, just stored and committed (messaging/ingest.ts). Ids only. */
@@ -85,8 +97,36 @@ export interface ApiExtension {
     access: ProviderAccess,
     opts: { fetch?: typeof fetch },
   ) => Promise<ProviderAccess>;
+  /**
+   * Whether the workspace may no longer use its stored provider connection's key itself, read
+   * inside its tenant transaction: for example a connection the edition provisioned on an account
+   * it shares between workspaces, once that account is switched off or moved to another
+   * connection. A refused connection mints no browser login, authorizes no call and sends no
+   * message, as if the workspace had none (lib/voice-provider.ts); hang-ups that end a call still
+   * use it. Every extension that sets one is asked, and any refusal refuses; the core refuses none.
+   */
+  connectionRefused?: (tx: Tx, env: Env, connection: ProviderCredentialRow) => Promise<boolean>;
+  /**
+   * Whose provider account the workspace's stored connection is on, read inside its tenant
+   * transaction: `managed` for a connection the edition provisioned on an account it shares between
+   * workspaces (its platform account), whose key, balance and account details are the edition's
+   * and never shown to the workspace; `own` for the workspace's own account. Any extension that
+   * answers `managed` makes it managed; the core treats every connection as the workspace's own
+   * (lib/credential-source.ts).
+   */
+  credentialSource?: (
+    tx: Tx,
+    env: Env,
+    connection: ProviderCredentialRow,
+  ) => Promise<'own' | 'managed'>;
   /** How calls are priced. The first extension that sets one wins; the core prices calls flat. */
   pricing?: CallPricing;
+  /**
+   * Included usage drawn before the wallet (lib/included-usage.ts): for example a paid plan's
+   * monthly call minutes and texts. The first extension that sets one wins; the core includes
+   * nothing, so every call and message is charged to the wallet.
+   */
+  includedUsage?: IncludedUsage;
   /**
    * Scheduled jobs of the edition, run beside the core's (cron/run.ts). Each cron expression must
    * also be in the edition's wrangler config (`triggers.crons`) and must not be a core job's.
@@ -140,11 +180,49 @@ export interface ApiExtension {
    */
   afterCallApplied?: (env: Env, event: AppliedCallEvent) => Promise<void>;
   /**
+   * Why the workspace may not register for US business texting (10DLC) on its provider account,
+   * read inside its tenant transaction, or null when it may: for example a provider account the
+   * edition shares between workspaces, where registrations would be its own. Plain words, shown in
+   * the Desk. Every extension that sets one is asked, and any refusal refuses; the core allows it.
+   * A refused workspace's registration in progress is stopped (rejected) at its next check.
+   */
+  smsRegistrationRefusal?: (tx: Tx, env: Env) => Promise<string | null>;
+  /**
+   * How to hang up a call the call guard must stop but cannot trace to a workspace (see
+   * UntracedCall): a function that ends a call on a connection the edition controls, for example
+   * its own platform account, or null when the call is not on one. The first extension that
+   * answers wins. With none, the guard can only log the call: it has no key to end it with.
+   */
+  untracedCallHangUp?: (
+    env: Env,
+    call: UntracedCall,
+    opts: { fetch?: typeof fetch },
+  ) => ((callControlId: string) => Promise<void>) | null;
+  /**
+   * Whether a Telnyx connection, as a call on a shared webhook URL names it (null when Telnyx named
+   * none), is one the edition shares between workspaces, for example its own platform account's
+   * credential connection, now or before it moved. Asked inside the tenant transaction of the
+   * workspace whose number the call shows, whose stored connection is the call's. Every
+   * workspace's browser login there can show any caller id, so the call guard traces a call on it
+   * only by the client state the API issued: a call it must stop is otherwise untraced (see
+   * untracedCallHangUp) and recorded in no workspace. Any extension that answers true makes it
+   * shared; with none, the caller id traces calls on every connection.
+   */
+  sharedConnection?: (tx: Tx, env: Env, connectionId: string | null) => Promise<boolean>;
+  /**
    * Runs after a new inbound message is stored and committed (not a reaction, a duplicate delivery
    * or a receipt), after the realtime fan-out, for example to notify phones. Best effort: an error
    * is logged and swallowed.
    */
   afterMessageReceived?: (env: Env, event: ReceivedMessageEvent) => Promise<void>;
+  /**
+   * Checks every outbound call: inside `POST /api/v1/calls`' transaction (after consent, before
+   * anything is held) and, read-only, for the dialer's preflight (lib/outbound-call-guard.ts). A refusal
+   * answers 422 with its code and details and rolls everything back; an allow may return
+   * `record`, run in the same transaction once the call row exists, to keep evidence with the
+   * call. Every extension that sets one runs in turn; the first refusal wins.
+   */
+  outboundCallGuard?: OutboundCallGuard;
 }
 
 /**

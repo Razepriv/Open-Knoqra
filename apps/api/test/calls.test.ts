@@ -42,6 +42,8 @@ type Preflight = {
   decision: { outcome: string; reason: string } | null;
   spend: { outcome: string; reason: string };
   reserveMicros: number;
+  includedMinutes: number;
+  guard: unknown;
 };
 type Page = { items: CallJson[]; nextCursor: string | null };
 type User = { cookie: string; orgId: string; userId: string };
@@ -576,7 +578,11 @@ describe('GET /api/v1/calls/preflight', () => {
       spend: { outcome: 'ok', reason: 'ok' },
       // The core prices calls flat, so the preflight names no destination price.
       reserveMicros: 100_000,
+      // The core includes no minutes.
+      includedMinutes: 0,
       rate: null,
+      // No edition guard is installed in the core worker.
+      guard: null,
     });
     const byNumber = await data<Preflight>(
       await get(`/api/v1/calls/preflight?to=${encodeURIComponent(PHONE)}`, u.cookie),
@@ -597,6 +603,233 @@ describe('GET /api/v1/calls/preflight', () => {
     expect((await errorOf(invalid))?.code).toBe('invalid_phone');
     const missing = await get(`/api/v1/calls/preflight?contactId=${newId('ct')}`, u.cookie);
     expect(missing.status).toBe(404);
+  });
+});
+
+describe('merged contacts', () => {
+  const THIRD_PHONE = '+12025550125';
+  const merge = (u: User, targetId: string, sourceId: string) =>
+    post(`/api/v1/contacts/${targetId}/merge`, u.cookie, { sourceId });
+  const preflight = async (u: User, query: string) =>
+    data<Preflight>(await get(`/api/v1/calls/preflight?${query}`, u.cookie));
+
+  /** A source holding PHONE, restricted by `restrict`, merged into a target holding `targetPhone`. */
+  async function mergedRestricted(
+    u: User,
+    restrict: (sourceId: string) => Promise<void>,
+    targetPhone = OTHER_PHONE,
+  ) {
+    const sourceId = await newContact(u, PHONE, 'Merge Source');
+    await restrict(sourceId);
+    const targetId = await newContact(u, targetPhone, 'Merge Target');
+    expect((await merge(u, targetId, sourceId)).status).toBe(200);
+    return { sourceId, targetId };
+  }
+
+  const cases = [
+    {
+      name: 'opted out',
+      reason: 'opted_out',
+      message: 'This contact opted out of calls.',
+      restrict: (u: User) => (id: string) => setConsent(u, id, 'opted_out'),
+    },
+    {
+      name: 'do not contact',
+      reason: 'do_not_contact',
+      message: 'Do not contact. Policy, not a task.',
+      restrict: (u: User) => async (id: string) => {
+        expect((await post(`/api/v1/contacts/${id}/do-not-contact`, u.cookie, {})).status).toBe(
+          200,
+        );
+      },
+    },
+  ];
+
+  for (const c of cases) {
+    it(`keeps a merged source's number blocked when it was ${c.name}`, async () => {
+      const u = await newUser(`calls-merged-${c.reason}`);
+      const { sourceId, targetId } = await mergedRestricted(u, c.restrict(u));
+      const target = { id: targetId, displayName: 'Merge Target' };
+      const blocked = { outcome: 'blocked', reason: c.reason };
+      for (const query of [`to=${encodeURIComponent(PHONE)}`, `contactId=${sourceId}`]) {
+        expect(await preflight(u, query)).toMatchObject({
+          to: PHONE,
+          contact: target,
+          decision: blocked,
+        });
+      }
+      for (const body of [{ to: PHONE }, { to: '(202) 555-0123' }, { contactId: sourceId }]) {
+        const r = await dial(u, { ...body, reviewConfirmed: true });
+        expect(r.status).toBe(422);
+        expect(await errorOf(r)).toEqual({ code: 'call_blocked', message: c.message });
+      }
+      expect(await reservesOf(u.orgId)).toHaveLength(0);
+      expect(await lockHolder(u.userId)).toBeNull();
+    });
+  }
+
+  it('follows a chain of merges to the contact holding the consent history', async () => {
+    const u = await newUser('calls-merged-chain');
+    const { sourceId, targetId } = await mergedRestricted(u, (id) =>
+      setConsent(u, id, 'opted_out'),
+    );
+    const finalId = await newContact(u, THIRD_PHONE, 'Final Target');
+    expect((await merge(u, finalId, targetId)).status).toBe(200);
+    for (const query of [`to=${encodeURIComponent(PHONE)}`, `contactId=${sourceId}`]) {
+      expect(await preflight(u, query)).toMatchObject({
+        to: PHONE,
+        contact: { id: finalId, displayName: 'Final Target' },
+        decision: { outcome: 'blocked', reason: 'opted_out' },
+      });
+    }
+    const r = await dial(u, { to: PHONE, reviewConfirmed: true });
+    expect(r.status).toBe(422);
+    expect((await errorOf(r))?.code).toBe('call_blocked');
+  });
+
+  it('prefers the unmerged contact now holding the number over the merged source', async () => {
+    const u = await newUser('calls-merged-holder');
+    // The source's history (no consent) moves to the target, which is then granted.
+    const sourceId = await newContact(u, PHONE, 'Merge Source');
+    const targetId = await grantedContact(u, OTHER_PHONE);
+    expect((await merge(u, targetId, sourceId)).status).toBe(200);
+    // A new contact takes the number and is marked do not contact.
+    const holderId = await newContact(u, PHONE, 'New Holder');
+    expect((await post(`/api/v1/contacts/${holderId}/do-not-contact`, u.cookie, {})).status).toBe(
+      200,
+    );
+    for (let i = 0; i < 3; i++) {
+      expect(await preflight(u, `to=${encodeURIComponent(PHONE)}`)).toMatchObject({
+        contact: { id: holderId, displayName: 'New Holder' },
+        decision: { outcome: 'blocked', reason: 'do_not_contact' },
+      });
+    }
+    // Dialing the merged source by id is a dial to its number, so the holder's consent applies.
+    expect(await preflight(u, `contactId=${sourceId}`)).toMatchObject({
+      to: PHONE,
+      contact: { id: holderId },
+      decision: { outcome: 'blocked', reason: 'do_not_contact' },
+    });
+    for (const body of [{ to: PHONE }, { contactId: sourceId }]) {
+      const r = await dial(u, { ...body, reviewConfirmed: true });
+      expect(r.status).toBe(422);
+      expect((await errorOf(r))?.code).toBe('call_blocked');
+    }
+    expect(await reservesOf(u.orgId)).toHaveLength(0);
+  });
+
+  it('takes the strictest consent when several merged contacts held the number', async () => {
+    const u = await newUser('calls-merged-several');
+    // The older holder's history ends on a granted contact.
+    const olderId = await newContact(u, PHONE, 'Older Holder');
+    const grantedId = await grantedContact(u, OTHER_PHONE);
+    expect((await merge(u, grantedId, olderId)).status).toBe(200);
+    // The newer holder was do not contact, and the merge kept that on its target.
+    const { targetId } = await mergedRestricted(
+      u,
+      async (id) => {
+        const r = await post(`/api/v1/contacts/${id}/do-not-contact`, u.cookie, {});
+        expect(r.status).toBe(200);
+      },
+      THIRD_PHONE,
+    );
+    for (const query of [`to=${encodeURIComponent(PHONE)}`, `contactId=${olderId}`]) {
+      expect(await preflight(u, query)).toMatchObject({
+        to: PHONE,
+        contact: { id: targetId, displayName: 'Merge Target' },
+        decision: { outcome: 'blocked', reason: 'do_not_contact' },
+      });
+    }
+    const r = await dial(u, { contactId: olderId, reviewConfirmed: true });
+    expect(r.status).toBe(422);
+    expect((await errorOf(r))?.code).toBe('call_blocked');
+  });
+
+  it("dials a merged source's number on the target's consent, filed under the target", async () => {
+    const u = await newUser('calls-merged-granted');
+    const sourceId = await newContact(u, PHONE, 'Merge Source');
+    const targetId = await newContact(u, OTHER_PHONE, 'Merge Target');
+    expect((await merge(u, targetId, sourceId)).status).toBe(200);
+    await setConsent(u, targetId, 'granted');
+    const r = await dial(u, { to: PHONE });
+    expect(r.status).toBe(201);
+    const created = await data<Created>(r);
+    expect(created.call).toMatchObject({
+      toE164: PHONE,
+      contact: { id: targetId, displayName: 'Merge Target' },
+      reviewConfirmed: false,
+    });
+    expect(created.dial.to).toBe(PHONE);
+    // A new contact on the number with no consent of its own still needs review: the target's
+    // grant does not carry over to it.
+    const newHolderId = await newContact(u, PHONE, 'New Holder');
+    expect(await preflight(u, `to=${encodeURIComponent(PHONE)}`)).toMatchObject({
+      contact: { id: newHolderId, displayName: 'New Holder' },
+      decision: { outcome: 'needs_review', reason: 'unknown_manual_call' },
+    });
+  });
+
+  it('keeps the refusal when an import takes the merged number, until the new contact consents', async () => {
+    const u = await newUser('calls-merged-import');
+    await mergedRestricted(u, (id) => setConsent(u, id, 'opted_out'));
+    const imported = await post('/api/v1/contacts/import', u.cookie, {
+      fileName: 'leads.csv',
+      onDuplicate: 'skip',
+      rows: [{ displayName: 'Imported Lead', phone: PHONE }],
+    });
+    expect(imported.status).toBe(200);
+    const [row] = (
+      await data<{ results: { status: string; contactId: string | null }[] }>(imported)
+    ).results;
+    expect(row?.status).toBe('created');
+    const importedId = row?.contactId ?? '';
+    for (const query of [`to=${encodeURIComponent(PHONE)}`, `contactId=${importedId}`]) {
+      expect(await preflight(u, query)).toMatchObject({
+        to: PHONE,
+        contact: { displayName: 'Merge Target' },
+        decision: { outcome: 'blocked', reason: 'opted_out' },
+      });
+    }
+    for (const body of [{ to: PHONE }, { contactId: importedId }]) {
+      const r = await dial(u, { ...body, reviewConfirmed: true });
+      expect(r.status).toBe(422);
+      expect((await errorOf(r))?.code).toBe('call_blocked');
+    }
+    expect(await reservesOf(u.orgId)).toHaveLength(0);
+    // An explicit grant on the contact now holding the number decides.
+    await setConsent(u, importedId, 'granted');
+    const r = await dial(u, { to: PHONE });
+    expect(r.status).toBe(201);
+    expect((await data<Created>(r)).call.contact).toEqual({
+      id: importedId,
+      displayName: 'Imported Lead',
+    });
+  });
+
+  it('names the strictest refusal when several merge targets refuse', async () => {
+    const u = await newUser('calls-merged-reasons');
+    // The older holder's target is revoked, the newer one's is do not contact.
+    const olderId = await newContact(u, PHONE, 'Older Holder');
+    await setConsent(u, olderId, 'revoked');
+    const revokedTargetId = await newContact(u, OTHER_PHONE, 'Revoked Target');
+    expect((await merge(u, revokedTargetId, olderId)).status).toBe(200);
+    await mergedRestricted(
+      u,
+      async (id) => {
+        const r = await post(`/api/v1/contacts/${id}/do-not-contact`, u.cookie, {});
+        expect(r.status).toBe(200);
+      },
+      THIRD_PHONE,
+    );
+    expect(await preflight(u, `to=${encodeURIComponent(PHONE)}`)).toMatchObject({
+      contact: { displayName: 'Merge Target' },
+      decision: { outcome: 'blocked', reason: 'do_not_contact' },
+    });
+    const r = await dial(u, { to: PHONE, reviewConfirmed: true });
+    expect(await errorOf(r)).toEqual({
+      code: 'call_blocked',
+      message: 'Do not contact. Policy, not a task.',
+    });
   });
 });
 

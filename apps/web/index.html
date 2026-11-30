@@ -79,7 +79,8 @@
       .kq-btn{display:block;height:48px;border-radius:999px;background:var(--cell,var(--o-cell))}
       .kq-after{height:21px}
       .kq-f2,.kq-f3,.kq-h1,.kq-h3,.kq-link,.kq-check,.kq-after,.kq-t2{display:none}
-      @media (max-width:639px){.kq-r-forgot-password .kq-t2,.kq-r-reset-password .kq-t2,.kq-r-two-factor .kq-t2{display:flex}}
+      @media (max-width:639px){.kq-r-forgot-password .kq-t2,.kq-r-reset-password .kq-t2,.kq-r-two-factor .kq-t2,.kq-r-confirm-email .kq-t2{display:flex}}
+      .kq-r-confirm-email .kq-f1{display:none}
       .kq-r-sign-in .kq-f2,.kq-r-sign-in .kq-link,.kq-r-sign-up .kq-f2,.kq-r-sign-up .kq-f3,.kq-r-sign-up .kq-h3,.kq-r-reset-password .kq-h1,.kq-r-reset-password .kq-f2,.kq-r-two-factor .kq-h1,.kq-r-two-factor .kq-check,.kq-r-two-factor .kq-after{display:flex}
       .kq-row{display:flex;align-items:center;justify-content:space-between;gap:16px}
       .kq-stack{display:flex;flex-direction:column;gap:12px}
@@ -93,7 +94,7 @@
     <script>
       (() => {
         var page = location.pathname.replace(/\/+$/, '').slice(1);
-        if (['sign-in', 'sign-up', 'forgot-password', 'reset-password', 'two-factor'].indexOf(page) < 0) return;
+        if (['sign-in', 'sign-up', 'forgot-password', 'reset-password', 'two-factor', 'confirm-email'].indexOf(page) < 0) return;
         var outline = document.getElementById('kq-outline');
         outline.className += ` kq-is-auth kq-r-${page}`;
         outline.setAttribute('data-skeleton', page);

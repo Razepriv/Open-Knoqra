@@ -7,7 +7,11 @@ import {
   useQueryClient,
 } from '@tanstack/react-query';
 import { ApiError, api, throwIfFailed } from './api';
-import { invalidateVoiceQueries, notifyVoiceDisconnected } from './voice-connection';
+import {
+  connectionCheckCopy,
+  invalidateVoiceQueries,
+  notifyVoiceDisconnected,
+} from './voice-connection';
 
 export type Connectors = components['schemas']['Connectors'];
 export type ConnectorProvider = components['schemas']['ConnectorProvider'];
@@ -140,6 +144,8 @@ export function connectorErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
     // The server's conflict text names the connected provider ("Disconnect Telnyx first").
     if (error.code === 'connector_conflict') return error.message;
+    const checked = connectionCheckCopy(error);
+    if (checked) return checked;
     if (error.status === 409) return "This number can't be connected to this workspace.";
     if (error.code === 'validation_error' && error.status === 400) {
       return 'Some details were not accepted. Check them and try again.';

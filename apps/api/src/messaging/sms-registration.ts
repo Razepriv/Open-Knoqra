@@ -9,7 +9,13 @@ import {
   type SmsEntityType,
   type SmsRegistrationState,
 } from '@knoqra/core';
-import { type Database, type SmsRegistrationRow, smsRegistration, withTenant } from '@knoqra/db';
+import {
+  type Database,
+  type SmsRegistrationRow,
+  smsRegistration,
+  type Tx,
+  withTenant,
+} from '@knoqra/db';
 import {
   assignmentPhase,
   brandPhase,
@@ -24,8 +30,9 @@ import { apiOrigin } from '../connectors/registry';
 import type { Env } from '../env';
 import type { Tenant } from '../lib/context';
 import { logger } from '../lib/logger';
+import { isActiveSynced } from '../services/sender-registration';
 import { insertMessagingAudit } from './audit';
-import { telnyxApiKey } from './senders';
+import { syncedTelnyxNumber, telnyxApiKey } from './senders';
 
 /** The messaging profile KNOQRA puts registered numbers on, when a number has none. */
 export const MESSAGING_PROFILE_NAME = 'KNOQRA messaging';
@@ -360,6 +367,46 @@ export interface RegistrationDeps {
   fetch?: typeof fetch;
 }
 
+/**
+ * Why this workspace may not register for US business texting at all (an edition's rule, for
+ * example numbers on a provider account it shares), or null. Inside the workspace's tenant `tx`.
+ */
+export async function smsRegistrationRefusal(tx: Tx, env: Env): Promise<string | null> {
+  for (const extension of env.EXTENSIONS ?? []) {
+    const refusal = await extension.smsRegistrationRefusal?.(tx, env);
+    if (refusal) return refusal;
+  }
+  return null;
+}
+
+/** Shown when the registration's number is not, or no longer, one of the workspace's own. */
+export const NUMBER_NOT_OWNED = "This number isn't one of this workspace's numbers.";
+
+/**
+ * Whether `e164` is the workspace's own: an active number of its last Telnyx sync (tenant `tx`). A
+ * sync lists only the numbers on the workspace's own account (on a shared account, only those it
+ * holds there), so the key, which on a shared account opens every number, never decides this.
+ */
+async function ownsNumber(tx: Tx, e164: string): Promise<boolean> {
+  return isActiveSynced(await syncedTelnyxNumber(tx, e164));
+}
+
+/** Why the registration must stop before its next step, or null to go on. */
+async function stopReason(
+  db: Database,
+  env: Env,
+  orgId: string,
+  row: SmsRegistrationRow,
+): Promise<string | null> {
+  return withTenant(
+    db,
+    orgId,
+    async (tx) =>
+      (await smsRegistrationRefusal(tx, env)) ??
+      ((await ownsNumber(tx, row.phoneE164)) ? null : NUMBER_NOT_OWNED),
+  );
+}
+
 async function clientFor(db: Database, env: Env, orgId: string, deps: RegistrationDeps) {
   const apiKey = await withTenant(db, orgId, (tx) => telnyxApiKey(tx, env));
   return apiKey
@@ -381,8 +428,11 @@ async function save(
 /**
  * Moves the organization's registration as far as it can go now: up to three steps (submit, then a
  * campaign once the brand is verified, then the number once the campaign is approved). Provider
- * refusals are kept as the failure reason; outages leave the state for the next check. Returns the
- * registration as it stands, or null when there is none.
+ * refusals are kept as the failure reason; outages leave the state for the next check. Before each
+ * step, a registration the workspace may no longer make (an edition refuses it, or its number is
+ * not the workspace's own any more) is rejected instead, so nothing changes at the provider for a
+ * number the workspace does not own. Returns the registration as it stands, or null when there is
+ * none.
  */
 export async function advanceSmsRegistration(
   db: Database,
@@ -396,7 +446,18 @@ export async function advanceSmsRegistration(
       return row ?? null;
     });
   let row = await load();
-  if (!row || isSmsRegistrationDone(row.state) || row.state === 'otp_required') return row;
+  if (!row || isSmsRegistrationDone(row.state)) return row;
+  const stop = await stopReason(db, env, orgId, row);
+  if (stop !== null) {
+    logger.warn('messaging.sms_registration_stopped', { orgId, state: row.state });
+    await save(db, orgId, row.id, {
+      state: 'rejected',
+      failureReason: stop,
+      lastCheckedAt: new Date(),
+    });
+    return load();
+  }
+  if (row.state === 'otp_required') return row;
   const client = await clientFor(db, env, orgId, deps);
   if (!client) return row;
   for (
@@ -440,6 +501,8 @@ export type SubmitResult =
 /**
  * Starts (or, after a failure or rejection, restarts) the workspace's registration with these
  * details and runs the first steps now. A registration in progress or approved is not replaced.
+ * Refused, with nothing sent to the provider, when an edition refuses registrations for this
+ * workspace or the number is not one of the workspace's own (its provider key may open others).
  */
 export async function submitSmsRegistration(
   db: Database,
@@ -452,6 +515,9 @@ export async function submitSmsRegistration(
   const problem = detailsProblem(details);
   if (problem) return { kind: 'error', status: 400, message: problem };
   const stored = await withTenant(db, tenant.orgId, async (tx) => {
+    const refusal = await smsRegistrationRefusal(tx, env);
+    if (refusal !== null) return { refused: refusal };
+    if (!(await ownsNumber(tx, phoneE164))) return { refused: OWN_NUMBER_NEEDED };
     const [existing] = await tx.select().from(smsRegistration).limit(1).for('update');
     if (existing && existing.state !== 'failed' && existing.state !== 'rejected')
       return 'busy' as const;
@@ -495,7 +561,17 @@ export async function submitSmsRegistration(
   if (stored === 'busy') {
     return { kind: 'error', status: 409, message: 'A registration is already in progress.' };
   }
+  if (stored !== 'stored') return { kind: 'error', status: 422, message: stored.refused };
   return { kind: 'ok', registration: await advanceSmsRegistration(db, env, tenant.orgId, deps) };
+}
+
+/** The submission's answer for a number the workspace does not own. */
+export const OWN_NUMBER_NEEDED = "phone: Choose one of this workspace's own numbers.";
+
+/** An edition's refusal of the workspace's registration, as a submit result, or null. */
+async function refused(db: Database, env: Env, orgId: string): Promise<SubmitResult | null> {
+  const refusal = await withTenant(db, orgId, (tx) => smsRegistrationRefusal(tx, env));
+  return refusal === null ? null : { kind: 'error', status: 422, message: refusal };
 }
 
 /** Checks the sole proprietor's code; on success the registration moves on at once. */
@@ -506,6 +582,8 @@ export async function verifySmsRegistrationCode(
   pin: string,
   deps: RegistrationDeps = {},
 ): Promise<SubmitResult> {
+  const refusal = await refused(db, env, tenant.orgId);
+  if (refusal) return refusal;
   const row = await withTenant(db, tenant.orgId, async (tx) => {
     const [found] = await tx.select().from(smsRegistration).limit(1);
     return found;
@@ -548,6 +626,8 @@ export async function resendSmsRegistrationCode(
   tenant: Tenant,
   deps: RegistrationDeps = {},
 ): Promise<SubmitResult> {
+  const refusal = await refused(db, env, tenant.orgId);
+  if (refusal) return refusal;
   const row = await withTenant(db, tenant.orgId, async (tx) => {
     const [found] = await tx.select().from(smsRegistration).limit(1);
     return found;

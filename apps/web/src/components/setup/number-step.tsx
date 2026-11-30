@@ -1,5 +1,4 @@
 import { Button } from '@knoqra/ui';
-import { Link } from '@tanstack/react-router';
 import { RefreshCw, ShoppingBag } from 'lucide-react';
 import { useState } from 'react';
 import { ApiError, useMe } from '../../lib/api';
@@ -16,6 +15,7 @@ import { focusRing } from '../../lib/ui-classes';
 import { FormAlert } from '../form-alert';
 import { NumberSearch } from '../numbers/number-search';
 import { NumberStepSkeleton } from './setup-skeletons';
+import { SetupStepLink } from './setup-step-link';
 
 const USE_LABELS: Record<PhoneNumber['assignedUse'], string> = {
   unassigned: 'Not in use',
@@ -32,13 +32,12 @@ function SyncError({ error }: { error: unknown }) {
     return (
       <p role="alert" className="text-[14px] text-[color:var(--danger-text)] leading-snug">
         Connect Telnyx before syncing numbers.{' '}
-        <Link
-          to="/setup"
-          search={{ step: 'connect' }}
+        <SetupStepLink
+          step="connect"
           className="text-[color:var(--text)] underline underline-offset-4"
         >
           Go to Connect Telnyx
-        </Link>
+        </SetupStepLink>
       </p>
     );
   }

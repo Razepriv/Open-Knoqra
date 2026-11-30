@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { connectOwnTelnyx, PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 import { saveWithFreeCallerId } from './voice-helpers';
 
@@ -30,25 +31,60 @@ async function syncAndAssign(page: Page): Promise<void> {
   await page.getByRole('button', { name: 'Use for calls and messages' }).click();
 }
 
+/** The wizard's steps in this build: the edition that provides numbers keeps audio and test call. */
+const WIZARD_STEPS = PROVIDES_NUMBERS
+  ? ['Test audio', 'Test call']
+  : ['Connect Telnyx', 'Choose a number', 'Test audio', 'Test call'];
+
+/**
+ * Where the edition provides numbers, the wizard has no connect or number step: the test call still
+ * needs a provider and a number, so the workspace connects its own in Settings and assigns one of
+ * its numbers on the Numbers page.
+ */
+async function connectAndAssignOutsideTheWizard(page: Page): Promise<void> {
+  await connectOwnTelnyx(page);
+  await page.goto('/numbers');
+  await page.getByRole('button', { name: 'Sync numbers' }).click();
+  const use = page.getByRole('combobox', { name: 'Assigned use for +1 202 555 0100' });
+  await use.selectOption({ label: 'Calls and messages' }, PIPELINE);
+  await expect(
+    page.getByRole('list').getByRole('listitem').filter({ hasText: 'Number assigned' }),
+  ).toContainText('Pass', PIPELINE);
+}
+
 test('the wizard walks connect, number, audio and test call, and resumes from the server', async ({
   page,
 }) => {
   await signUp(page);
-  await page.goto('/setup');
-  await expect(stepHeading(page, 'Connect Telnyx')).toBeVisible();
-  await expect(
-    page.getByText('Stored encrypted. KNOQRA never shows the full key again.'),
-  ).toBeVisible();
-  await expect(page.getByLabel('API key')).toHaveAttribute('type', 'password');
-  await connectTelnyx(page);
-  await expect(page.getByRole('status').filter({ hasText: 'Telnyx credential' })).toContainText(
-    'Saved',
-    PIPELINE,
-  );
+  if (PROVIDES_NUMBERS) {
+    // Getting a number is the Numbers page's job: the connect and number steps go there.
+    for (const step of ['connect', 'number']) {
+      await page.goto(`/setup?step=${step}`);
+      await expect(page).toHaveURL(/\/numbers#get-a-number$/);
+      await expect(page.getByRole('heading', { level: 1, name: 'Numbers' })).toBeVisible();
+    }
+    await page.goto('/setup');
+    await expect(stepHeading(page, 'Test audio')).toBeVisible();
+    await expect(steps(page).getByRole('button')).toHaveCount(2);
+    await expect(page.getByText('Two short steps.', { exact: false })).toBeVisible();
+    await connectAndAssignOutsideTheWizard(page);
+    await page.goto('/setup');
+  } else {
+    await page.goto('/setup');
+    await expect(stepHeading(page, 'Connect Telnyx')).toBeVisible();
+    await expect(
+      page.getByText('Stored encrypted. KNOQRA never shows the full key again.'),
+    ).toBeVisible();
+    await expect(page.getByLabel('API key')).toHaveAttribute('type', 'password');
+    await connectTelnyx(page);
+    await expect(
+      page.getByRole('status').filter({ hasText: 'Phone provider credential' }),
+    ).toContainText('Saved', PIPELINE);
 
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await expect(stepHeading(page, 'Choose a number')).toBeVisible();
-  await syncAndAssign(page);
+    await page.getByRole('button', { name: 'Continue' }).click();
+    await expect(stepHeading(page, 'Choose a number')).toBeVisible();
+    await syncAndAssign(page);
+  }
 
   await expect(stepHeading(page, 'Test audio')).toBeVisible(PIPELINE);
   await page.getByRole('button', { name: 'Test microphone' }).click();
@@ -73,19 +109,27 @@ test('the wizard walks connect, number, audio and test call, and resumes from th
   await expect(page.getByText("Test call complete. You're ready to call.")).toBeVisible(PIPELINE);
 
   await page.goto('/setup');
-  for (const label of ['Connect Telnyx', 'Choose a number', 'Test audio', 'Test call']) {
+  await expect(steps(page).getByRole('button')).toHaveCount(WIZARD_STEPS.length);
+  for (const label of WIZARD_STEPS) {
     await expect(stepButton(page, `${label} (done)`)).toBeVisible(PIPELINE);
   }
   await expect(page.getByRole('region', { name: 'Setup complete' })).toBeVisible();
   await expect(page.getByRole('link', { name: 'Go to Calls' })).toBeVisible();
 });
 
-test('leaving at the number step and reopening /setup resumes there', async ({ page }) => {
+test('leaving at a later step and reopening /setup resumes there', async ({ page }) => {
   await signUp(page);
   await page.goto('/setup');
-  await connectTelnyx(page);
-  await page.getByRole('button', { name: 'Continue' }).click();
-  await expect(stepHeading(page, 'Choose a number')).toBeVisible();
+  // The number step, or the test call where the edition provides numbers (no number step there).
+  const [label, id] = PROVIDES_NUMBERS ? ['Test call', 'test_call'] : ['Choose a number', 'number'];
+  if (PROVIDES_NUMBERS) {
+    await expect(stepHeading(page, 'Test audio')).toBeVisible();
+    await stepButton(page, /Test call/).click();
+  } else {
+    await connectTelnyx(page);
+    await page.getByRole('button', { name: 'Continue' }).click();
+  }
+  await expect(stepHeading(page, label)).toBeVisible();
   // The step change saves where the person was; wait for it before leaving.
   await expect
     .poll(async () => {
@@ -93,10 +137,10 @@ test('leaving at the number step and reopening /setup resumes there', async ({ p
       const body = (await response.json()) as { data: { lastStep: string | null } };
       return body.data.lastStep;
     }, PIPELINE)
-    .toBe('number');
+    .toBe(id);
 
   await page.goto('/setup');
-  await expect(stepHeading(page, 'Choose a number')).toBeVisible(PIPELINE);
+  await expect(stepHeading(page, label)).toBeVisible(PIPELINE);
 });
 
 test('a blocked microphone says so and offers Try again', async ({ page }) => {

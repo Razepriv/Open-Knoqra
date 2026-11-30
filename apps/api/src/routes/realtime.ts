@@ -2,7 +2,12 @@ import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import type { AppEnv } from '../lib/context';
 import { fail } from '../lib/envelope';
-import { REALTIME_USER_HEADER } from '../lib/realtime';
+import {
+  REALTIME_SESSION_CREATED_HEADER,
+  REALTIME_SESSION_EXPIRES_HEADER,
+  REALTIME_SESSION_HEADER,
+  REALTIME_USER_HEADER,
+} from '../lib/realtime';
 
 export const REALTIME_PATH = '/api/v1/realtime';
 
@@ -25,14 +30,22 @@ export const realtimeGuard = createMiddleware<AppEnv>(async (c, next) => {
 
 /**
  * `GET /api/v1/realtime`: hands the authenticated socket to the organization's OrgRealtime
- * object, tagged with the user id. Not part of the OpenAPI document (it is not a JSON endpoint).
+ * object, tagged with the user id and bound to the session (its id, creation and expiry), so the
+ * socket ends when the session does. Not part of the OpenAPI document (it is not a JSON endpoint).
  */
 export const realtime = new Hono<AppEnv>().get(REALTIME_PATH, (c) => {
   const { orgId, userId } = c.var.tenant;
+  const { id: sessionId, expiresAt, createdAt } = c.var.session.session;
   const stub = c.env.ORG_REALTIME.get(c.env.ORG_REALTIME.idFromName(orgId));
   return stub.fetch(
     new Request('https://do/connect', {
-      headers: { upgrade: 'websocket', [REALTIME_USER_HEADER]: userId },
+      headers: {
+        upgrade: 'websocket',
+        [REALTIME_USER_HEADER]: userId,
+        [REALTIME_SESSION_HEADER]: sessionId,
+        [REALTIME_SESSION_EXPIRES_HEADER]: String(new Date(expiresAt).getTime()),
+        [REALTIME_SESSION_CREATED_HEADER]: String(new Date(createdAt).getTime()),
+      },
     }),
   );
 });

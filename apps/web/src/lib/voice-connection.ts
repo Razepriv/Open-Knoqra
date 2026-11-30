@@ -171,11 +171,30 @@ const SAVE_COPY: Record<number, string> = {
   503: 'Voice credentials are not set up on this server yet.',
 };
 
+/**
+ * A save the server refused after asking Telnyx about the key and the connection id, in our words;
+ * null for any other failure.
+ */
+export function connectionCheckCopy(error: ApiError): string | null {
+  if (error.status === 422 && error.code === 'provider_auth') {
+    return 'Telnyx did not accept this API key. Check it and try again.';
+  }
+  if (error.status === 422 && error.code === 'validation_error') {
+    return "This connection id isn't on the Telnyx account of this API key. Check both in the Telnyx portal.";
+  }
+  if (error.status === 502 && error.code === 'provider_unavailable') {
+    return 'Telnyx could not be reached to check the connection. Try again in a minute.';
+  }
+  return null;
+}
+
 /** Our wording for a failed save or disconnect; never the server's text. */
 export function voiceConnectionErrorCopy(error: unknown): string {
   if (error instanceof ApiError) {
     // The server's conflict text names the provider connected instead ("Disconnect Plivo first").
     if (error.code === 'connector_conflict') return error.message;
+    const checked = connectionCheckCopy(error);
+    if (checked) return checked;
     if (error.code === 'validation_error' && error.status === 400) {
       return 'Some details were not accepted. Check them and try again.';
     }

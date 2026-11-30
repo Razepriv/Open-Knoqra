@@ -2,7 +2,14 @@ import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test'
 import { env } from 'cloudflare:workers';
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { defaultComplianceTexts } from '@knoqra/core';
-import { channelConnection, conversation, message, smsRegistration, withTenant } from '@knoqra/db';
+import {
+  channelConnection,
+  conversation,
+  message,
+  phoneNumber,
+  smsRegistration,
+  withTenant,
+} from '@knoqra/db';
 import type { NumbersProvider } from '@knoqra/providers';
 import { and, eq, inArray } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
@@ -11,7 +18,11 @@ import { requestAuth } from '../src/lib/auth-context';
 import type { AppEnv } from '../src/lib/context';
 import { requestDb } from '../src/lib/db';
 import { INTERRUPTED_FAILURE, sweepOrgDispatch } from '../src/messaging/dispatch-sweep';
-import { advanceSmsRegistration } from '../src/messaging/sms-registration';
+import {
+  advanceSmsRegistration,
+  NUMBER_NOT_OWNED,
+  OWN_NUMBER_NEEDED,
+} from '../src/messaging/sms-registration';
 import { insertMessage } from '../src/messaging/store';
 import { tenant } from '../src/middleware/tenant';
 import { messagingChannelsRoutes } from '../src/routes/messaging-channels';
@@ -391,6 +402,62 @@ describe('SMS Enable (10DLC through the workspace provider account)', () => {
         })
       ).status,
     ).toBe(409);
+  });
+
+  it('refuses a number that is not one of the workspace’s own, before any provider call', async () => {
+    // A key that opens a shared account (KNOQRA's platform account) finds every number on it, so
+    // the provider's answer never decides whose number it is.
+    const owner = await connectedOwner('sms-foreign');
+    const foreign = '+12025550198';
+    const shared = tenDlcAccount(foreign);
+    const r = await channelsRequest(
+      shared.impl,
+      owner.cookie,
+      '/api/v1/messaging/sms/registration',
+      { method: 'POST', body: JSON.stringify(details('private_profit', foreign)) },
+    );
+    expect(r.status).toBe(422);
+    expect(((await r.json()) as { error: { message: string } }).error.message).toBe(
+      OWN_NUMBER_NEEDED,
+    );
+    expect(shared.calls).toEqual([]);
+    const rows = await withAppDb((db) =>
+      withTenant(db, owner.orgId, (tx) => tx.select().from(smsRegistration)),
+    );
+    expect(rows).toEqual([]);
+  });
+
+  it('stops a registration whose number left the workspace, before it touches the number again', async () => {
+    const owner = await connectedOwner('sms-left');
+    const account = tenDlcAccount(owner.number);
+    const submitted = await data<Channels>(
+      await channelsRequest(account.impl, owner.cookie, '/api/v1/messaging/sms/registration', {
+        method: 'POST',
+        body: JSON.stringify(details('private_profit', owner.number)),
+      }),
+    );
+    expect(submitted.sms.registration?.state).toBe('campaign_pending');
+    // The next sync no longer lists the number: it is not the workspace's any more.
+    await withAppDb((db) =>
+      withTenant(db, owner.orgId, (tx) =>
+        tx
+          .update(phoneNumber)
+          .set({ status: 'inactive', assignedUse: 'unassigned' })
+          .where(eq(phoneNumber.e164, owner.number)),
+      ),
+    );
+    account.state.campaign = 'MNO_PROVISIONED';
+    account.calls.length = 0;
+    const stopped = await withAppDb((db) =>
+      advanceSmsRegistration(db, telnyxEnv, owner.orgId, { fetch: account.impl }),
+    );
+    expect(stopped).toMatchObject({ state: 'rejected', failureReason: NUMBER_NOT_OWNED });
+    // Never assigned to the campaign, and the cron leaves a rejected registration alone.
+    expect(account.calls).toEqual([]);
+    await withAppDb((db) =>
+      advanceSmsRegistration(db, telnyxEnv, owner.orgId, { fetch: account.impl }),
+    );
+    expect(account.calls).toEqual([]);
   });
 });
 

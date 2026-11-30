@@ -193,6 +193,54 @@ export function passwordResetEmail(ctx: EmailContext, data: PasswordResetData): 
   return { subject, html, text };
 }
 
+export interface ConfirmEmailData {
+  email: string;
+  /** The Desk page that confirms the address when its button is pressed. */
+  url: string;
+  /** How long the link works, in hours. */
+  hours: number;
+  /** The account was just created. Otherwise someone asked to check an existing account's address. */
+  newAccount: boolean;
+}
+
+/**
+ * The email that confirms an address. Nobody has proven they own it yet, so it carries only fixed
+ * words, the address itself and the link. Never the name or workspace name someone typed: those
+ * wait for the welcome email, which goes out once the address is confirmed. The link opens a page
+ * with a button, so a mail service that checks links confirms nothing.
+ */
+export function confirmEmailEmail(ctx: EmailContext, data: ConfirmEmailData): RenderedEmail {
+  const subject = `Confirm your email for ${BRAND_NAME}`;
+  const lifetime = `${data.hours} hours`;
+  const lede = data.newAccount
+    ? `A ${BRAND_NAME} account was just created with ${data.email}. If it was you, open the link and confirm the address there.`
+    : `We were asked to confirm that ${data.email} belongs to a ${BRAND_NAME} account. If you asked, open the link and confirm the address there.`;
+  const unexpected = data.newAccount
+    ? 'Did not sign up? Ignore this email and do not confirm. To take the account over, choose Forgot password on the sign-in page:'
+    : 'Did not ask for this? Ignore this email and do not confirm. If the account is not yours, choose Forgot password on the sign-in page to take it over:';
+  const reason = data.newAccount
+    ? `You’re getting this because a ${BRAND_NAME} account was created with ${data.email}.`
+    : `You’re getting this because someone asked to confirm ${data.email} for a ${BRAND_NAME} account.`;
+  const { html, text } = renderLayout({
+    subject,
+    preheader: `Confirm this address in one step. The link works for ${lifetime}.`,
+    eyebrow: 'Confirm your email',
+    meta: `Link expires in ${lifetime}`,
+    title: 'Confirm your email address',
+    lede,
+    body: [
+      button({ label: 'Confirm my email', href: data.url }),
+      note(`The link works for ${lifetime}. If the button does not work, copy it:`),
+      rawLink(data.url),
+      divider(),
+      note(`${unexpected} the reset link comes to this address and signs everyone else out.`),
+    ],
+    assetOrigin: ctx.assetOrigin ?? ctx.deskOrigin,
+    footer: { reason, postalAddress: ctx.postalAddress },
+  });
+  return { subject, html, text };
+}
+
 export interface PostsDigestData {
   posts: readonly PostSummary[];
   /** The blog's home page. */

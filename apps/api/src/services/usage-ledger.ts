@@ -128,6 +128,12 @@ const REF_DESCRIPTION: Readonly<Record<string, Partial<Record<LedgerKind, string
     capture: 'Number charge',
     release: 'Hold released',
   },
+  // An edition's WhatsApp signup fee: held when the link is made, charged when it completes.
+  whatsapp_signup: {
+    reserve: 'Hold for WhatsApp setup',
+    capture: 'WhatsApp setup',
+    release: 'Hold released',
+  },
 };
 
 export function describeEntry(

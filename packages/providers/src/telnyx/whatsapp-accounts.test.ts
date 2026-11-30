@@ -46,7 +46,7 @@ describe('whatsappStateOf', () => {
     expect(whatsappStateOf(number({ status: 'deleted' }), approved)).toBe('rejected');
   });
 
-  it('collects each number with its display name and quality rating', () => {
+  it('collects each number with its display name, quality rating and account', () => {
     const facts = whatsappFactsByNumber(
       [number(), number({ phone_number: '+12025550101', waba_id: 'w9', display_name: ' ' })],
       [approved],
@@ -55,11 +55,13 @@ describe('whatsappStateOf', () => {
       state: 'approved',
       displayName: 'Example',
       qualityRating: 'GREEN',
+      wabaId: 'w1',
     });
     expect(facts.get('+12025550101')).toEqual({
       state: 'pending',
       displayName: null,
       qualityRating: 'GREEN',
+      wabaId: 'w9',
     });
   });
 });

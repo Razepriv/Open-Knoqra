@@ -49,9 +49,17 @@ export function authPost(path: string, body: unknown): Promise<Response> {
   });
 }
 
-/** Signs up through Better Auth and returns the session cookie header. */
+/**
+ * Signs up through Better Auth, with the terms consent the server requires, and returns the
+ * session cookie header.
+ */
 export async function signUp(email: string, name = 'Test User'): Promise<string> {
-  const r = await authPost('/api/auth/sign-up/email', { email, password: PASSWORD, name });
+  const r = await authPost('/api/auth/sign-up/email', {
+    email,
+    password: PASSWORD,
+    name,
+    acceptTerms: true,
+  });
   if (r.status !== 200) throw new Error(`sign-up failed: ${r.status} ${await r.text()}`);
   return cookieHeader(r);
 }
@@ -188,6 +196,27 @@ export async function seedSyncedNumber(
       }),
     ),
   );
+}
+
+/**
+ * A Telnyx `GET /v2/credential_connections/:id` stand-in for the check that a saved key holds its
+ * connection (connectors/ownership.ts), where real providers run: any key holds the connections in
+ * `held` (by default the one saveTelnyxCredential stores), and another id answers 404. Any other
+ * request throws, so no test reaches the network. Stub it as the global fetch.
+ */
+export function credentialConnectionsFetch(held: Iterable<string> = ['1234567890']) {
+  const connections = new Set(held);
+  const impl = (async (input: RequestInfo | URL) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const match = /^\/v2\/credential_connections\/([^/]+)$/.exec(url.pathname);
+    if (!match) throw new Error(`unexpected network call: ${url.pathname}`);
+    const id = decodeURIComponent(match[1] as string);
+    if (!connections.has(id)) {
+      return Response.json({ errors: [{ code: '10005' }] }, { status: 404 });
+    }
+    return Response.json({ data: { id, record_type: 'credential_connection' } });
+  }) as typeof fetch;
+  return { impl };
 }
 
 /**

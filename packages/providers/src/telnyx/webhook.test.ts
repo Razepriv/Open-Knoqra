@@ -484,6 +484,13 @@ describe('telnyxOutboundStart', () => {
     });
   });
 
+  it('reads a connection id too long for a JSON number as unknown, never as a wrong one', () => {
+    const body = fixtureJson('call-initiated-outgoing');
+    // 19 digits, like Telnyx's own ids: JSON.parse has already lost the last ones.
+    body.data.payload.connection_id = JSON.parse('1234567890123456789');
+    expect(telnyxOutboundStart(body)).toMatchObject({ connectionId: null });
+  });
+
   it('never reads an incoming call, a call without a direction, or another event', () => {
     const incoming = fixtureJson('call-initiated-outgoing');
     incoming.data.payload.direction = 'incoming';
@@ -494,6 +501,14 @@ describe('telnyxOutboundStart', () => {
     expect(telnyxOutboundStart(fixtureJson('call-answered'))).toBeNull();
     expect(telnyxOutboundStart({ data: {} })).toBeNull();
     expect(telnyxOutboundStart(null)).toBeNull();
+  });
+
+  it('reads an outgoing call with a blank caller id as one that shows none', () => {
+    const body = fixtureJson('call-initiated-outgoing');
+    body.data.payload.from = '';
+    expect(telnyxOutboundStart(body)).toMatchObject({ from: null });
+    body.data.payload.from = '  ';
+    expect(telnyxOutboundStart(body)).toMatchObject({ from: null });
   });
 
   it('keeps reading the event when connection_id has an unexpected shape', () => {

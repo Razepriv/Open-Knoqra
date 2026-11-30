@@ -40,7 +40,10 @@ export async function scheduleMeterStep(
 
 /**
  * Plans the first extension when a call that holds minutes is answered: a minute before its first
- * block runs out. Calls without a hold (an inbound call nobody answered in KNOQRA) are not metered.
+ * block runs out. An answered call that holds nothing carries a cut-off instead (an inbound call
+ * answered at the provider whose first block the wallet refused, events/call-apply.ts): its
+ * cut-off step is planned for then, with 0 paid minutes. Any other call without a hold is not
+ * metered.
  */
 export async function startCallMeter(
   env: Pick<Env, 'PROVIDER_EVENTS'>,
@@ -48,7 +51,17 @@ export async function startCallMeter(
   json: CallJson,
   now: Date = new Date(),
 ): Promise<void> {
-  if (json.state !== 'connected' || json.answeredAt === null || json.paidUntil === null) return;
+  if (json.state !== 'connected' || json.answeredAt === null) return;
+  if (json.paidUntil === null) {
+    if (!json.cutOff) return;
+    await scheduleMeterStep(
+      env,
+      { kind: 'call.meter', step: 'cutoff', orgId, callId: json.id, paidMinutes: 0 },
+      new Date(json.cutOff.at),
+      now,
+    );
+    return;
+  }
   const answeredAt = new Date(json.answeredAt);
   const paidMinutes = Math.round((Date.parse(json.paidUntil) - answeredAt.getTime()) / 60_000);
   if (paidMinutes <= 0) return;

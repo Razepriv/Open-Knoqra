@@ -3,6 +3,7 @@ import { env } from 'cloudflare:workers';
 import {
   auditEvent,
   member,
+  phoneNumber,
   providerCredential,
   providerNumberRoute,
   withTenant,
@@ -14,7 +15,17 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import type { Env } from '../src/env';
 import { syncNumbers } from '../src/services/numbers';
-import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
+import {
+  api,
+  get,
+  post,
+  saveTelnyxCredential,
+  seedSyncedNumber,
+  signUp,
+  uniqueEmail,
+  withAdminDb,
+  withAppDb,
+} from './helpers';
 
 type Envelope<T> = { data: T | null; error: { code: string; message: string } | null };
 type NumberJson = {
@@ -103,16 +114,43 @@ describe('numbers on the fake provider', () => {
         withTenant(db, orgId, (tx) => syncNumbers(tx, orgId, 'fake', reduced, new Date())),
       );
     expect(await run()).toEqual({ added: 0, updated: 2, deactivated: 1 });
+    // The row is kept, inactive and unassigned.
+    const [kept] = await withAppDb((db) =>
+      withTenant(db, orgId, (tx) =>
+        tx.select().from(phoneNumber).where(eq(phoneNumber.id, n100.id)),
+      ),
+    );
+    expect(kept).toMatchObject({ status: 'inactive', assignedUse: 'unassigned' });
+    // Never bought here, so it is no number of this workspace any more: not listed.
     const after = await list(cookie);
-    expect(after).toHaveLength(3);
-    expect(byE164(after, '+12025550100')).toMatchObject({
-      status: 'inactive',
-      assignedUse: 'unassigned',
-    });
-    // Inactive numbers sort after active ones.
-    expect(after.map((n) => n.status)).toEqual(['active', 'active', 'inactive']);
+    expect(after.map((n) => n.e164)).toEqual(['+12025550101', '+12025550102']);
     expect((await run()).deactivated).toBe(0);
     expect((await patch(n100.id, cookie, { assignedUse: 'calls' })).status).toBe(409);
+  });
+
+  it('never lets an older list take away a number a newer sync already saw', async () => {
+    const { cookie, orgId } = await newOrg('num-stale');
+    // The older list was read before the newer sync below ran (as the cron's can be, while a
+    // purchase's own sync commits first).
+    const olderListedAt = new Date(Date.now() - 60_000);
+    await sync(cookie);
+    const all = await new FakeProvider({ webhookSecret: 'x' }).listNumbers();
+    const older: NumbersProvider = { listNumbers: async () => all.slice(1) };
+    const run = (listedAt: Date) =>
+      withAppDb((db) =>
+        withTenant(db, orgId, (tx) =>
+          syncNumbers(tx, orgId, 'fake', older, new Date(), { listedAt }),
+        ),
+      );
+    // Nothing is taken away, and no row is overwritten with the older list's columns.
+    expect(await run(olderListedAt)).toEqual({ added: 0, updated: 0, deactivated: 0 });
+    expect((await list(cookie)).map((n) => n.e164)).toEqual([
+      '+12025550100',
+      '+12025550101',
+      '+12025550102',
+    ]);
+    // A list read after that sync does judge the number.
+    expect((await run(new Date())).deactivated).toBe(1);
   });
 
   it('assigns, and moves the calls use off the previous number', async () => {
@@ -349,7 +387,23 @@ describe('numbers on the telnyx provider', () => {
     await freeRoute('+12025550133');
   });
 
-  it('a messages-only assignment leaves the caller id and routes alone', async () => {
+  const routesOf = async (orgId: string) =>
+    (
+      await withAdminDb((db) =>
+        db.select().from(providerNumberRoute).where(eq(providerNumberRoute.organizationId, orgId)),
+      )
+    )
+      .map((x) => x.e164)
+      .sort();
+
+  const callerIdOf = async (orgId: string) =>
+    (
+      await withAdminDb((db) =>
+        db.select().from(providerCredential).where(eq(providerCredential.organizationId, orgId)),
+      )
+    )[0]?.callerIdE164;
+
+  it('a messages-only assignment keeps the caller id and routes the number’s calls', async () => {
     const { cookie, orgId } = await newOrg('num-telnyx-msg');
     await connect(cookie, '+12025550135');
     await freeRoute('+12025550136');
@@ -360,14 +414,54 @@ describe('numbers on the telnyx provider', () => {
       assignedUse: 'messages',
     });
     expect(r.status).toBe(200);
-    const [credential] = await withAdminDb((db) =>
-      db.select().from(providerCredential).where(eq(providerCredential.organizationId, orgId)),
-    );
-    expect(credential?.callerIdE164).toBe('+12025550135');
-    const routes = await withAdminDb((db) =>
-      db.select().from(providerNumberRoute).where(eq(providerNumberRoute.organizationId, orgId)),
-    );
-    expect(routes.map((x) => x.e164)).toEqual(['+12025550135']);
+    expect(await callerIdOf(orgId)).toBe('+12025550135');
+    // The caller id typed at connect was not synced then, so only the assigned number routes.
+    expect(await routesOf(orgId)).toEqual(['+12025550136']);
+  });
+
+  it('keeps every used number’s inbound route when the calls number changes', async () => {
+    const { cookie, orgId } = await newOrg('num-telnyx-two');
+    const first = '+12025550137';
+    const second = '+12025550138';
+    await connect(cookie, first);
+    await freeRoute(second);
+    stubTelnyx([first, second]);
+    const items = await itemsOf(await request('/api/v1/numbers/sync', cookie, 'POST', {}));
+    for (const e164 of [first, second]) {
+      const r = await request(`/api/v1/numbers/${byE164(items, e164).id}`, cookie, 'PATCH', {
+        assignedUse: 'calls_and_messages',
+      });
+      expect(r.status).toBe(200);
+    }
+    // The first number now carries messages only, and its calls still reach this workspace.
+    expect(await routesOf(orgId)).toEqual([first, second]);
+    expect(await callerIdOf(orgId)).toBe(second);
+  });
+
+  it('drops the route and the caller id of a number the provider no longer lists', async () => {
+    const { cookie, orgId } = await newOrg('num-telnyx-gone');
+    const kept = '+12025550139';
+    const gone = '+12025550140';
+    await connect(cookie, kept);
+    await freeRoute(gone);
+    stubTelnyx([kept, gone]);
+    const items = await itemsOf(await request('/api/v1/numbers/sync', cookie, 'POST', {}));
+    for (const [e164, use] of [
+      [kept, 'messages'],
+      [gone, 'calls'],
+    ] as const) {
+      const r = await request(`/api/v1/numbers/${byE164(items, e164).id}`, cookie, 'PATCH', {
+        assignedUse: use,
+      });
+      expect(r.status).toBe(200);
+    }
+    expect(await routesOf(orgId)).toEqual([kept, gone]);
+    expect(await callerIdOf(orgId)).toBe(gone);
+    // The number left the account (released in the portal, say).
+    stubTelnyx([kept]);
+    expect((await request('/api/v1/numbers/sync', cookie, 'POST', {})).status).toBe(200);
+    expect(await routesOf(orgId)).toEqual([kept]);
+    expect(await callerIdOf(orgId)).toBeNull();
   });
 
   it('a provider failure is 502 provider_unavailable with no provider text', async () => {
@@ -403,5 +497,70 @@ describe('numbers on the telnyx provider', () => {
     await waitOnExecutionContext(ctx);
     expect(r.status).toBe(409);
     expect(((await r.json()) as Envelope<unknown>).error?.code).toBe('voice_not_configured');
+  });
+});
+
+describe('numbers on Telnyx: inbound routes', () => {
+  const randomDigits = (n: number) =>
+    Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
+  const usNumber = () => `+1202555${randomDigits(4)}`;
+  const routeOf = async (e164: string) =>
+    (
+      await withAdminDb((db) =>
+        db
+          .select({ orgId: providerNumberRoute.organizationId })
+          .from(providerNumberRoute)
+          .where(
+            and(eq(providerNumberRoute.provider, 'telnyx'), eq(providerNumberRoute.e164, e164)),
+          ),
+      )
+    )[0]?.orgId ?? null;
+  const clearRoute = (e164: string) =>
+    withAdminDb((db) =>
+      db
+        .delete(providerNumberRoute)
+        .where(and(eq(providerNumberRoute.provider, 'telnyx'), eq(providerNumberRoute.e164, e164))),
+    );
+
+  it('gives a number in use back the inbound route it lost, never another workspace’s', async () => {
+    const mine = await newOrg('num-route-mine');
+    const other = await newOrg('num-route-other');
+    await saveTelnyxCredential(mine.orgId, null);
+    const lost = usNumber();
+    const held = usNumber();
+    const idle = usNumber();
+    const earlier = new Date(Date.now() - 60_000);
+    for (const e164 of [lost, held, idle]) await clearRoute(e164);
+    // In use, but its route went when another number was claimed (the old claim deleted them).
+    await seedSyncedNumber(mine.orgId, lost, { assignedUse: 'messages', lastSyncedAt: earlier });
+    // In use, but another workspace holds its route: the sync leaves that to the owner's review.
+    await seedSyncedNumber(mine.orgId, held, { assignedUse: 'calls', lastSyncedAt: earlier });
+    await withAdminDb((db) =>
+      db
+        .insert(providerNumberRoute)
+        .values({ provider: 'telnyx', e164: held, organizationId: other.orgId }),
+    );
+    // Never assigned: no route.
+    await seedSyncedNumber(mine.orgId, idle, { lastSyncedAt: earlier });
+
+    const [template] = await new FakeProvider({ webhookSecret: 'x' }).listNumbers();
+    if (!template) throw new Error('no fake number');
+    const listing: NumbersProvider = {
+      listNumbers: async () =>
+        [lost, held, idle].map((e164) => ({
+          ...template,
+          e164,
+          providerNumberId: `tn-${e164.slice(1)}`,
+          status: 'active' as const,
+        })),
+    };
+    await withAppDb((db) =>
+      withTenant(db, mine.orgId, (tx) =>
+        syncNumbers(tx, mine.orgId, 'telnyx', listing, new Date()),
+      ),
+    );
+    expect(await routeOf(lost)).toBe(mine.orgId);
+    expect(await routeOf(held)).toBe(other.orgId);
+    expect(await routeOf(idle)).toBeNull();
   });
 });

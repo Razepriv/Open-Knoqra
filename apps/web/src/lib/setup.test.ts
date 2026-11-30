@@ -1,14 +1,41 @@
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import type { DeskExtension } from '../extensions';
 import {
+  editionProvidesNumbers,
+  firstStepToDo,
   initialStep,
   isFakeProvider,
   nextStep,
+  ownProviderActions,
   parseSetupStep,
+  resumePoint,
   SETUP_STEP_LABELS,
   SETUP_STEPS,
+  type SetupStep,
   setupPath,
+  stepOnNumbersPage,
   stepToPin,
+  wizardSteps,
 } from './setup';
+
+// The open-source build has no extensions; KNOQRA Cloud's sets `providesNumbers`. Each test picks.
+const editions = vi.hoisted(() => ({ list: [] as DeskExtension[] }));
+vi.mock('../extensions', () => ({ deskExtensions: () => editions.list }));
+
+const withNumbers = () => {
+  editions.list = [{ name: 'test', providesNumbers: true }];
+};
+
+afterEach(() => {
+  editions.list = [];
+});
+
+/** Setup progress with the given steps done. */
+const progress = (done: readonly SetupStep[], lastStep: SetupStep | null = null) => ({
+  steps: SETUP_STEPS.map((id) => ({ id, done: done.includes(id) })),
+  currentStep: SETUP_STEPS.find((id) => !done.includes(id)) ?? null,
+  lastStep,
+});
 
 describe('setupPath', () => {
   it('returns the bare path without a step', () => {
@@ -16,6 +43,70 @@ describe('setupPath', () => {
   });
   it.each(SETUP_STEPS)('adds the %s step', (step) => {
     expect(setupPath(step)).toBe(`/setup?step=${step}`);
+  });
+  it('sends the connect and number steps to Numbers when the edition provides numbers', () => {
+    withNumbers();
+    expect(setupPath('connect')).toBe('/numbers#get-a-number');
+    expect(setupPath('number')).toBe('/numbers#get-a-number');
+    expect(setupPath('audio')).toBe('/setup?step=audio');
+    expect(setupPath('test_call')).toBe('/setup?step=test_call');
+    expect(setupPath()).toBe('/setup');
+  });
+});
+
+describe('the edition flag', () => {
+  it('is off without extensions, and off for an extension that does not set it', () => {
+    expect(editionProvidesNumbers()).toBe(false);
+    editions.list = [{ name: 'other' }];
+    expect(editionProvidesNumbers()).toBe(false);
+    expect(wizardSteps()).toEqual(SETUP_STEPS);
+    expect(SETUP_STEPS.some(stepOnNumbersPage)).toBe(false);
+  });
+
+  it('hands the connect and number steps to Numbers and keeps the rest in the wizard', () => {
+    withNumbers();
+    expect(editionProvidesNumbers()).toBe(true);
+    expect(wizardSteps()).toEqual(['audio', 'test_call']);
+    expect(SETUP_STEPS.filter(stepOnNumbersPage)).toEqual(['connect', 'number']);
+  });
+});
+
+describe('firstStepToDo', () => {
+  it('is the first of the four steps not done', () => {
+    expect(firstStepToDo(progress([]))).toBe('connect');
+    expect(firstStepToDo(progress(['connect']))).toBe('number');
+    expect(firstStepToDo(progress(SETUP_STEPS))).toBeNull();
+  });
+  it('skips the connect and number steps when the edition provides numbers', () => {
+    withNumbers();
+    expect(firstStepToDo(progress([]))).toBe('audio');
+    expect(firstStepToDo(progress(['audio']))).toBe('test_call');
+    expect(firstStepToDo(progress(['audio', 'test_call']))).toBeNull();
+  });
+});
+
+describe('resumePoint', () => {
+  it("passes the server's progress through in the open-source build", () => {
+    expect(resumePoint(progress([], 'number'))).toEqual({
+      currentStep: 'connect',
+      lastStep: 'number',
+    });
+    expect(resumePoint(progress(SETUP_STEPS))).toEqual({ currentStep: null, lastStep: null });
+  });
+  it('resumes in the wizard steps when the edition provides numbers', () => {
+    withNumbers();
+    // The server still says `connect`: the wizard opens on its own first step instead.
+    expect(resumePoint(progress([], 'number'))).toEqual({ currentStep: 'audio', lastStep: null });
+    expect(resumePoint(progress(['audio'], 'audio'))).toEqual({
+      currentStep: 'test_call',
+      lastStep: 'audio',
+    });
+    expect(resumePoint(progress(['audio', 'test_call']))).toEqual({
+      currentStep: 'audio',
+      lastStep: null,
+    });
+    expect(initialStep(undefined, resumePoint(progress([], 'connect')))).toBe('audio');
+    expect(stepToPin(undefined, resumePoint(progress([])))).toBe('audio');
   });
 });
 
@@ -82,5 +173,35 @@ describe('stepToPin', () => {
   });
   it('leaves a URL step alone', () => {
     expect(stepToPin('number', { currentStep: 'connect', lastStep: null })).toBeUndefined();
+  });
+});
+
+describe('ownProviderActions', () => {
+  const credential = (status: 'pass' | 'fail' | 'pending') => [
+    { id: 'credential' as const, status },
+  ];
+
+  it('offers them in the open-source build, whatever the credential check says', () => {
+    expect(ownProviderActions({ credentialSource: null, checks: credential('fail') })).toBe(true);
+    expect(ownProviderActions({ credentialSource: 'own', checks: credential('pass') })).toBe(true);
+  });
+
+  it('offers them where the edition provides numbers only for an own credential that passes', () => {
+    withNumbers();
+    expect(ownProviderActions({ credentialSource: null, checks: credential('fail') })).toBe(false);
+    expect(ownProviderActions({ credentialSource: 'own', checks: credential('pending') })).toBe(
+      false,
+    );
+    expect(ownProviderActions({ credentialSource: 'own', checks: credential('pass') })).toBe(true);
+  });
+
+  it('never offers them for a connection the edition manages', () => {
+    expect(ownProviderActions({ credentialSource: 'managed', checks: credential('pass') })).toBe(
+      false,
+    );
+    withNumbers();
+    expect(ownProviderActions({ credentialSource: 'managed', checks: credential('pass') })).toBe(
+      false,
+    );
   });
 });

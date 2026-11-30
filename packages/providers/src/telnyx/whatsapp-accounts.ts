@@ -41,6 +41,8 @@ export interface WhatsAppNumberFacts {
   state: WhatsAppState;
   displayName: string | null;
   qualityRating: string | null;
+  /** Meta's WABA id the number belongs to, or null when Telnyx did not say. */
+  wabaId: string | null;
 }
 
 /** Meta number statuses that mean the number can no longer send. */
@@ -86,6 +88,7 @@ export function whatsappFactsByNumber(
       state: whatsappStateOf(number, account),
       displayName: number.display_name?.trim() || null,
       qualityRating: number.quality_rating?.trim() || null,
+      wabaId: number.waba_id?.trim() || null,
     });
   }
   return facts;

@@ -18,7 +18,7 @@ import {
 
 type MeBody = {
   data: {
-    user: { id: string; name: string; email: string };
+    user: { id: string; name: string; email: string; emailConfirmationNeeded: boolean };
     organization: { id: string; name: string; role: string };
   } | null;
   error: { code: string; message: string } | null;
@@ -40,7 +40,12 @@ describe('sign-up and /api/v1/me', () => {
     expect(r.status).toBe(200);
     const body = (await r.json()) as MeBody;
     expect(body.error).toBeNull();
-    expect(body.data?.user).toEqual({ id: expect.any(String), name: 'Ana Silva', email });
+    expect(body.data?.user).toEqual({
+      id: expect.any(String),
+      name: 'Ana Silva',
+      email,
+      emailConfirmationNeeded: true,
+    });
     expect(body.data?.organization).toMatchObject({
       id: expect.any(String),
       name: "Ana Silva's workspace",
@@ -165,6 +170,7 @@ describe('email and password policy', () => {
       email: uniqueEmail('short'),
       password: 'elevenchars',
       name: 'Short Password',
+      acceptTerms: true,
     });
     expect(r.status).toBe(400);
   });
@@ -192,7 +198,7 @@ describe('email and password policy', () => {
     const before = sentEmails.length;
     await authPost('/api/auth/request-password-reset', { email, redirectTo: '/reset-password' });
     const text = sentEmails.slice(before).find((m) => m.to === email)?.text ?? '';
-    const token = /reset-password\/([^?\s]+)/.exec(text)?.[1];
+    const token = /reset-password#token=([A-Za-z0-9_-]+)/.exec(text)?.[1];
     expect(token).toBeTruthy();
 
     const reset = await authPost('/api/auth/reset-password', {
@@ -210,6 +216,7 @@ describe('display name rules on the Better Auth endpoints', () => {
       email: uniqueEmail('name-rule'),
       password: PASSWORD,
       name,
+      acceptTerms: true,
     });
 
   it('rejects a sign-up name longer than 120 characters with 400', async () => {

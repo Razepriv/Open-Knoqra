@@ -499,6 +499,19 @@ export function useSetLiveSender() {
   });
 }
 
+/** Owners and admins: reads Meta's statuses for the WhatsApp templates now. */
+export function useSyncTemplates() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async () =>
+      throwIfFailed(
+        await api.POST('/api/v1/messaging/templates/sync', {}),
+        'Could not check templates with Meta.',
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messaging-templates'] }),
+  });
+}
+
 /** Owners and admins: records that Meta approved a pending WhatsApp template. */
 export function useApproveTemplate() {
   const queryClient = useQueryClient();

@@ -14,33 +14,85 @@ import { logger } from './logger';
  * counts per isolate only: these bindings are the limit that holds.
  */
 export interface RateLimitRule {
-  name: 'auth' | 'account_delete' | 'dial' | 'voice_token' | 'message_send' | 'device_register';
+  name:
+    | 'auth'
+    | 'account_delete'
+    | 'secret_check'
+    | 'dial'
+    | 'voice_token'
+    | 'message_send'
+    | 'upload_user'
+    | 'upload_org'
+    | 'device_register'
+    | 'numbers_sync'
+    | 'numbers_search'
+    | 'number_purchase'
+    | 'numbers_assign'
+    | 'balance_refresh'
+    | 'usage_ledger'
+    | 'connection_save';
   binding: (env: Env) => RateLimit | undefined;
   key: (c: Context<AppEnv>) => string;
 }
 
 /** Retry-After for every limited response. The bindings count in 60 second periods. */
-const RETRY_AFTER_SECONDS = '60';
-const LIMITED_MESSAGE = 'Too many requests. Wait a minute and try again.';
+export const RETRY_AFTER_SECONDS = '60';
+export const LIMITED_MESSAGE = 'Too many requests. Wait a minute and try again.';
 
 /** Better Auth's mount point (`basePath` in auth/auth.ts). */
 export const AUTH_BASE_PATH = '/api/auth';
 
 /**
- * Better Auth 1.7.20 POST endpoints that guess or spend a secret, rate limited per client address.
- * There is no `/forget-password` endpoint in this version (only the email-otp plugin's, which is
- * not installed). `/two-factor/verify-otp` is registered by the two-factor plugin even without an
- * OTP sender, so it is limited like the other verify paths.
+ * Better Auth 1.7.28 POST endpoints that guess or spend a secret, or send an email, rate limited per
+ * client address. There is no `/forget-password` endpoint in this version (only the email-otp
+ * plugin's, which is not installed). `/two-factor/verify-otp` is registered by the two-factor
+ * plugin even without an OTP sender, so it is limited like the other verify paths.
+ * `/send-verification-email` mails a fresh confirmation link.
  */
 export const RATE_LIMITED_AUTH_ROUTES = [
   'sign-in/email',
   'sign-up/email',
   'request-password-reset',
   'reset-password',
+  'send-verification-email',
   'two-factor/verify-totp',
   'two-factor/verify-backup-code',
   'two-factor/verify-otp',
 ] as const;
+
+/**
+ * Better Auth 1.7.28 POST endpoints that check the account password or a two-factor code for a
+ * signed-in user. Each also takes from one count per user (`secret_check`), so a stolen session
+ * cannot be used to guess the password or a code from many addresses: Better Auth's own limiter
+ * counts per isolate and address only. The verify paths are in RATE_LIMITED_AUTH_ROUTES too; while
+ * signing in there is no session yet, so only their per-address count applies.
+ * `/change-email` is not listed: it checks no password and is off here (no `user.changeEmail`).
+ */
+export const SESSION_SECRET_ROUTES = [
+  'verify-password',
+  'change-password',
+  'two-factor/enable',
+  'two-factor/disable',
+  'two-factor/get-totp-uri',
+  'two-factor/generate-backup-codes',
+  'two-factor/verify-totp',
+  'two-factor/verify-backup-code',
+  'two-factor/verify-otp',
+] as const;
+
+/**
+ * Better Auth paths (as its hooks see them) that email the address in the request body: a reset
+ * link, the link that confirms a new account's address, or a fresh confirmation link. Without a
+ * session, `/send-verification-email` mails any unconfirmed account named in the body; with one,
+ * Better Auth refuses any address but the session's own. Besides the per-address count of
+ * RULES.auth, each request takes from one count per recipient (`recipientAllowed`), so requests
+ * from many client addresses cannot flood one inbox or spend the shared email quota on it.
+ */
+export const AUTH_MAIL_PATHS: readonly string[] = [
+  '/request-password-reset',
+  '/sign-up/email',
+  '/send-verification-email',
+];
 
 /**
  * The client address for rate limiting. Only `cf-connecting-ip`: Cloudflare sets it on every
@@ -129,6 +181,14 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     binding: (env) => env.RL_AUTH,
     key: (c) => `account-delete:${c.var.tenant.userId}`,
   },
+  // The password and two-factor code checks of SESSION_SECRET_ROUTES: one count per user for all
+  // of them together, on the auth binding, whatever address each check comes from. Every session
+  // of the user shares it. `sessionSecretLimit` sets the session it reads.
+  secret_check: {
+    name: 'secret_check',
+    binding: (env) => env.RL_AUTH,
+    key: (c) => `secret-check:${c.var.session.user.id}`,
+  },
   dial: {
     name: 'dial',
     binding: (env) => env.RL_DIAL,
@@ -139,10 +199,26 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     binding: (env) => env.RL_VOICE_TOKEN,
     key: (c) => `token:${c.var.tenant.userId}`,
   },
+  // Message sends and WhatsApp reactions, together: both are messages to the provider. A send
+  // takes from it before its handler runs; a reaction only once it is about to go to the provider
+  // (messaging/reactions.ts), so a refused or unchanged reaction takes nothing.
   message_send: {
     name: 'message_send',
     binding: (env) => env.RL_MESSAGE_SEND,
     key: (c) => `send:${c.var.tenant.orgId}`,
+  },
+  // File uploads (routes/media.ts) reuse two bindings under their own keys, so a deployment needs
+  // no new namespace: per user on the dial binding (10 a minute), per workspace on the send binding
+  // (30 a minute, as many as it may send).
+  upload_user: {
+    name: 'upload_user',
+    binding: (env) => env.RL_DIAL,
+    key: (c) => `upload:user:${c.var.tenant.userId}`,
+  },
+  upload_org: {
+    name: 'upload_org',
+    binding: (env) => env.RL_MESSAGE_SEND,
+    key: (c) => `upload:org:${c.var.tenant.orgId}`,
   },
   // A phone registering for push (an edition's device route): per user, on the voice token's
   // binding (20 a minute) under its own key.
@@ -151,11 +227,64 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     binding: (env) => env.RL_VOICE_TOKEN,
     key: (c) => `device:${c.var.tenant.userId}`,
   },
+  // A numbers sync or a messaging channels refresh reads the provider account's numbers: per
+  // workspace, both routes together, on the dial binding (10 a minute) under its own key.
+  numbers_sync: {
+    name: 'numbers_sync',
+    binding: (env) => env.RL_DIAL,
+    key: (c) => `numbers-sync:${c.var.tenant.orgId}`,
+  },
+  // Searching for numbers to buy and confirming one's price both ask the provider: per workspace,
+  // the routes together (an edition's own search and quote routes too), on the voice token's
+  // binding (20 a minute) under its own key.
+  numbers_search: {
+    name: 'numbers_search',
+    binding: (env) => env.RL_VOICE_TOKEN,
+    key: (c) => `numbers-search:${c.var.tenant.orgId}`,
+  },
+  // Buying a number orders it from the provider and charges the wallet: per workspace (an
+  // edition's own purchase route too), on the dial binding (10 a minute) under its own key. A
+  // replay of an earlier purchase counts as well.
+  number_purchase: {
+    name: 'number_purchase',
+    binding: (env) => env.RL_DIAL,
+    key: (c) => `number-purchase:${c.var.tenant.orgId}`,
+  },
+  // Choosing what a number is used for writes the number and an audit row each time: per workspace,
+  // on the send binding (30 a minute) under its own key.
+  numbers_assign: {
+    name: 'numbers_assign',
+    binding: (env) => env.RL_MESSAGE_SEND,
+    key: (c) => `numbers-assign:${c.var.tenant.orgId}`,
+  },
+  // A balance refresh reads the provider account's balance now: per workspace, on the dial binding
+  // (10 a minute) under its own key.
+  balance_refresh: {
+    name: 'balance_refresh',
+    binding: (env) => env.RL_DIAL,
+    key: (c) => `balance-refresh:${c.var.tenant.orgId}`,
+  },
+  // Ledger pages with running balances, the Usage table's and the CSV export's (which pages through
+  // every row, 200 at a time, and waits out a 429): per workspace, on the send binding (30 a minute)
+  // under its own key.
+  usage_ledger: {
+    name: 'usage_ledger',
+    binding: (env) => env.RL_MESSAGE_SEND,
+    key: (c) => `usage-ledger:${c.var.tenant.orgId}`,
+  },
+  // Saving a Telnyx connection (the connector or the voice route) asks Telnyx with the key the
+  // caller typed, so without a limit the save would be a free key checker: per workspace, both
+  // routes together, on the dial binding (10 a minute, plenty for a real setup) under its own key.
+  connection_save: {
+    name: 'connection_save',
+    binding: (env) => env.RL_DIAL,
+    key: (c) => `connection-save:${c.var.tenant.orgId}`,
+  },
 };
 
 /** True when the request may go on. Fails open: a binding error never blocks a request. */
 async function allowed(
-  rule: RateLimitRule,
+  rule: string,
   binding: RateLimit,
   key: string,
   route: string,
@@ -164,9 +293,97 @@ async function allowed(
     return (await binding.limit({ key })).success;
   } catch {
     // The key holds an address or an id, so it is never logged; neither is the error text.
-    logger.warn('rate_limit.unavailable', { rule: rule.name, route });
+    logger.warn('rate_limit.unavailable', { rule, route });
     return true;
   }
+}
+
+/**
+ * The per-recipient count key: a hash of the address as Better Auth matches it (lowercased), so
+ * every spelling counts together and the key never holds the address itself.
+ */
+async function recipientKey(email: string): Promise<string> {
+  const bytes = new TextEncoder().encode(email.toLowerCase());
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  return `auth-mail:${Array.from(digest, (b) => b.toString(16).padStart(2, '0')).join('')}`;
+}
+
+/**
+ * Takes one from the count of the address an auth route is about to email (AUTH_MAIL_PATHS), on the
+ * auth binding under its own key. Every request counts, whether or not the address has an account,
+ * so a refusal reveals nothing. Resolves false once the address is over its limit; fails open and
+ * logs like the middleware, never the address.
+ */
+export async function recipientAllowed(env: Env, email: string, route: string): Promise<boolean> {
+  const binding = env.RL_AUTH;
+  if (!binding) return true;
+  if (await allowed('auth_mail', binding, await recipientKey(email), route)) return true;
+  logger.warn('rate_limit.hit', { rule: 'auth_mail', route });
+  return false;
+}
+
+/** The 429 `rate_limited` answer of every limit, with its Retry-After. */
+export function limitedResponse(c: Context<AppEnv>) {
+  c.header('Retry-After', RETRY_AFTER_SECONDS);
+  return fail(c, 429, 'rate_limited', LIMITED_MESSAGE);
+}
+
+/** Better Auth's two-factor code once ten wrong codes in a row locked the account's codes. */
+const TWO_FACTOR_LOCKED = 'ACCOUNT_TEMPORARILY_LOCKED';
+/**
+ * How long that lock lasts. auth/auth.ts passes it to the two-factor plugin (`accountLockout`), so
+ * the lock and the wait this file answers with cannot drift apart.
+ */
+export const TWO_FACTOR_LOCK_SECONDS = 15 * 60;
+const TWO_FACTOR_LOCKED_MESSAGE = `Too many wrong codes. Wait ${TWO_FACTOR_LOCK_SECONDS / 60} minutes and try again.`;
+
+/**
+ * Gives every 429 under `/api/auth` the shape of every other limit: the `rate_limited` envelope
+ * with Retry-After. Better Auth would answer its own in-memory limiter with `{ message }` and an
+ * X-Retry-After header, and a limit decided inside its hooks (the per-recipient mail count) or its
+ * two-factor lock in its error shape. The two-factor lock keeps its own wait, 15 minutes. Runs
+ * outside every other `/api/auth` middleware, so it sees each of their answers too.
+ */
+export const authLimitedShape: MiddlewareHandler<AppEnv> = createMiddleware<AppEnv>(
+  async (c, next) => {
+    await next();
+    if (c.res.status !== 429) return;
+    const answered = (await c.res
+      .clone()
+      .json()
+      .catch(() => null)) as { code?: unknown } | null;
+    const locked = answered?.code === TWO_FACTOR_LOCKED;
+    // Replaced whole, so none of the first answer's headers (X-Retry-After) carry over.
+    c.res = undefined;
+    c.res = c.json(
+      {
+        data: null,
+        error: {
+          code: 'rate_limited',
+          message: locked ? TWO_FACTOR_LOCKED_MESSAGE : LIMITED_MESSAGE,
+        },
+      },
+      429,
+      { 'Retry-After': locked ? String(TWO_FACTOR_LOCK_SECONDS) : RETRY_AFTER_SECONDS },
+    );
+  },
+);
+
+/**
+ * Takes one from the rule's key for this request, for a route that knows only inside its handler
+ * whether the request spends the limit at all. Resolves false once the key is over its limit (the
+ * caller then answers with `limitedResponse`). Fails open and logs like the middleware.
+ */
+export function limitTaker(c: Context<AppEnv>, rule: RateLimitRule): () => Promise<boolean> {
+  const binding = rule.binding(c.env);
+  if (!binding) return async () => true;
+  const key = rule.key(c);
+  const route = routePath(c);
+  return async () => {
+    if (await allowed(rule.name, binding, key, route)) return true;
+    logger.warn('rate_limit.hit', { rule: rule.name, route });
+    return false;
+  };
 }
 
 /**
@@ -176,12 +393,23 @@ async function allowed(
  */
 export function rateLimit(rule: RateLimitRule): MiddlewareHandler<AppEnv> {
   return createMiddleware<AppEnv>(async (c, next) => {
-    const binding = rule.binding(c.env);
-    if (!binding) return next();
-    const route = routePath(c);
-    if (await allowed(rule, binding, rule.key(c), route)) return next();
-    logger.warn('rate_limit.hit', { rule: rule.name, route });
-    c.header('Retry-After', RETRY_AFTER_SECONDS);
-    return fail(c, 429, 'rate_limited', LIMITED_MESSAGE);
+    if (await limitTaker(c, rule)()) return next();
+    return limitedResponse(c);
   });
 }
+
+/**
+ * The per-user limit of SESSION_SECRET_ROUTES (requires `requestDb` and `requestAuth`). Reads the
+ * session as Better Auth will. Without one nothing is taken: Better Auth answers 401, or, for a code
+ * entered while signing in, the per-address count of RULES.auth applies.
+ */
+export const sessionSecretLimit: MiddlewareHandler<AppEnv> = createMiddleware<AppEnv>(
+  async (c, next) => {
+    if (!RULES.secret_check.binding(c.env)) return next();
+    const current = await c.var.auth.api.getSession({ headers: c.req.raw.headers });
+    if (!current) return next();
+    c.set('session', current);
+    if (await limitTaker(c, RULES.secret_check)()) return next();
+    return limitedResponse(c);
+  },
+);

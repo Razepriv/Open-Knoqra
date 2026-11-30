@@ -9,7 +9,15 @@ import { deskSlot } from '../../extensions';
 import { useMe } from '../../lib/api';
 import { canBuyNumbers } from '../../lib/number-purchase';
 import { useNumbers } from '../../lib/numbers';
-import { type Setup, useSetup } from '../../lib/setup';
+import {
+  editionProvidesNumbers,
+  firstStepToDo,
+  GET_NUMBER_ANCHOR,
+  ownProviderActions,
+  SETUP_STEP_LABELS,
+  type Setup,
+  useSetup,
+} from '../../lib/setup';
 import { focusRing } from '../../lib/ui-classes';
 
 const MANAGER_ROLES = new Set(['owner', 'admin']);
@@ -22,6 +30,16 @@ export const Route = createFileRoute('/_app/numbers')({
 });
 
 function SetupLink({ setup }: { setup: Setup }) {
+  // The connect and number steps are this page's panel: link only the wizard steps left, if any.
+  if (editionProvidesNumbers()) {
+    const step = firstStepToDo(setup);
+    if (step === null) return null;
+    return (
+      <Link to="/setup" search={{ step }} className={linkClass}>
+        {SETUP_STEP_LABELS[step]}
+      </Link>
+    );
+  }
   if (setup.completedAt === null) {
     return (
       <Link
@@ -81,9 +99,18 @@ function NumbersPage() {
   const canManage = MANAGER_ROLES.has(me.data.organization.role);
   const NumbersPanel = deskSlot('NumbersPanel');
   const connected = setup.data.checks.find((check) => check.id === 'credential')?.status === 'pass';
+  const providerActions = ownProviderActions(setup.data);
+  // An edition that provides numbers puts its panel first: getting a number is the first thing to do.
+  const panelFirst = NumbersPanel !== null && editionProvidesNumbers();
   return (
     <div className="flex flex-col gap-4">
       {header}
+      {panelFirst ? (
+        // Links to the connect and number steps land here (GET_NUMBER_ANCHOR).
+        <div id={GET_NUMBER_ANCHOR} className="flex scroll-mt-4 flex-col gap-4 empty:hidden">
+          <NumbersPanel canManage={canManage} />
+        </div>
+      ) : null}
       <SetupChecks setup={setup.data} />
       <CapabilityTiles setup={setup.data} numbers={numbers.data} />
       <NumberList
@@ -91,8 +118,9 @@ function NumbersPage() {
         canManage={canManage}
         connected={connected}
         canBuy={canBuyNumbers(me.data.organization.role)}
+        providerActions={providerActions}
       />
-      {NumbersPanel ? <NumbersPanel canManage={canManage} /> : null}
+      {NumbersPanel && !panelFirst ? <NumbersPanel canManage={canManage} /> : null}
     </div>
   );
 }

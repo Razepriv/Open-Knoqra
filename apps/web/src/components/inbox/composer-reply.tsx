@@ -28,6 +28,7 @@ import {
   CHANNEL_LABEL,
   formatBytes,
   formatDuration,
+  isSendableTemplate,
   quoteText,
 } from '../../lib/inbox-format';
 import { focusRing, iconPill, menuItem, menuSurface, textPill } from '../../lib/ui-classes';
@@ -76,10 +77,7 @@ export interface ReplyProps {
 
 function useApproved(channel: ConversationDetail['channel']) {
   const templates = useTemplates(channel);
-  const approved: MessageTemplate[] =
-    templates.data?.items.filter(
-      (template) => template.approvalStatus === 'approved' && template.archivedAt === null,
-    ) ?? [];
+  const approved: MessageTemplate[] = templates.data?.items.filter(isSendableTemplate) ?? [];
   return { templates, approved };
 }
 

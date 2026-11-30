@@ -69,6 +69,17 @@ export function paidMinutesOf(row: Pick<CallRow, 'paidMinutes' | 'reservationId'
   return row.reservationId === null ? null : CALL_RESERVE_MINUTES;
 }
 
+/**
+ * The paid minutes a call is metered and billed by: what its holds cover, or 0 for a call that
+ * holds nothing and carries a cut-off (an inbound call answered at the provider whose first block
+ * the wallet refused). Null for a call that holds nothing and was never cut off.
+ */
+export function meteredMinutesOf(
+  row: Pick<CallRow, 'paidMinutes' | 'reservationId' | 'cutoffAt'>,
+): number | null {
+  return paidMinutesOf(row) ?? (row.cutoffAt === null ? null : 0);
+}
+
 function paidUntilOf(row: CallRow): string | null {
   const paid = paidMinutesOf(row);
   if (row.answeredAt === null || paid === null) return null;

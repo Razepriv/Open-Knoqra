@@ -4,12 +4,13 @@ import { createMiddleware } from 'hono/factory';
 import type { Env } from '../env';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { fakeProviderEnabled } from '../lib/fake-provider';
 import { DateStringSchema } from '../lib/m4-schemas';
 import { pollOrgBalance } from '../services/balance-poll';
 
 /**
- * Development driver for the fake provider's balance and usage. 404 in production and whenever
- * FAKE_WEBHOOK_SECRET is unset, before any validation (same guard as dev-fake-voice).
+ * Development driver for the fake provider's balance and usage. 404 wherever the deployment does not
+ * run the fake provider (lib/fake-provider.ts), before any validation (same guard as dev-fake-voice).
  */
 
 const MAX_BALANCE_MICROS = Number.MAX_SAFE_INTEGER;
@@ -65,8 +66,7 @@ const usageRoute = createRoute({
   },
 });
 
-const driverAvailable = (env: Env): boolean =>
-  env.APP_ENV !== 'production' && Boolean(env.FAKE_WEBHOOK_SECRET);
+const driverAvailable = (env: Env): boolean => fakeProviderEnabled(env);
 
 /** Runs before route validation, so production never reveals the request schema. */
 const devGate = createMiddleware<AppEnv>(async (c, next) => {

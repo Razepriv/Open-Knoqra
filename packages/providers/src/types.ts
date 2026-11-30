@@ -118,8 +118,25 @@ export interface ProviderNumber {
    * product): the sync then keeps the WhatsApp columns it already has. Absent means read.
    */
   whatsappSynced?: boolean;
-  /** WhatsApp's display name and quality rating for a WhatsApp number, when known. */
-  whatsappDetail?: { displayName: string | null; qualityRating: string | null };
+  /**
+   * WhatsApp's display name and quality rating for a WhatsApp number, when known, and the business
+   * account (Meta's WABA id) it belongs to.
+   */
+  whatsappDetail?: {
+    displayName: string | null;
+    qualityRating: string | null;
+    wabaId?: string | null;
+  };
+  /**
+   * The provider connection the number's calls go to (on Telnyx, its `connection_id`), or null
+   * when it has none. Absent when the provider does not report it.
+   */
+  connectionId?: string | null;
+  /**
+   * The reference the number carries for its owner (on Telnyx, its `customer_reference`, set from
+   * the order that bought it), or null when it has none. Absent when the provider does not report it.
+   */
+  customerReference?: string | null;
 }
 
 export interface NumbersProvider {

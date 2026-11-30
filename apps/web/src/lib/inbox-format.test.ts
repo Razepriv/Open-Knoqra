@@ -7,12 +7,15 @@ import {
   composerLink,
   formatBytes,
   formatDuration,
+  isSendableTemplate,
   liveSenderErrorCopy,
   liveSenderStatus,
   quoteText,
+  rejectionReasonText,
   senderSummary,
   showLiveSender,
   statusMeta,
+  templateStatus,
   threadDayGroups,
   threadState,
   windowLabel,
@@ -319,6 +322,12 @@ describe('canMarkApproved', () => {
     createdAt: NOW.toISOString(),
     whatsappTemplateName: 'welcome',
     whatsappLanguage: 'en_US',
+    whatsappCategory: null,
+    whatsappStatus: null,
+    whatsappRejectionReason: null,
+    whatsappQuality: null,
+    whatsappSyncedAt: null,
+    needsFields: false,
     ...over,
   });
 
@@ -330,6 +339,39 @@ describe('canMarkApproved', () => {
     expect(canMarkApproved(template({ approvalStatus: 'approved' }))).toBe(false);
     expect(canMarkApproved(template({ channel: 'sms' }))).toBe(false);
     expect(canMarkApproved(template({ whatsappLanguage: null }))).toBe(false);
+  });
+
+  it("is false under a live WhatsApp sender, or once Meta's status was read", () => {
+    expect(canMarkApproved(template({}), true)).toBe(false);
+    expect(canMarkApproved(template({ whatsappStatus: 'PENDING' }))).toBe(false);
+  });
+
+  it("names Meta's states and reasons in plain words", () => {
+    expect(templateStatus(template({ approvalStatus: 'approved' }))).toEqual({
+      tone: 'ok',
+      label: 'Approved',
+    });
+    expect(templateStatus(template({ whatsappStatus: 'PENDING' })).label).toBe('In review at Meta');
+    expect(templateStatus(template({}))).toEqual({ tone: 'warn', label: 'Pending' });
+    expect(templateStatus(template({ approvalStatus: 'paused' })).label).toBe('Paused by Meta');
+    expect(templateStatus(template({ approvalStatus: 'disabled' }))).toEqual({
+      tone: 'bad',
+      label: 'Turned off by Meta',
+    });
+    expect(templateStatus(template({ whatsappStatus: 'NOT_FOUND' })).label).toBe(
+      'Not in your WhatsApp account',
+    );
+    expect(rejectionReasonText('INVALID_FORMAT')).toBe('Invalid format');
+    expect(rejectionReasonText('NONE')).toBeNull();
+    expect(rejectionReasonText(null)).toBeNull();
+  });
+
+  it('offers only approved templates with nothing left to fill in', () => {
+    expect(isSendableTemplate(template({ approvalStatus: 'approved' }))).toBe(true);
+    expect(isSendableTemplate(template({ approvalStatus: 'approved', needsFields: true }))).toBe(
+      false,
+    );
+    expect(isSendableTemplate(template({ approvalStatus: 'paused' }))).toBe(false);
   });
 });
 

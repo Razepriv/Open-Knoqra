@@ -1,5 +1,6 @@
 import {
   CALL_EXTEND_LEAD_SECONDS,
+  CALL_EXTEND_MAX_MINUTES,
   CALL_RESERVE_MINUTES,
   type CallCutoffReason,
   type CallState,
@@ -23,13 +24,14 @@ import {
   withTenant,
 } from '@knoqra/db';
 import { type NormalizedCallEvent, ProviderApiError } from '@knoqra/providers';
-import { and, eq, inArray, isNotNull } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, or } from 'drizzle-orm';
 import { buildProvider, openConnectionSecret } from '../connectors/registry';
 import type { Env } from '../env';
-import { type CallJson, callJsonById, paidMinutesOf } from '../lib/call-json';
+import { type CallJson, callJsonById, meteredMinutesOf } from '../lib/call-json';
+import { includedCallOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import { workspaceOwnerIds } from '../lib/owners';
-import { callBillingOf, platformFeeRate } from '../lib/pricing';
+import { callBillingOf } from '../lib/pricing';
 import { publish } from '../lib/realtime';
 import { isValidMasterKey } from '../lib/secret-envelope';
 import { loadConnection } from '../lib/voice-provider';
@@ -116,7 +118,7 @@ type StepResult =
 
 function liveMetered(row: CallRow | undefined): LiveCall | null {
   if (!row || !LIVE_STATES.includes(row.state) || row.answeredAt === null) return null;
-  const paid = paidMinutesOf(row);
+  const paid = meteredMinutesOf(row);
   return paid === null ? null : { row, answeredAt: row.answeredAt, paid };
 }
 
@@ -128,7 +130,11 @@ const stepMessage = (row: CallRow, step: CallMeterStep, paidMinutes: number): Ca
   paidMinutes,
 });
 
-/** Holds more minutes for the locked live call, or says why it cannot. */
+/**
+ * Holds more minutes for the locked live call, or says why it cannot: up to one block, the
+ * included minutes first (an edition's; none in the core), then the wallet for the rest. Refused
+ * only when neither can cover one more minute.
+ */
 async function tryExtend(
   tx: Tx,
   env: Env,
@@ -137,16 +143,30 @@ async function tryExtend(
   Extract<StepResult, { kind: 'extended' }> | { kind: 'refused'; reason: SpendCutoffReason }
 > {
   const { row } = live;
-  const perMinuteMicros =
-    (row.priceMicrosPerMinute ?? VOICE_RATE_MICROS_PER_MINUTE) + platformFeeRate(env);
-  const held = await extendCallHold(tx, {
-    orgId: row.organizationId,
-    callId: row.id,
+  const billing = callBillingOf(env);
+  const included = await billing.included.holdCallMinutes(tx, includedCallOf(row), {
+    minutes: CALL_EXTEND_MAX_MINUTES,
     fromPaidMinutes: live.paid,
-    perMinuteMicros,
   });
-  if (held.kind === 'refused') return held;
-  const paid = live.paid + held.minutes;
+  let minutes = included;
+  if (included < CALL_EXTEND_MAX_MINUTES) {
+    const perMinuteMicros =
+      (row.priceMicrosPerMinute ?? VOICE_RATE_MICROS_PER_MINUTE) +
+      billing.platformFeeMicrosPerMinute;
+    const held = await extendCallHold(tx, {
+      orgId: row.organizationId,
+      callId: row.id,
+      fromPaidMinutes: live.paid,
+      perMinuteMicros,
+      maxMinutes: CALL_EXTEND_MAX_MINUTES - included,
+    });
+    if (held.kind === 'refused') {
+      if (included === 0) return held;
+    } else {
+      minutes += held.minutes;
+    }
+  }
+  const paid = live.paid + minutes;
   await tx
     .update(call)
     .set({ paidMinutes: paid, cutoffReason: null, cutoffAt: null })
@@ -154,9 +174,9 @@ async function tryExtend(
   const walletRow = await ensureWallet(tx, row.organizationId, { starterCredit: false });
   return {
     kind: 'extended',
-    minutes: held.minutes,
+    minutes,
     call: await callJsonById(tx, row.id),
-    wallet: await walletSummary(tx, walletRow, new Date(), callBillingOf(env)),
+    wallet: await walletSummary(tx, walletRow, new Date(), billing),
     next: {
       message: stepMessage(row, 'extend', paid),
       at: extendCheckAt(live.answeredAt, paid),
@@ -266,27 +286,28 @@ async function runStep(
  * succeed on retry, so it is logged and reported, and the call is ended here anyway; anything else
  * throws so the step is retried.
  */
-async function hangUpAtProvider(
+export async function hangUpAtProvider(
   db: Database,
   env: Env,
   row: CallRow,
   deps: MeterDeps,
+  where = 'call_meter',
 ): Promise<CutoffHangup> {
   if (row.provider === 'fake') return 'skipped';
   const ids = { orgId: row.organizationId, callId: row.id };
   if (row.providerCallId === null) {
-    logger.error('call_meter.no_provider_call_id', ids);
-    reportError(new Error('call_meter.no_provider_call_id'), { where: 'call_meter' });
+    logger.error(`${where}.no_provider_call_id`, ids);
+    reportError(new Error(`${where}.no_provider_call_id`), { where });
     return 'skipped';
   }
   const connection = await withTenant(db, row.organizationId, (tx) => loadConnection(tx));
   if (connection === null || connection.provider !== row.provider) {
-    logger.error('call_meter.no_connection', ids);
-    reportError(new Error('call_meter.no_connection'), { where: 'call_meter' });
+    logger.error(`${where}.no_connection`, ids);
+    reportError(new Error(`${where}.no_connection`), { where });
     return 'skipped';
   }
   const masterKey = env.CREDENTIALS_MASTER_KEY;
-  if (!isValidMasterKey(masterKey)) throw new Error('call_meter.no_master_key');
+  if (!isValidMasterKey(masterKey)) throw new Error(`${where}.no_master_key`);
   const secret = await openConnectionSecret(connection, masterKey);
   const built = buildProvider(connection, secret, {
     env,
@@ -298,8 +319,8 @@ async function hangUpAtProvider(
   } catch (error) {
     // Plivo refuses a malformed call id before any request: no retry can fix it.
     if (error instanceof RangeError) {
-      logger.error('call_meter.hangup_refused', { ...ids, status: 0, code: 'invalid_call_id' });
-      reportError(error, { where: 'call_meter' });
+      logger.error(`${where}.hangup_refused`, { ...ids, status: 0, code: 'invalid_call_id' });
+      reportError(error, { where });
       return 'refused';
     }
     if (!(error instanceof ProviderApiError)) throw error;
@@ -307,8 +328,8 @@ async function hangUpAtProvider(
       error.status === 404 || (error.status === 422 && error.code === CALL_ALREADY_ENDED);
     if (ended) return 'already_ended';
     if (error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 429) {
-      logger.error('call_meter.hangup_refused', { ...ids, status: error.status, code: error.code });
-      reportError(new Error(`call_meter.hangup_refused ${error.status}`), { where: 'call_meter' });
+      logger.error(`${where}.hangup_refused`, { ...ids, status: error.status, code: error.code });
+      reportError(new Error(`${where}.hangup_refused ${error.status}`), { where });
       return 'refused';
     }
     throw error;
@@ -377,7 +398,7 @@ async function recordCutoff(
     const row = await lockCall(tx, callId);
     if (!row) return null;
     const rawEventId = `${CUT_OFF_SIGNAL}:${row.id}`;
-    const paid = paidMinutesOf(row) ?? CALL_RESERVE_MINUTES;
+    const paid = meteredMinutesOf(row) ?? CALL_RESERVE_MINUTES;
     let applied: Extract<Applied, { kind: 'applied' }> | null = null;
     if (!isTerminal(row.state)) {
       const result = await applyToLockedCall(
@@ -509,12 +530,14 @@ export async function meterLiveCalls(
         and(
           inArray(call.state, [...LIVE_STATES]),
           isNotNull(call.answeredAt),
-          isNotNull(call.reservationId),
+          // Holds minutes (on the wallet, or only included ones: no wallet hold at the start), or
+          // holds none and waits for its cut-off.
+          or(isNotNull(call.reservationId), isNotNull(call.paidMinutes), isNotNull(call.cutoffAt)),
         ),
       ),
   );
   for (const found of live) {
-    const paid = paidMinutesOf(found);
+    const paid = meteredMinutesOf(found);
     if (found.answeredAt === null || paid === null) continue;
     const left = paidUntil(found.answeredAt, paid).getTime() - now.getTime();
     let mode: StepMode | null = null;

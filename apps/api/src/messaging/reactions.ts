@@ -35,11 +35,18 @@ export interface ReactionDeps {
   fetch?: typeof fetch;
   /** Sends after the response; absent, before `setReaction` returns. */
   background?: (task: Promise<unknown>) => void;
+  /**
+   * Takes one from the workspace's send rate limit, for a reaction about to go to the provider;
+   * false when the limit is used up. Absent, nothing is limited (the route passes it).
+   */
+  takeSendLimit?: () => Promise<boolean>;
 }
 
 export type ReactionResult =
   | { kind: 'ok'; message: MessageJson }
-  | { kind: 'error'; status: 404 | 422; code: ErrorCode; message: string };
+  | { kind: 'error'; status: 404 | 422; code: ErrorCode; message: string }
+  /** The workspace's send rate limit is used up: nothing was stored or sent. */
+  | { kind: 'limited' };
 
 const refusal = (status: 404 | 422, code: ErrorCode, text: string): ReactionResult => ({
   kind: 'error',
@@ -60,6 +67,7 @@ export function isEmoji(emoji: string): boolean {
 
 interface Planned {
   json: MessageJson;
+  /** Null when the same reaction is already sent: nothing goes to the provider. */
   send: {
     provider: MessagingProvider;
     from: string;
@@ -67,14 +75,18 @@ interface Planned {
     target: string;
     emoji: string;
     reactionId: string | null;
-  };
+  } | null;
 }
 
 /**
  * Sets (or, with an empty emoji, removes) the workspace's reaction to an inbound WhatsApp message.
  * The reaction is stored at once as pending and sent to the provider afterwards; the outcome lands
  * on the reaction (sent or failed) and is published. Needs the conversation's composer to allow
- * free messages (WhatsApp's 24-hour window) and a message under 30 days old.
+ * free messages (consent on file, a live sender, WhatsApp's 24-hour window) and a message under 30
+ * days old. Setting the emoji that is already sent sends nothing. Each reaction sent is a message to
+ * the provider, so it counts against the workspace's send rate limit (only once it passed every
+ * check above, so a refused or unchanged reaction takes nothing), and against a daily message cap
+ * where an edition sets one (by its `reaction.send` audit row). It is not charged.
  */
 export async function setReaction(
   deps: ReactionDeps,
@@ -117,6 +129,13 @@ export async function setReaction(
       if (!conv) return notFound;
       const credential = await hasTelnyxCredential(tx);
       const state = (await composerFor(tx, env, [conv], new Date(), credential)).get(conv.id);
+      if (state?.mode === 'blocked') {
+        return refusal(
+          422,
+          'send_blocked',
+          'Messages to this contact are blocked, so reactions cannot be sent.',
+        );
+      }
       if (state?.mode !== 'free') {
         return refusal(
           422,
@@ -142,6 +161,24 @@ export async function setReaction(
         .where(eq(contact.id, conv.contactId))
         .limit(1);
       if (!recipient) return notFound;
+
+      if (emoji !== '') {
+        const [current] = await tx
+          .select({ emoji: messageReaction.emoji, status: messageReaction.status })
+          .from(messageReaction)
+          .where(
+            and(eq(messageReaction.messageId, row.id), eq(messageReaction.direction, 'outbound')),
+          )
+          .limit(1);
+        if (current?.emoji === emoji && current.status === 'sent') {
+          const unchanged = await loadMessageJson(tx, env, row.id);
+          return unchanged ? { json: unchanged, send: null } : notFound;
+        }
+      }
+      // Only now is the reaction going to the provider: a refused or unchanged one above took
+      // nothing from the send limit. Checked before anything is stored, so a limited one leaves
+      // the reaction as it was.
+      if (deps.takeSendLimit && !(await deps.takeSendLimit())) return { kind: 'limited' };
 
       let reactionId: string | null = null;
       if (emoji === '') {
@@ -191,6 +228,7 @@ export async function setReaction(
     },
   );
   if ('kind' in planned) return planned;
+  if (planned.send === null) return { kind: 'ok', message: planned.json };
 
   const task = deliverReaction(env, tenant.orgId, messageId, planned.send);
   if (deps.background) {
@@ -206,7 +244,7 @@ async function deliverReaction(
   env: Env,
   orgId: string,
   messageId: string,
-  send: Planned['send'],
+  send: NonNullable<Planned['send']>,
 ): Promise<MessageJson | undefined> {
   let failure: string | null = null;
   try {

@@ -40,6 +40,11 @@ export interface ExtensionInput {
   stopCapMicros: number | null;
   /** What one more billed minute costs: the call's price plus the platform fee. */
   perMinuteMicros: number;
+  /**
+   * The most minutes to hold, at most one block (the default): fewer when part of the block is
+   * already covered another way, such as an edition's included minutes.
+   */
+  maxMinutes?: number;
 }
 
 export type ExtensionPlan =
@@ -47,7 +52,8 @@ export type ExtensionPlan =
   | { kind: 'refuse'; reason: SpendCutoffReason };
 
 /**
- * The largest whole number of minutes, at most one block, that the spend rules allow holding now
+ * The largest whole number of minutes, at most one block (or `maxMinutes`), that the spend rules
+ * allow holding now
  * (the same `evaluateSpend` that authorizes a call, so a warn cap never cuts a call). Refused with
  * the reason one more minute would be stopped when not even one fits.
  */
@@ -66,7 +72,11 @@ export function planCallExtension(input: ExtensionInput): ExtensionPlan {
       warnCapMicros: input.warnCapMicros,
       stopCapMicros: input.stopCapMicros,
     });
-  for (let minutes = CALL_EXTEND_MAX_MINUTES; minutes >= 1; minutes--) {
+  const most = Math.min(input.maxMinutes ?? CALL_EXTEND_MAX_MINUTES, CALL_EXTEND_MAX_MINUTES);
+  if (!Number.isSafeInteger(most) || most < 1) {
+    throw new RangeError(`maxMinutes must be a positive integer, got ${input.maxMinutes}`);
+  }
+  for (let minutes = most; minutes >= 1; minutes--) {
     if (decide(minutes).outcome !== 'stop') {
       return { kind: 'extend', minutes, amountMicros: minutes * input.perMinuteMicros };
     }

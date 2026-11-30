@@ -79,10 +79,12 @@ export function ConnectStep({ setup, onDone }: { setup: Setup; onDone: () => voi
       {saved && !replacing ? (
         <div className="flex max-w-[440px] flex-col gap-4">
           <dl className="flex flex-col gap-1 text-[14px]">
-            <div className="flex gap-2">
-              <dt className="text-[color:var(--muted)]">Key ending</dt>
-              <dd className="font-[family-name:var(--font-mono)]">{`••••${saved.apiKeyLast4}`}</dd>
-            </div>
+            {saved.apiKeyLast4 ? (
+              <div className="flex gap-2">
+                <dt className="text-[color:var(--muted)]">Key ending</dt>
+                <dd className="font-[family-name:var(--font-mono)]">{`••••${saved.apiKeyLast4}`}</dd>
+              </div>
+            ) : null}
             <div className="flex gap-2">
               <dt className="text-[color:var(--muted)]">Connection</dt>
               <dd className="font-[family-name:var(--font-mono)]">{saved.connectionId ?? '—'}</dd>

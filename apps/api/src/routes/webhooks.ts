@@ -20,6 +20,7 @@ import { connectionString, type Env } from '../env';
 import { hangUpEmergencyNow } from '../events/call-guard';
 import type { AppEnv } from '../lib/context';
 import { fail, ok } from '../lib/envelope';
+import { fakeProviderEnabled } from '../lib/fake-provider';
 import { logger } from '../lib/logger';
 import { isValidMasterKey, SecretEnvelopeError } from '../lib/secret-envelope';
 import { loadConnection } from '../lib/voice-provider';
@@ -209,8 +210,7 @@ export function adapterFor(provider: string, env: Env): WebhookAdapter | null {
       ? new TelnyxWebhookAdapter({ publicKeyBase64: env.TELNYX_PUBLIC_KEY })
       : null;
   }
-  if (provider !== 'fake') return null;
-  if (env.APP_ENV === 'production' || !env.FAKE_WEBHOOK_SECRET) return null;
+  if (provider !== 'fake' || !fakeProviderEnabled(env) || !env.FAKE_WEBHOOK_SECRET) return null;
   return new FakeProvider({ webhookSecret: env.FAKE_WEBHOOK_SECRET });
 }
 

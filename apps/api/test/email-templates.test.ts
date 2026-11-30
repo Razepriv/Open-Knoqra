@@ -1,12 +1,18 @@
 import { env } from 'cloudflare:workers';
 import { legalLinks, POWERED_BY } from '@knoqra/brand';
-import { userPrefs } from '@knoqra/db';
+import { user, userPrefs } from '@knoqra/db';
 import { eq } from 'drizzle-orm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { TERMS_NOT_ACCEPTED } from '../src/auth/auth';
 import { latestPosts, parseFeed, resetFeedCache } from '../src/email/blog-feed';
 import { safeHref } from '../src/email/layout';
 import { TERMS_VERSION } from '../src/email/newsletter';
-import { passwordResetEmail, postsDigestEmail, welcomeEmail } from '../src/email/templates';
+import {
+  confirmEmailEmail,
+  passwordResetEmail,
+  postsDigestEmail,
+  welcomeEmail,
+} from '../src/email/templates';
 import {
   listUnsubscribeHeaders,
   UNSUBSCRIBE_PATH,
@@ -176,17 +182,57 @@ describe('welcome email', () => {
 
 describe('password reset email', () => {
   it('carries the link in both versions and no unsubscribe', () => {
-    const url = 'https://app.example.test/api/auth/reset-password/TOKEN?callbackURL=%2Freset';
+    const url = 'https://app.example.test/reset-password#token=TOKEN';
     const { subject, html, text, headers } = passwordResetEmail(CTX, {
       email: 'ana@example.test',
       url,
     });
     expect(subject).toBe('Reset your KNOQRA password');
-    expect(html).toContain('https://app.example.test/api/auth/reset-password/TOKEN');
+    expect(html).toContain(`href="${url}"`);
     expect(text).toContain(url);
     expect(html).toContain(POWERED_BY);
     expect(html).not.toContain('Unsubscribe');
     expect(headers).toBeUndefined();
+  });
+});
+
+describe('confirm email', () => {
+  const url = 'https://app.example.test/confirm-email?token=TOKEN';
+
+  it('carries the link and fixed words only, with no unsubscribe', () => {
+    const { subject, html, text, headers } = confirmEmailEmail(CTX, {
+      email: 'ana@example.test',
+      url,
+      hours: 24,
+      newAccount: true,
+    });
+    expect(subject).toBe('Confirm your email for KNOQRA');
+    expect(html).toContain(`href="${url}"`);
+    expect(text).toContain(url);
+    expect(text).toContain('A KNOQRA account was just created with ana@example.test.');
+    expect(text).toContain('The link works for 24 hours.');
+    expect(text).toContain('Did not sign up?');
+    expect(text).toContain('Forgot password');
+    expect(html).toContain(POWERED_BY);
+    expect(html).not.toContain('Unsubscribe');
+    expect(headers).toBeUndefined();
+  });
+
+  it('asks an existing account to check its address, without calling it a sign-up', () => {
+    const { text } = confirmEmailEmail(CTX, {
+      email: 'ana@example.test',
+      url,
+      hours: 24,
+      newAccount: false,
+    });
+    expect(text).not.toContain('just created');
+    expect(text).not.toContain('Did not sign up?');
+    expect(text).toContain(
+      'We were asked to confirm that ana@example.test belongs to a KNOQRA account.',
+    );
+    expect(text).toContain('Did not ask for this?');
+    expect(text).toContain('If the account is not yours, choose Forgot password');
+    expect(text).toContain(url);
   });
 });
 
@@ -263,6 +309,7 @@ async function signUpWith(email: string, body: Record<string, unknown> = {}) {
     email,
     password: PASSWORD,
     name: 'Mail Tester',
+    acceptTerms: true,
     ...body,
   });
   expect(r.status).toBe(200);
@@ -285,26 +332,63 @@ async function welcomeTo(email: string) {
   });
 }
 
+/**
+ * Confirms the address the way the Desk's confirmation page does: the token from the link in the
+ * confirmation email, sent to verify-email. The welcome email waits for it.
+ */
+async function confirmAddress(email: string) {
+  const mail = await vi.waitFor(() => {
+    const found = sentEmails.find((m) => m.to === email && m.subject.startsWith('Confirm'));
+    if (!found) throw new Error('no confirmation email yet');
+    return found;
+  });
+  const href = /https?:\/\/\S*\/confirm-email\?\S+/.exec(mail.text)?.[0] ?? '';
+  const token = new URL(href).searchParams.get('token') ?? '';
+  const confirmed = await api(`/api/auth/verify-email?token=${encodeURIComponent(token)}`);
+  expect(confirmed.status).toBe(200);
+}
+
 describe('terms acceptance at sign-up', () => {
   it('records when and which version of the terms the user accepted', async () => {
     const before = Date.now();
-    const { userId } = await signUpWith(uniqueEmail('terms'), { acceptTerms: true });
+    const { userId } = await signUpWith(uniqueEmail('terms'));
     const row = await newsletterOf(userId);
     expect(row?.termsAcceptedAt?.getTime()).toBeGreaterThanOrEqual(before - 1000);
     expect(row?.termsVersion).toBe(TERMS_VERSION);
   });
 
-  it('records nothing when the form does not send it (older mobile builds)', async () => {
-    const { userId } = await signUpWith(uniqueEmail('noterms'));
-    const row = await newsletterOf(userId);
-    expect(row?.termsAcceptedAt ?? null).toBeNull();
+  it.each([
+    ['is missing', {}],
+    ['is false', { acceptTerms: false }],
+    ['is the string "true"', { acceptTerms: 'true' }],
+  ])('refuses the sign-up and creates nothing when the consent %s', async (_, consent) => {
+    const email = uniqueEmail('noterms');
+    const before = sentEmails.length;
+    const r = await authPost('/api/auth/sign-up/email', {
+      email,
+      password: PASSWORD,
+      name: 'Mail Tester',
+      ...consent,
+    });
+    expect(r.status).toBe(400);
+    const body = (await r.json()) as { code?: string; message?: string };
+    expect(body.code).toBe(TERMS_NOT_ACCEPTED);
+    // The Desk puts a 400 whose message mentions "name" on the name field (auth-errors.ts).
+    expect(body.message).not.toMatch(/\bname\b/i);
+    expect(r.headers.get('set-cookie')).toBeNull();
+    const users = await withAdminDb((db) =>
+      db.select({ id: user.id }).from(user).where(eq(user.email, email)),
+    );
+    expect(users).toHaveLength(0);
+    expect(sentEmails.slice(before).some((m) => m.to === email)).toBe(false);
   });
 });
 
 describe('sign-up mail and the newsletter choice', () => {
-  it('sends a welcome email and stores no opt-in by default', async () => {
+  it('sends a welcome email once the address is confirmed and stores no opt-in by default', async () => {
     const email = uniqueEmail('welcome');
     const { userId } = await signUpWith(email);
+    await confirmAddress(email);
     const mail = await welcomeTo(email);
     expect(mail.html).toContain('Mail Tester&#39;s workspace');
     expect(mail.text).toContain(`Account email: ${email}`);
@@ -320,6 +404,7 @@ describe('sign-up mail and the newsletter choice', () => {
     expect(row?.newsletter).toBe(true);
     expect(row?.newsletterUpdatedAt?.getTime()).toBeGreaterThanOrEqual(before - 1000);
 
+    await confirmAddress(email);
     const mail = await welcomeTo(email);
     const header = mail.headers?.['List-Unsubscribe'] ?? '';
     const url = new URL(header.slice(1, -1));

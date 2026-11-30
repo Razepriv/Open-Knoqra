@@ -4,7 +4,13 @@
   "main": "worker/index.ts",
   // Keep in step with apps/api/wrangler.jsonc.
   "compatibility_date": "2026-11-01",
-  "observability": { "enabled": true },
+  // As in apps/api/wrangler.jsonc: no per-request URL record (invocation logs), since /api/*
+  // requests pass through this Worker with their full URL.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false }
+  },
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",

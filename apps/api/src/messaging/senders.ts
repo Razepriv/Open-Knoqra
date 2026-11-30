@@ -13,10 +13,13 @@ import {
 import { FakeProvider, type MessagingProvider, TelnyxMessagingProvider } from '@knoqra/providers';
 import { and, asc, eq } from 'drizzle-orm';
 import type { Env } from '../env';
+import { fakeProviderEnabled } from '../lib/fake-provider';
 import { logger } from '../lib/logger';
 import { isValidMasterKey, openSecret, telnyxKeyAad } from '../lib/secret-envelope';
+import { connectionRefused } from '../lib/voice-provider';
 import { adapterFor } from '../routes/webhooks';
-import { registrationFor, sendableFor } from '../services/sender-registration';
+import { isActiveSynced, registrationFor, sendableFor } from '../services/sender-registration';
+import { takeOverRoute } from './routing';
 
 export interface Sender {
   id: string;
@@ -122,17 +125,27 @@ export function openTelnyxKey(
 }
 
 /**
- * The organization's Telnyx API key, decrypted for one use (never cached, never logged), or null
- * without a credential or a readable key.
+ * The organization's Telnyx credential (RLS-scoped `tx`), or null without one or when an edition
+ * refuses it (ApiExtension.connectionRefused): its key then reaches no provider.
  */
-export async function telnyxApiKey(tx: Tx, env: Env): Promise<string | null> {
-  const masterKeyBase64 = env.CREDENTIALS_MASTER_KEY;
-  if (!isValidMasterKey(masterKeyBase64)) return null;
+async function usableTelnyxCredential(tx: Tx, env: Env): Promise<ProviderCredentialRow | null> {
   const [credential] = await tx
     .select()
     .from(providerCredential)
     .where(eq(providerCredential.provider, 'telnyx'))
     .limit(1);
+  if (!credential || (await connectionRefused(tx, env, credential))) return null;
+  return credential;
+}
+
+/**
+ * The organization's Telnyx API key, decrypted for one use (never cached, never logged), or null
+ * without a usable credential or a readable key.
+ */
+export async function telnyxApiKey(tx: Tx, env: Env): Promise<string | null> {
+  const masterKeyBase64 = env.CREDENTIALS_MASTER_KEY;
+  if (!isValidMasterKey(masterKeyBase64)) return null;
+  const credential = await usableTelnyxCredential(tx, env);
   if (!credential) return null;
   try {
     return await openTelnyxKey(credential, masterKeyBase64);
@@ -172,7 +185,7 @@ export async function messagingProviderFor(
   fetchImpl?: typeof fetch,
 ): Promise<MessagingProvider | null> {
   if (sender.provider === 'fake') {
-    if (!env.FAKE_WEBHOOK_SECRET || env.APP_ENV === 'production') return null;
+    if (!fakeProviderEnabled(env) || !env.FAKE_WEBHOOK_SECRET) return null;
     return new FakeProvider({
       webhookSecret: env.FAKE_WEBHOOK_SECRET,
       messageIdFactory: () => `fake_msg_${crypto.randomUUID().replaceAll('-', '')}`,
@@ -181,11 +194,7 @@ export async function messagingProviderFor(
   if (!sender.liveEnabled) return null;
   const masterKeyBase64 = env.CREDENTIALS_MASTER_KEY;
   if (!isValidMasterKey(masterKeyBase64)) return null;
-  const [credential] = await tx
-    .select()
-    .from(providerCredential)
-    .where(eq(providerCredential.provider, 'telnyx'))
-    .limit(1);
+  const credential = await usableTelnyxCredential(tx, env);
   if (!credential) return null;
   let apiKey: string;
   try {
@@ -235,9 +244,9 @@ export async function syncedTelnyxNumber(
  * send on its channel is deleted with its routes: the workspace no longer controls it. Every other
  * sender takes the registration status its number gives (10DLC for SMS, Meta's approval for
  * WhatsApp). When the sync could not read WhatsApp (`whatsappSynced` false) WhatsApp senders are
- * left as they are. A channel with no sender at all gets one when a number qualifies: the
- * account's WhatsApp number (approved first, then the caller id), and for SMS the number the SMS
- * Enable flow registered.
+ * left as they are, unless their number is no longer an active synced number. A channel with no
+ * sender at all gets one when a number qualifies: the account's WhatsApp number (approved first,
+ * then the caller id), and for SMS the number the SMS Enable flow registered.
  */
 export async function refreshTelnyxSenders(
   tx: Tx,
@@ -248,8 +257,15 @@ export async function refreshTelnyxSenders(
   const numbers = await tx.select().from(phoneNumber).where(eq(phoneNumber.provider, 'telnyx'));
   const byE164 = new Map(numbers.map((n) => [n.e164, n]));
   for (const sender of senders.filter((s) => s.provider === 'telnyx')) {
-    if (sender.channel === 'whatsapp' && !whatsappSynced) continue;
     const row = byE164.get(sender.address);
+    if (sender.channel === 'whatsapp' && !whatsappSynced) {
+      // WhatsApp's facts are unknown this time, so the sender keeps its state; but a number the
+      // account no longer lists as active has left the workspace whatever WhatsApp says.
+      if (!isActiveSynced(row)) {
+        await tx.delete(channelConnection).where(eq(channelConnection.id, sender.id));
+      }
+      continue;
+    }
     if (!row || sendableFor(row, sender.channel) !== 'ok') {
       await tx.delete(channelConnection).where(eq(channelConnection.id, sender.id));
       continue;
@@ -300,7 +316,8 @@ async function whatsappCandidate(
 
 /**
  * Makes a synced number the channel's sender with its route. A number already routed to another
- * workspace is left alone (routes are readable across workspaces, ruling AJ).
+ * workspace that still holds it is left alone (routes are readable across workspaces, ruling AJ);
+ * a route whose workspace no longer holds the number is taken over (messaging/routing.ts).
  */
 async function adoptSender(
   tx: Tx,
@@ -319,7 +336,9 @@ async function adoptSender(
       ),
     )
     .limit(1);
-  if (routed && routed.orgId !== orgId) return;
+  if (routed && routed.orgId !== orgId) {
+    if (!(await takeOverRoute(tx, orgId, 'telnyx', channel, row.e164))) return;
+  }
   const [created] = await tx
     .insert(channelConnection)
     .values({

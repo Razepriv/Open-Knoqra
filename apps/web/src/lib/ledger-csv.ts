@@ -1,4 +1,5 @@
 import type { components } from '@knoqra/api-client';
+import { ApiError } from './api';
 import { toCsv } from './csv';
 import { downloadTextFile } from './download';
 
@@ -39,6 +40,35 @@ export type FetchLedgerPage = (
 export const EXPORT_PAGE_SIZE = 200;
 /** A safety stop for a cursor that never ends: 100,000 rows. */
 const MAX_EXPORT_PAGES = 500;
+/**
+ * The API counts ledger pages per workspace (30 a minute) and answers 429 past that, with a
+ * Retry-After of 60 seconds: the export waits that long and asks for the same page again.
+ */
+export const EXPORT_LIMIT_WAIT_MS = 60_000;
+/** Enough waits for the page cap at 30 pages a minute; past it the export gives up. */
+const MAX_LIMIT_WAITS = 20;
+
+/** Resolves after `ms`, or rejects at once when `signal` aborts. */
+export function waitFor(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason);
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+const isRateLimited = (error: unknown): boolean =>
+  error instanceof ApiError && error.status === 429;
 
 const HEADERS = [
   'Date (UTC)',
@@ -99,19 +129,35 @@ export class ExportTooLargeError extends Error {
   }
 }
 
-/** Pages through every matching row (200 a page), then saves the file. Returns the row count. */
+/**
+ * Pages through every matching row (200 a page), then saves the file. Returns the row count. A page
+ * the API refuses for the rate limit is asked for again after the limit's wait.
+ */
 export async function exportLedger(
   filters: LedgerFilters,
   fetchPage: FetchLedgerPage,
   download: (filename: string, text: string) => void = downloadTextFile,
   signal?: AbortSignal,
+  wait: (ms: number, signal?: AbortSignal) => Promise<void> = waitFor,
 ): Promise<number> {
   const rows: LedgerCsvRow[] = [];
   let cursor: string | undefined;
   let complete = false;
+  let waits = 0;
+  const fetchWithWaits = async (): Promise<LedgerPage> => {
+    for (;;) {
+      try {
+        return await fetchPage(filters, cursor, EXPORT_PAGE_SIZE, signal);
+      } catch (error) {
+        if (!isRateLimited(error) || waits >= MAX_LIMIT_WAITS) throw error;
+        waits += 1;
+        await wait(EXPORT_LIMIT_WAIT_MS, signal);
+      }
+    }
+  };
   for (let page = 0; page < MAX_EXPORT_PAGES; page += 1) {
     signal?.throwIfAborted();
-    const result = await fetchPage(filters, cursor, EXPORT_PAGE_SIZE, signal);
+    const result = await fetchWithWaits();
     rows.push(...result.items);
     if (!result.nextCursor) {
       complete = true;

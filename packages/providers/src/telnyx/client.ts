@@ -38,6 +38,7 @@ const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const SAFE_CODE = /^[\w.-]{1,40}$/;
 
 const credentialSchema = z.object({ data: z.object({ id: z.string().min(1) }) });
+const credentialConnectionSchema = z.object({ data: z.object({ id: z.string().min(1) }) });
 const callSchema = z.object({ data: z.object({ call_control_id: z.string().min(1) }) });
 const PAGE_SIZE = '250';
 const DEFAULT_MAX_PAGES = 200;
@@ -54,10 +55,15 @@ const numbersPageSchema = z.object({
       status: z.string(),
       connection_id: z.string().nullish(),
       messaging_profile_id: z.string().nullish(),
+      // Read leniently: an unexpected shape never makes the number list unreadable.
+      customer_reference: z.unknown().optional(),
     }),
   ),
   meta: metaSchema,
 });
+type NumberRow = z.infer<typeof numbersPageSchema>['data'][number];
+/** A number as Telnyx lists it: `+` and 8 to 15 digits. */
+const E164_NUMBER = /^\+[1-9]\d{7,14}$/;
 const campaignsSchema = z.object({
   records: z.array(z.object({ phoneNumber: z.string(), assignmentStatus: z.string() })),
 });
@@ -274,7 +280,7 @@ export class TelnyxProvider
   }
 
   async listNumbers(): Promise<ProviderNumber[]> {
-    const rows: z.infer<typeof numbersPageSchema>['data'] = [];
+    const rows: NumberRow[] = [];
     await this.eachPage(
       (page) =>
         `/phone_numbers?${query([
@@ -286,6 +292,38 @@ export class TelnyxProvider
         rows.push(...data);
       },
     );
+    return this.describeNumbers(rows);
+  }
+
+  /**
+   * Only the numbers in `e164s`, each read with Telnyx's phone number filter instead of every page
+   * of the account (a shared account can hold many). Telnyx needs digits only and matches them
+   * anywhere in a number, so each listed number is compared to the wanted ones exactly. A malformed
+   * number is skipped; with none left, or none of them on the account, nothing more is read.
+   */
+  async listNumbersOf(e164s: readonly string[]): Promise<ProviderNumber[]> {
+    const wanted = new Set(e164s.filter((e164) => E164_NUMBER.test(e164)));
+    const rows = new Map<string, NumberRow>();
+    for (const e164 of wanted) {
+      await this.eachPage(
+        (page) =>
+          `/phone_numbers?${query([
+            ['filter[phone_number]', e164.slice(1)],
+            ['page[number]', String(page)],
+            ['page[size]', PAGE_SIZE],
+          ])}`,
+        numbersPageSchema,
+        (data) => {
+          for (const row of data) if (wanted.has(row.phone_number)) rows.set(row.id, row);
+        },
+      );
+    }
+    if (rows.size === 0) return [];
+    return this.describeNumbers([...rows.values()]);
+  }
+
+  /** Adds each number's 10DLC and WhatsApp state (account-wide reads) and maps it. */
+  private async describeNumbers(rows: readonly NumberRow[]): Promise<ProviderNumber[]> {
     const campaignRes = await this.get(
       `/10dlc/phone_number_campaigns?${query([['page[size]', PAGE_SIZE]])}`,
     );
@@ -299,6 +337,11 @@ export class TelnyxProvider
         providerNumberId: row.id,
         e164: row.phone_number,
         status: mapStatus(row.status),
+        connectionId: row.connection_id ?? null,
+        customerReference:
+          typeof row.customer_reference === 'string' && row.customer_reference !== ''
+            ? row.customer_reference
+            : null,
         capabilities: {
           voice: row.connection_id != null,
           sms,
@@ -313,6 +356,7 @@ export class TelnyxProvider
               whatsappDetail: {
                 displayName: facts.displayName,
                 qualityRating: facts.qualityRating,
+                wabaId: facts.wabaId,
               },
             }
           : {}),
@@ -412,6 +456,24 @@ export class TelnyxProvider
       if (body.data.length === 0) break;
     }
     throw new TelnyxApiError(status, 'invalid_response');
+  }
+
+  /**
+   * Whether the credential connection `connectionId` is on this key's own Telnyx account: Telnyx
+   * shows a key only its account's connections, so one on another account answers 404. A
+   * connection that comes back under another id is not it. Any other failure throws
+   * TelnyxApiError (401 for a key Telnyx does not accept).
+   */
+  async ownsCredentialConnection(connectionId: string): Promise<boolean> {
+    let res: Response;
+    try {
+      res = await this.get(`/credential_connections/${encodeURIComponent(connectionId)}`);
+    } catch (error) {
+      if (error instanceof TelnyxApiError && error.status === 404) return false;
+      throw error;
+    }
+    const { data } = await this.readJson(res, credentialConnectionSchema);
+    return data.id === connectionId;
   }
 
   async createClientSession(input: SessionInput): Promise<ShortLivedVoiceCredential> {

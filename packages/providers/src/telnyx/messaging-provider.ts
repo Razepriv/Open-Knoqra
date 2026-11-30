@@ -10,6 +10,16 @@ import type {
   WhatsAppTemplateRef,
 } from '../types';
 import { TelnyxMessagingError } from './messaging-errors';
+import {
+  type WhatsAppTemplateListing,
+  type WhatsAppTemplateRecord,
+  whatsappTemplateRecordOf,
+  whatsappTemplatesPageSchema,
+} from './whatsapp-templates';
+
+/** Templates are listed 250 a page (Telnyx's maximum), at most 20 pages (5,000, under Meta's 6,000). */
+const TEMPLATE_PAGE_SIZE = 250;
+const TEMPLATE_PAGE_LIMIT = 20;
 
 const DEFAULT_API_BASE = 'https://api.telnyx.com/v2';
 /** Telnyx accepts an `Idempotency-Key` of 1–255 letters, digits, hyphens or underscores. */
@@ -202,6 +212,53 @@ export class TelnyxMessagingProvider implements MessagingProvider {
       (n) =>
         n.phone_number === e164 && n.status !== undefined && OWNED_NUMBER_STATUSES.has(n.status),
     );
+  }
+
+  /**
+   * Every WhatsApp template of one business account (`GET /whatsapp/message_templates` with
+   * `filter[waba_id]`, Meta's WABA id), 250 a page, at most 20 pages. Rows of any other account are
+   * dropped here, whatever the filter did: the account is shared between workspaces on a platform
+   * key. `complete` is false when a row could not be read or the pages ran out, so the caller never
+   * takes a missing template as deleted. Throws a TelnyxMessagingError (status and code only) on
+   * any non-200 or an unreadable page; status 0 when Telnyx did not answer in time.
+   */
+  async listWhatsAppTemplates(wabaId: string): Promise<WhatsAppTemplateListing> {
+    const templates: WhatsAppTemplateRecord[] = [];
+    let complete = true;
+    for (let page = 1; page <= TEMPLATE_PAGE_LIMIT; page += 1) {
+      const query = new URLSearchParams({
+        'filter[waba_id]': wabaId,
+        'page[number]': String(page),
+        'page[size]': String(TEMPLATE_PAGE_SIZE),
+      });
+      let res: Response;
+      try {
+        res = await this.fetchImpl(`${this.apiBase}/whatsapp/message_templates?${query}`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${this.#apiKey}`, accept: 'application/json' },
+          signal: AbortSignal.timeout(this.ownershipTimeoutMs),
+        });
+      } catch (error) {
+        const timedOut = error instanceof DOMException && error.name === 'TimeoutError';
+        throw new TelnyxMessagingError(0, timedOut ? 'timeout' : 'network_error');
+      }
+      if (res.status !== 200) throw new TelnyxMessagingError(res.status, await errorCode(res));
+      let parsed: z.infer<typeof whatsappTemplatesPageSchema>;
+      try {
+        parsed = whatsappTemplatesPageSchema.parse(await res.json());
+      } catch {
+        throw new TelnyxMessagingError(res.status, 'invalid_response');
+      }
+      for (const row of parsed.data) {
+        const record = whatsappTemplateRecordOf(row);
+        if (record === null) complete = false;
+        else if (record.wabaId === wabaId) templates.push(record);
+      }
+      const pages = parsed.meta?.total_pages;
+      const more = pages === undefined ? parsed.data.length >= TEMPLATE_PAGE_SIZE : page < pages;
+      if (!more) return { templates, complete };
+    }
+    return { templates, complete: false };
   }
 
   private async send(

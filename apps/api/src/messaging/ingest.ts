@@ -24,14 +24,16 @@ import type { MessageEventPayload, ProviderEvent } from '@knoqra/providers';
 import { and, asc, eq, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import type { Env } from '../env';
 import { FOREIGN_CONNECTION, mayApplyTo } from '../events/connector-guard';
+import { attributedTo } from '../events/raw-event';
 import type { EventHandler, HandlerResult } from '../events/registry';
 import type { ReceivedMessageEvent } from '../extensions';
 import { findContact } from '../lib/contact-access';
+import { type IncludedUsage, includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import { latestPermissionEvents } from '../lib/permissions';
 import { publish } from '../lib/realtime';
 import { downloadInbound, recordDownload } from './attachments';
-import { resolveRoute } from './routing';
+import { resolveRoute, routeHoldsNumber } from './routing';
 import { loadMessageJson, publishMessage } from './send';
 import { telnyxMessagingClient } from './senders';
 import { applyReceipt, ensureConversation, insertMessage } from './store';
@@ -121,8 +123,9 @@ async function runAfterMessageReceived(env: Env, event: ReceivedMessageEvent): P
 
 /**
  * The `message` handler of the event registry: normalizes one inbound message or receipt into
- * conversations, messages, receipts and consent. An address with no route is ignored (nothing to
- * apply, ids only in the log). Logs carry ids only, never bodies or phone numbers.
+ * conversations, messages, receipts and consent. An address with no route, or a text on a shared
+ * URL to a number its routed workspace no longer holds, is ignored (nothing to apply, ids only in
+ * the log). Logs carry ids only, never bodies or phone numbers.
  */
 export const handleMessageEvent: EventHandler<'message'> = async (ctx, normalized) => {
   const { db, rawEventId } = ctx;
@@ -138,13 +141,32 @@ export const handleMessageEvent: EventHandler<'message'> = async (ctx, normalize
     logger.warn('messaging.foreign_connection', { rawEventId, provider: event.provider });
     return FOREIGN_CONNECTION;
   }
+  // A shared URL proves nothing about the workspace, and a route can outlive its number (the
+  // workspace's sync cannot finish or cannot read WhatsApp): a text to a number the routed
+  // workspace no longer holds would land a stranger's contact and consent in it. A connection's own
+  // URL proves the number is in that account. Receipts only change a message the routed workspace
+  // sent, found by the provider's id, so they need no check.
+  if (
+    received &&
+    ctx.connectorOrgId === null &&
+    !(await routeHoldsNumber(db, event.provider, route.orgId, address))
+  ) {
+    logger.warn('messaging.stale_route', { rawEventId, provider: event.provider });
+    return { status: 'ignored', reason: 'stale_route' };
+  }
 
   return withTenant(db, route.orgId, async (tx) => {
     // First statement: the row lock serializes concurrent consumers of the same raw id; the loser
-    // sees zero rows. A thrown error rolls the claim back so the retry starts clean.
+    // sees zero rows. A thrown error rolls the claim back so the retry starts clean. The raw row
+    // now belongs to this workspace, so closing the workspace deletes the body too.
     const claimed = await tx
       .update(providerEventRaw)
-      .set({ status: 'processed', processedAt: sql`now()`, parkReason: null })
+      .set({
+        status: 'processed',
+        processedAt: sql`now()`,
+        parkReason: null,
+        organizationId: attributedTo(route.orgId),
+      })
       .where(and(eq(providerEventRaw.id, rawEventId), isNull(providerEventRaw.processedAt)))
       .returning({ id: providerEventRaw.id });
     if (claimed.length === 0) return PROCESSED;
@@ -155,7 +177,15 @@ export const handleMessageEvent: EventHandler<'message'> = async (ctx, normalize
       downloads: [],
       received: [],
     };
-    const ctxIn: EventContext = { tx, orgId: route.orgId, rawEventId, event, payload, changes };
+    const ctxIn: EventContext = {
+      tx,
+      orgId: route.orgId,
+      rawEventId,
+      event,
+      payload,
+      changes,
+      included: includedUsageOf(ctx.env),
+    };
     if (received) await ingestInbound(ctxIn);
     else await ingestReceipt(ctxIn);
     return {
@@ -172,6 +202,8 @@ interface EventContext {
   event: ProviderEvent;
   payload: MessageEventPayload;
   changes: Changes;
+  /** The edition's included texts, whose holds a receipt may close (none in the core). */
+  included: IncludedUsage;
 }
 
 /**
@@ -444,6 +476,7 @@ async function ingestReceipt(ctx: EventContext): Promise<void> {
   }
   const result = await applyReceipt(tx, {
     orgId,
+    included: ctx.included,
     providerMessageId: event.resourceId,
     provider: event.provider,
     incoming,

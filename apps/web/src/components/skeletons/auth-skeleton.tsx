@@ -39,6 +39,13 @@ const SHAPES: Record<AuthSkeletonId, AuthShape> = {
     // "Use a backup code instead" under the Verify button.
     afterButton: <SkeletonText widths={['52%']} />,
   },
+  // No fields: two lines of text above the Confirm button.
+  'confirm-email': {
+    label: 'Loading email confirmation',
+    fields: [],
+    afterFields: <SkeletonText lines={2} widths={['100%', '64%']} />,
+    titleWraps: true,
+  },
 };
 
 /** The outline of one auth page: AuthLayout's two panels with that form's fields. */

@@ -1,5 +1,5 @@
 import { Button } from '@knoqra/ui';
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import { createFileRoute, Link, useLocation, useNavigate } from '@tanstack/react-router';
 import { type FormEvent, useEffect, useState } from 'react';
 import { AuthLayout } from '../components/auth-layout';
 import { Field } from '../components/field';
@@ -13,9 +13,11 @@ import {
   resetErrorMessage,
   validateNewPassword,
 } from '../lib/auth-errors';
+import { resetLinkFrom } from '../lib/reset-link';
 
 export const Route = createFileRoute('/reset-password')({
-  // `error` is how Better Auth reports a bad token when it redirects back from the email link.
+  // The emailed link carries the token in the fragment (lib/reset-link.ts). Links emailed before
+  // went through Better Auth, which redirects here with `token`, or `error` for a bad token.
   validateSearch: (search: Record<string, unknown>): { token?: string; error?: string } => ({
     ...(typeof search.token === 'string' && search.token ? { token: search.token } : {}),
     ...(typeof search.error === 'string' && search.error ? { error: search.error } : {}),
@@ -28,9 +30,11 @@ const linkClass = 'font-medium text-[color:var(--text)] underline underline-offs
 
 function ResetPassword() {
   const search = Route.useSearch();
+  const hash = useLocation({ select: (location) => location.hash });
   // Keep what the link carried, then take it out of the address bar and history (below): the
   // token is a one-time credential and should not survive in the URL, a screenshot or a share.
-  const [{ token, error: linkError }] = useState(search);
+  // Navigating without a hash drops the fragment too.
+  const [{ token, error: linkError }] = useState(() => resetLinkFrom(search, hash));
   const navigate = useNavigate();
   useEffect(() => {
     void navigate({ to: '/reset-password', search: {}, replace: true });

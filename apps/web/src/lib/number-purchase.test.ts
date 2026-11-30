@@ -96,6 +96,13 @@ describe('purchaseFailure', () => {
     expect(purchaseFailure(new ApiError(409, 'gone', 'quote_invalid')).searchAgain).toBe(true);
   });
 
+  it('asks to wait a minute when the purchase limit is reached', () => {
+    expect(purchaseFailure(new ApiError(429, 'x', 'rate_limited'))).toEqual({
+      message: 'Too many tries. Wait a minute and try again.',
+      searchAgain: false,
+    });
+  });
+
   it('words a provider outage and hides unknown errors', () => {
     expect(purchaseFailure(new ApiError(502, 'x', 'provider_unavailable')).message).toBe(
       'Your phone provider did not answer. Try again in a minute.',

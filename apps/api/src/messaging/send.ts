@@ -30,6 +30,7 @@ import { connectionString, type Env } from '../env';
 import { isUniqueViolation } from '../lib/contact-fields';
 import type { Tenant } from '../lib/context';
 import type { ErrorCode } from '../lib/envelope';
+import { includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import { publish } from '../lib/realtime';
 import { retryOnConflict } from '../lib/retry';
@@ -198,6 +199,30 @@ const templateRefusal = (reason: string, text: string, metadata?: Record<string,
 export const META_FIELDS_REQUIRED =
   'Live WhatsApp templates need the Meta template name and language.';
 
+/** Why a template Meta holds back can't be sent, by its status. */
+const HELD_COPY: Partial<Record<string, string>> = {
+  paused:
+    'Meta paused this template because people reported or blocked it. It usually comes back within a few hours.',
+  disabled: 'Meta turned this template off, so it can no longer be sent.',
+};
+
+/** Meta's numbered blanks (`{{1}}`), which KNOQRA's contact fields don't fill. */
+const NUMBERED_BLANK = /\{\{\s*\d+\s*\}\}/;
+
+/**
+ * Whether a live template needs values KNOQRA can't supply yet: numbered blanks in its body (a
+ * template read from Meta), or a header or button of Meta's that has a blank.
+ */
+export function needsSendFields(body: string, components: unknown): boolean {
+  if (NUMBERED_BLANK.test(body)) return true;
+  if (!Array.isArray(components)) return false;
+  return components.some((component) => {
+    if (typeof component !== 'object' || component === null) return false;
+    const type = String((component as { type?: unknown }).type ?? '').toUpperCase();
+    return type !== 'BODY' && JSON.stringify(component).includes('{{');
+  });
+}
+
 interface ResolvedTemplate {
   body: string;
   whatsappTemplate: WhatsAppTemplateRef | null;
@@ -268,12 +293,23 @@ async function resolveTemplate(
   }
   // SMS templates need no outside approval; WhatsApp templates must be approved by Meta.
   if (channel === 'whatsapp' && tpl.approvalStatus !== 'approved') {
+    const held = HELD_COPY[tpl.approvalStatus];
+    if (held) return templateRefusal(`template_${tpl.approvalStatus}`, held, meta);
     return templateRefusal('template_not_approved', 'This template is not approved yet.', meta);
   }
   // Telnyx sends a WhatsApp template by its Meta name and language, never as free text.
   const live = channel === 'whatsapp' && viaTelnyx;
   if (live && (!tpl.whatsappTemplateName || !tpl.whatsappLanguage)) {
     return templateRefusal('template_meta_missing', META_FIELDS_REQUIRED, meta);
+  }
+  // A template read from Meta whose blanks are Meta's numbered ones, or one with a header or button
+  // that needs a value, has nothing KNOQRA can fill in yet: refuse it rather than send it wrong.
+  if (live && needsSendFields(tpl.body, tpl.whatsappComponents)) {
+    return templateRefusal(
+      'template_needs_fields',
+      "This template has blanks KNOQRA can't fill in yet. Use another template for now.",
+      meta,
+    );
   }
   const rendered = renderTemplate(tpl.body, recipient);
   if (!rendered.ok) {
@@ -560,6 +596,7 @@ async function prepare(
     channel: conv.channel,
     messageId,
     provider: checked.sender.provider,
+    toE164: checked.to,
   });
   if (!cost.ok) {
     return refuse('denied', cost.reason, 402, 'spend_blocked', SPEND_COPY[cost.reason]);
@@ -725,7 +762,7 @@ export async function dispatchMessage(
     // do). Recording a result is idempotent, so a retry posts nothing twice.
     const sent = await retryOnConflict(() =>
       withTenant(db, deps.orgId, async (tx) => {
-        await recordProviderResult(tx, messageId, result);
+        await recordProviderResult(tx, messageId, result, includedUsageOf(deps.env));
         return loadMessageJson(tx, deps.env, messageId);
       }),
     );

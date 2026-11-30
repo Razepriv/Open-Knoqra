@@ -43,6 +43,7 @@ describe('parseRoutePatterns', () => {
       '/forgot-password',
       '/reset-password',
       '/two-factor',
+      '/confirm-email',
       '/showcase',
     ]) {
       expect(find(pattern)?.auth, pattern).toBe('public');

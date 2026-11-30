@@ -1,12 +1,17 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ATTESTATION_LABELS,
   type Call,
+  type CallGuard,
   callErrorCopy,
   callStateRank,
   canLogOutcome,
   cutOffEndedCopy,
   cutOffWarningCopy,
   formatDuration,
+  guardCopy,
+  isGuardRefusal,
+  preflightKey,
   recentStateCopy,
   secondsUntilCutOff,
   spendNoteCopy,
@@ -248,5 +253,92 @@ describe('cut-off copy', () => {
       expect(cutOffWarningCopy(reason)).toMatch(/end soon/);
       expect(cutOffWarningCopy(reason)).not.toMatch(/\d/);
     }
+  });
+});
+
+const guard = (over: Partial<CallGuard>): CallGuard => ({
+  code: 'outside_calling_window',
+  message: 'the server words',
+  recipientLocalTime: null,
+  recipientTimeZone: null,
+  windowStart: null,
+  windowEnd: null,
+  retryAt: null,
+  attestations: [],
+  ...over,
+});
+const pinned = { locale: 'en-US', timeZone: 'UTC' };
+
+describe('guardCopy', () => {
+  it("says the recipient's time, the hours, and when you can call, in your own time", () => {
+    expect(
+      guardCopy(
+        guard({
+          recipientLocalTime: '8:05 p.m.',
+          recipientTimeZone: 'America/New_York',
+          windowStart: '8:00 a.m.',
+          windowEnd: '8:00 p.m.',
+          retryAt: '2026-11-21T13:00:00.000Z',
+        }),
+        pinned,
+      ),
+    ).toEqual({
+      title: 'Outside calling hours',
+      body: "It's 8:05 p.m. for this person. US calls are allowed from 8:00 a.m. to 8:00 p.m. their time. You can call from Sat 1:00 PM your time.",
+    });
+  });
+
+  it('explains the Eastern hours when the zone is not known', () => {
+    expect(
+      guardCopy(
+        guard({
+          recipientLocalTime: '1:30 p.m.',
+          windowStart: '2:00 p.m.',
+          windowEnd: '8:00 p.m.',
+          retryAt: '2026-11-21T19:00:00.000Z',
+        }),
+        pinned,
+      ).body,
+    ).toBe(
+      "We can't tell this number's time zone, so US calls to it are allowed from 2:00 p.m. to 8:00 p.m. Eastern. It's 1:30 p.m. Eastern now. You can call from Sat 7:00 PM your time.",
+    );
+  });
+
+  it('says when the daily limit for a number lifts', () => {
+    expect(
+      guardCopy(guard({ code: 'daily_call_cap', retryAt: '2026-11-22T08:00:00.000Z' }), pinned),
+    ).toEqual({
+      title: 'Call limit reached for this number',
+      body: 'This number has had 3 call attempts in the last 24 hours from your workspace, counting ones that did not connect. You can call again from Sun 8:00 AM your time.',
+    });
+  });
+
+  it('asks for a reason, and never shows the server text', () => {
+    const copy = guardCopy(guard({ code: 'us_call_confirmation_required' }));
+    expect(copy.title).toBe('Confirm why you may call');
+    expect(JSON.stringify(copy)).not.toContain('the server words');
+    expect(ATTESTATION_LABELS).toEqual({
+      recipient_requested: 'The person asked me to call',
+      business_line: 'This is a business line',
+    });
+  });
+});
+
+describe('guard refusals from POST /calls', () => {
+  it('words each refusal and recognises it', () => {
+    for (const code of [
+      'outside_calling_window',
+      'daily_call_cap',
+      'us_call_confirmation_required',
+    ]) {
+      expect(callErrorCopy(code)).not.toBe('Something went wrong. Try again in a moment.');
+      expect(isGuardRefusal({ code })).toBe(true);
+    }
+    expect(isGuardRefusal({ code: 'call_blocked' })).toBe(false);
+    expect(isGuardRefusal(null)).toBe(false);
+  });
+
+  it('keys every preflight under one root, so a refusal can refresh them all', () => {
+    expect(preflightKey('+12125550123', undefined).slice(0, 2)).toEqual(['calls', 'preflight']);
   });
 });

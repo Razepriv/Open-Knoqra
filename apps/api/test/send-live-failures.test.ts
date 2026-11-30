@@ -16,6 +16,7 @@ import {
 } from '@knoqra/providers';
 import { and, eq, sql } from 'drizzle-orm';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { NO_INCLUDED_USAGE } from '../src/lib/included-usage';
 import { sendMessage } from '../src/messaging/send';
 import { recordProviderResult } from '../src/messaging/store';
 import { credit, ensureWallet } from '../src/services/ledger';
@@ -393,7 +394,12 @@ describe('telnyx send failures', () => {
     // A retried write of the same provider result: failed -> failed is ignored, and so is the opt-out.
     await withAppDb((db) =>
       withTenant(db, sandbox.orgId, (tx) =>
-        recordProviderResult(tx, result.message.id, { ok: false, failure: error.failure }),
+        recordProviderResult(
+          tx,
+          result.message.id,
+          { ok: false, failure: error.failure },
+          NO_INCLUDED_USAGE,
+        ),
       ),
     );
     const optOuts = (await permissionEvents(sandbox, t.contactId)).filter(
@@ -425,7 +431,7 @@ describe('telnyx send failures', () => {
           await tx.select().from(contact).where(eq(contact.id, t.contactId)).for('update');
           recording = withAppDb((app) =>
             withTenant(app, sandbox.orgId, (rtx) =>
-              recordProviderResult(rtx, messageId, { ok: false, failure }),
+              recordProviderResult(rtx, messageId, { ok: false, failure }, NO_INCLUDED_USAGE),
             ),
           );
           await waitForWaiterBehind(pid);

@@ -1,4 +1,5 @@
 import { z } from '@hono/zod-openapi';
+import { CALL_GUARD_CODES } from '@knoqra/core';
 import type { Context } from 'hono';
 import type { ContentfulStatusCode } from 'hono/utils/http-status';
 
@@ -6,6 +7,7 @@ export const ERROR_CODES = [
   'unauthenticated',
   'no_active_org',
   'forbidden',
+  'origin_not_allowed',
   'invalid_phone',
   'emergency_not_supported',
   'duplicate_contact',
@@ -47,6 +49,10 @@ export const ERROR_CODES = [
   'license_invalid',
   'invalid_password',
   'sole_owner_with_members',
+  'admin_two_factor_required',
+  'reauth_required',
+  // An edition's outbound call guard (lib/outbound-call-guard.ts); the core alone never answers these.
+  ...CALL_GUARD_CODES,
 ] as const;
 export type ErrorCode = (typeof ERROR_CODES)[number];
 

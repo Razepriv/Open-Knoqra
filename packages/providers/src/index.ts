@@ -12,4 +12,5 @@ export * from './telnyx/messaging-normalize';
 export * from './telnyx/messaging-provider';
 export * from './telnyx/ten-dlc';
 export * from './telnyx/whatsapp-accounts';
+export * from './telnyx/whatsapp-templates';
 export * from './types';

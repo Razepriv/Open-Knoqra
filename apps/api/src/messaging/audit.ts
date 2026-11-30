@@ -11,6 +11,7 @@ export type MessagingAuditAction =
   | 'template.archive'
   | 'template.approve'
   | 'template.reset_approval'
+  | 'template.sync'
   | 'sandbox.update'
   | 'sender.update'
   | 'attachment.upload'

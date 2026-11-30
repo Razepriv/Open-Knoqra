@@ -10,7 +10,7 @@ Settings has a **System status** section that shows whether each piece is on. Us
 | --- | --- | --- |
 | Sentry (API and Desk) | Errors and a sample of performance traces (5% by default), with the release and the environment. No user is attached to events | Any user (no id, name, email or IP), request bodies, cookies, query strings, request headers other than `user-agent` and `content-type`, response headers, session replays, UI click and input breadcrumbs (they carry element labels such as contact names), credentials in URL paths (auth tokens are replaced with `[redacted]`) |
 | PostHog (Desk and API) | A short fixed list of events (below), only for users who opted in | Page URLs, text on the page, session recordings, autocapture, names, emails, phone numbers, contact or message content |
-| Workers Logs | One structured JSON line per request and per notable event | Request bodies, secrets, bound query values (error messages are redacted outside development) |
+| Workers Logs | One structured JSON line per request and per notable event | Request bodies, secrets, bound query values (error messages are redacted outside development), Cloudflare's own per-request record with the full URL (invocation logs are off), query strings of request URLs |
 
 ### Sentry privacy rules
 
@@ -115,6 +115,8 @@ pnpm exec wrangler secret put POSTHOG_HOST --env staging   # optional
 
 These values end up in the browser bundle, so only public keys belong here. See `apps/web/.env.example`.
 
+The Desk's Content-Security-Policy (`apps/web/public/_headers`) allows `https://*.sentry.io` and `https://*.posthog.com`. A self-hosted Sentry or PostHog needs its own host added to `connect-src` there, or the browser blocks each request it sends.
+
 The Desk loads both SDKs lazily, so an integration that is off downloads nothing and the initial JavaScript stays inside its budget. Errors raised before Sentry has loaded are buffered (at most 20) and sent once it does.
 
 ### Deploy only (GitHub environments `staging` and `production`)
@@ -153,7 +155,7 @@ To see an error arrive in Sentry, cause a real failure in staging and open the p
 
 ## Logs
 
-The API writes one JSON object per line. Workers Logs are enabled in `apps/api/wrangler.jsonc`. Every line has:
+The API writes one JSON object per line. Workers Logs are enabled in `apps/api/wrangler.jsonc` and `apps/web/wrangler.jsonc` (a self-hosted deployment's generated config copies them), with Cloudflare's invocation logs off (`observability.logs.invocation_logs: false`) and query strings dropped from request URLs (`observability.redact_query_string: true`). An invocation log is the platform's own record of each request, with its full URL, and some URLs carry a live credential: the signature of a signed media link (`/api/media/<id>?…&s=…`), the token of a password reset link emailed before reset links moved the token into the fragment of the Desk's page, or the token the Desk's email confirmation page sends to `/api/auth/verify-email`. The app's own `request.completed` line, with a redacted path, records every request instead. `wrangler tail` still shows full URLs: treat anything saved from it as secret. Every line has:
 
 | Field | Meaning |
 | --- | --- |
@@ -167,6 +169,8 @@ The API writes one JSON object per line. Workers Logs are enabled in `apps/api/w
 To query them, open the Cloudflare dashboard, then Workers & Pages, the API Worker, Logs. Filter on `msg = request.completed` and a `status` of 500 or more for server errors, on `requestId = <id>` to follow one request, or on `msg = config.invalid` after a deploy. Use the field names from the table in the query builder.
 
 Outside development, error logs carry no stack and nothing after a Drizzle `params:` marker, because that tail holds bound values such as phone numbers and tokens. Full detail is on only when `APP_ENV` is `development`.
+
+Better Auth (sign-up, sign-in, sessions) writes through the same logger. Its lines are `auth.better_auth_log`, with its text in `message`, redacted the same way, and the error in `error`. Anything else it passes is dropped, because it can hold query values. An unexpected error in an `/api/auth/` route is logged as `request.failed` and answered `500 internal_error`, like any other route.
 
 ### Request id
 

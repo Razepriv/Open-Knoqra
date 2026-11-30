@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers';
-import { MESSAGE_RATE_MICROS } from '@knoqra/core';
+import { MESSAGE_RATE_MICROS, newId } from '@knoqra/core';
 import { auditEvent, ledgerEntry, message, wallet, withTenant } from '@knoqra/db';
 import {
   FakeProvider,
@@ -11,11 +11,16 @@ import {
 import { and, eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
+import { sweepStaleCalls } from '../src/events/stale-calls';
+import { includedUsageOf } from '../src/lib/included-usage';
 import { ledgerMessageCost, type MessageCostHook } from '../src/messaging/cost';
-import { sendMessage } from '../src/messaging/send';
-import { ensureConversation, insertMessage } from '../src/messaging/store';
+import { sweepOrgDispatch } from '../src/messaging/dispatch-sweep';
+import { NOT_SENT_FAILURE, sweepOrgMessageHolds } from '../src/messaging/hold-sweep';
+import { dispatchMessage, sendMessage } from '../src/messaging/send';
+import { applyReceipt, ensureConversation, insertMessage } from '../src/messaging/store';
 import { handleProviderEvents } from '../src/queue/consumer';
 import { ingestWebhook } from '../src/routes/webhooks';
+import { walletSummary } from '../src/services/ledger';
 import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
 import { eventually } from './messaging-helpers';
 
@@ -37,6 +42,7 @@ interface Thread {
 
 const fake = new FakeProvider({ webhookSecret: env.FAKE_WEBHOOK_SECRET as string });
 const SMS_RATE = MESSAGE_RATE_MICROS.sms;
+const WHATSAPP_RATE = MESSAGE_RATE_MICROS.whatsapp;
 
 /** Reserved 555-01xx numbers; the counter is per org, as phone uniqueness is per org. */
 const phoneSeq = new Map<string, number>();
@@ -536,4 +542,263 @@ describe('release on failure', () => {
     expect(sent?.status).toBe('failed');
     expect(await kindsFor(org, sent?.id as string)).toEqual(['release', 'reserve']);
   });
+});
+
+describe('holds with no closing receipt', () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  const daysAhead = (days: number) => new Date(Date.now() + days * DAY);
+
+  /** Every scheduled job that looks at a workspace's messages or holds, as of `now`. */
+  async function runSweeps(target: Org, now: Date) {
+    await withAppDb((db) => sweepOrgDispatch(db, env, target.orgId, now));
+    await sweepStaleCalls(env, { now, orgIds: [target.orgId] });
+    return withAppDb((db) => sweepOrgMessageHolds(db, env, target.orgId, now));
+  }
+
+  const NONE_SWEPT = { captured: 0, released: 0, failed: 0, errors: 0 };
+
+  const summaryOf = (target: Org, now: Date) =>
+    withAppDb((db) =>
+      withTenant(db, target.orgId, async (tx) => {
+        const [w] = await tx.select().from(wallet).where(eq(wallet.organizationId, target.orgId));
+        if (!w) throw new Error('wallet missing');
+        return walletSummary(tx, w, now);
+      }),
+    );
+
+  it('captures the hold of a message the provider took once no final receipt came', async () => {
+    const stale = await setupOrg('msg-hold-accepted');
+    const t = await thread(stale);
+    const m = await sentMessage(stale, t);
+    await receipt(stale, 'message.sent', m, t);
+
+    // Inside the window nothing closes: a final receipt may still arrive.
+    expect(await runSweeps(stale, daysAhead(6))).toEqual(NONE_SWEPT);
+    expect(await kindsFor(stale, m.id)).toEqual(['reserve']);
+
+    expect(await runSweeps(stale, daysAhead(40))).toEqual({ ...NONE_SWEPT, captured: 1 });
+    const entries = await entriesFor(stale, m.id);
+    const hold = entries.find((e) => e.kind === 'reserve');
+    expect(entries.filter((e) => e.kind !== 'reserve')).toEqual([
+      expect.objectContaining({
+        kind: 'capture',
+        balanceDeltaMicros: -SMS_RATE,
+        heldDeltaMicros: -SMS_RATE,
+        reservationId: hold?.id,
+        idempotencyKey: `message:${m.id}:capture`,
+      }),
+    ]);
+    expect((await summaryOf(stale, daysAhead(40))).heldMicros).toBe(0);
+
+    // Another run, then a late delivered receipt: nothing new is posted.
+    expect(await runSweeps(stale, daysAhead(41))).toEqual(NONE_SWEPT);
+    await receipt(stale, 'message.delivered', m, t);
+    expect((await entriesFor(stale, m.id)).map((e) => e.id).sort()).toEqual(
+      entries.map((e) => e.id).sort(),
+    );
+  }, 60_000);
+
+  it('waits out WhatsApp delivery retries before capturing a WhatsApp message', async () => {
+    const stale = await setupOrg('msg-hold-whatsapp');
+    const t = await thread(stale);
+    const included = includedUsageOf(env);
+    /** A WhatsApp message the provider took, with its hold, and no final receipt yet. */
+    const taken = () =>
+      withAppDb((db) =>
+        withTenant(db, stale.orgId, async (tx) => {
+          const id = newId('mg');
+          const held = await ledgerMessageCost(env).beforeSend(tx, {
+            orgId: stale.orgId,
+            actorUserId: stale.userId,
+            channel: 'whatsapp',
+            messageId: id,
+            provider: 'fake',
+            toE164: t.phone,
+          });
+          expect(held.ok).toBe(true);
+          const conversation = await ensureConversation(tx, stale.orgId, t.contactId, 'whatsapp');
+          await insertMessage(tx, {
+            id,
+            orgId: stale.orgId,
+            conversation,
+            direction: 'outbound',
+            body: 'Your order shipped',
+            status: 'sent',
+            provider: 'fake',
+            providerMessageId: `fake_msg_${id}`,
+            occurredAt: new Date(),
+          });
+          return id;
+        }),
+      );
+    const failsLate = await taken();
+    const neverAnswered = await taken();
+
+    // A week on, WhatsApp may still deliver or fail them: neither is charged yet.
+    expect(await runSweeps(stale, daysAhead(10))).toEqual(NONE_SWEPT);
+    expect(await kindsFor(stale, failsLate)).toEqual(['reserve']);
+    expect(await kindsFor(stale, neverAnswered)).toEqual(['reserve']);
+
+    // WhatsApp gives up on one three weeks in: its hold is released, nothing is charged.
+    const failed = await withAppDb((db) =>
+      withTenant(db, stale.orgId, (tx) =>
+        applyReceipt(tx, {
+          orgId: stale.orgId,
+          included,
+          providerMessageId: `fake_msg_${failsLate}`,
+          provider: 'fake',
+          incoming: 'failed',
+          occurredAt: daysAhead(21),
+          rawEventId: `test-${crypto.randomUUID()}`,
+          error: { code: 'undeliverable', message: 'Message undeliverable' },
+        }),
+      ),
+    );
+    expect(failed).toBe('applied');
+    expect(await kindsFor(stale, failsLate)).toEqual(['release', 'reserve']);
+
+    // Once WhatsApp has stopped trying, the one with no final receipt is captured.
+    expect(await runSweeps(stale, daysAhead(40))).toEqual({ ...NONE_SWEPT, captured: 1 });
+    expect((await entriesFor(stale, neverAnswered)).filter((e) => e.kind !== 'reserve')).toEqual([
+      expect.objectContaining({
+        kind: 'capture',
+        balanceDeltaMicros: -WHATSAPP_RATE,
+        heldDeltaMicros: -WHATSAPP_RATE,
+        idempotencyKey: `message:${neverAnswered}:capture`,
+      }),
+    ]);
+    expect(await kindsFor(stale, failsLate)).toEqual(['release', 'reserve']);
+    expect((await summaryOf(stale, daysAhead(40))).heldMicros).toBe(0);
+  }, 60_000);
+
+  it('releases the hold of a message the provider never took', async () => {
+    const stale = await setupOrg('msg-hold-never-left');
+    const t = await thread(stale);
+    const m = await sentMessage(stale, t);
+    // A queued message with no provider id and nothing left to send: it never left.
+    await withAdminDb((db) =>
+      db.update(message).set({ providerMessageId: null }).where(eq(message.id, m.id)),
+    );
+
+    expect(await runSweeps(stale, daysAhead(40))).toEqual({ ...NONE_SWEPT, released: 1 });
+    expect(await entriesFor(stale, m.id)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: 'release',
+          balanceDeltaMicros: 0,
+          heldDeltaMicros: -SMS_RATE,
+          idempotencyKey: `message:${m.id}:release`,
+        }),
+      ]),
+    );
+    expect(await kindsFor(stale, m.id)).toEqual(['release', 'reserve']);
+  }, 60_000);
+
+  it('fails a message still waiting for its first send, so it never goes out late', async () => {
+    const stale = await setupOrg('msg-hold-unsent');
+    const t = await thread(stale);
+    /** A queued message with its hold whose send never got a provider answer. */
+    const waiting = () =>
+      withAppDb((db) =>
+        withTenant(db, stale.orgId, async (tx) => {
+          const id = newId('mg');
+          const held = await ledgerMessageCost(env).beforeSend(tx, {
+            orgId: stale.orgId,
+            actorUserId: stale.userId,
+            channel: 'sms',
+            messageId: id,
+            provider: 'fake',
+            toE164: t.phone,
+          });
+          expect(held.ok).toBe(true);
+          const conversation = await ensureConversation(tx, stale.orgId, t.contactId, 'sms');
+          await insertMessage(tx, {
+            id,
+            orgId: stale.orgId,
+            conversation,
+            direction: 'outbound',
+            body: 'Still waiting',
+            status: 'queued',
+            provider: 'fake',
+            occurredAt: new Date(),
+            dispatchPayload: { to: t.phone },
+          });
+          return id;
+        }),
+      );
+    const later = daysAhead(40);
+    const unclaimed = await waiting();
+    const inFlight = await waiting();
+    // A worker claimed this one a minute ago: the dispatch sweep settles it, not this sweep.
+    await withAdminDb((db) =>
+      db
+        .update(message)
+        .set({ dispatchClaimedAt: new Date(later.getTime() - 60_000) })
+        .where(eq(message.id, inFlight)),
+    );
+
+    const swept = await withAppDb((db) => sweepOrgMessageHolds(db, env, stale.orgId, later));
+    expect(swept).toEqual({ ...NONE_SWEPT, failed: 1 });
+    const [row] = await withAdminDb((db) =>
+      db.select().from(message).where(eq(message.id, unclaimed)),
+    );
+    expect(row).toMatchObject({
+      status: 'failed',
+      errorCode: 'provider_error',
+      errorMessage: NOT_SENT_FAILURE.message,
+      dispatchPayload: null,
+    });
+    expect(await kindsFor(stale, unclaimed)).toEqual(['release', 'reserve']);
+    expect(await kindsFor(stale, inFlight)).toEqual(['reserve']);
+
+    // It can no longer be claimed and sent.
+    const { provider, calls } = countingProvider();
+    expect(
+      await withAppDb((db) =>
+        dispatchMessage({ env, orgId: stale.orgId, db, provider }, unclaimed),
+      ),
+    ).toBeUndefined();
+    expect(calls).toHaveLength(0);
+  }, 60_000);
+
+  it('stops counting the hold against the stop cap of a later month', async () => {
+    const stale = await setupOrg('msg-hold-cap');
+    const control = await setupOrg('msg-hold-cap-control');
+    const staleThread = await thread(stale);
+    const controlThread = await thread(control);
+    const m = await sentMessage(stale, staleThread);
+    await receipt(stale, 'message.sent', m, staleThread);
+    expect((await get('/api/v1/wallet', control.cookie)).status).toBe(200);
+    for (const target of [stale, control]) {
+      await withAdminDb((db) =>
+        db
+          .update(wallet)
+          .set({ warnCapMicros: null, stopCapMicros: 15_000 })
+          .where(eq(wallet.organizationId, target.orgId)),
+      );
+    }
+
+    const later = daysAhead(40);
+    await runSweeps(stale, later);
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(later);
+      const send = (target: Org, conversationId: string) =>
+        withAppDb((db) =>
+          sendMessage(
+            { db, env, tenant: tenantOf(target), provider: countingProvider().provider },
+            conversationId,
+            { clientMessageId: crypto.randomUUID(), body: 'Next month' },
+          ),
+        );
+      const controlled = await send(control, controlThread.conversationId);
+      expect(controlled.kind).toBe('created');
+      const result = await send(stale, staleThread.conversationId);
+      expect(result).toEqual(expect.objectContaining({ kind: 'created' }));
+      const summary = await summaryOf(stale, later);
+      expect(summary.periodSpendMicros).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  }, 90_000);
 });

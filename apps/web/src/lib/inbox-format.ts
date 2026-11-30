@@ -218,13 +218,56 @@ export function showLiveSender(input: {
   return input.liveAvailable && input.hasConnection && isOwnerOrAdmin(input.role);
 }
 
-/** A pending WhatsApp template with its Meta name and language can be marked approved in Meta. */
-export function canMarkApproved(template: Template): boolean {
+/**
+ * A pending WhatsApp template with its Meta name and language can be marked approved by hand only
+ * while no live WhatsApp sender reads Meta's verdict for it (the sandbox, or no sender yet).
+ */
+export function canMarkApproved(template: Template, liveWhatsApp = false): boolean {
   return (
+    !liveWhatsApp &&
     template.channel === 'whatsapp' &&
     template.approvalStatus === 'pending' &&
     template.archivedAt === null &&
+    template.whatsappStatus === null &&
     Boolean(template.whatsappTemplateName && template.whatsappLanguage)
+  );
+}
+
+/** A template's state as the templates list shows it. */
+export function templateStatus(template: Template): {
+  tone: 'ok' | 'warn' | 'bad';
+  label: string;
+} {
+  if (template.whatsappStatus === 'NOT_FOUND') {
+    return { tone: 'warn', label: 'Not in your WhatsApp account' };
+  }
+  switch (template.approvalStatus) {
+    case 'approved':
+      return { tone: 'ok', label: 'Approved' };
+    case 'rejected':
+      return { tone: 'bad', label: 'Rejected' };
+    case 'paused':
+      return { tone: 'warn', label: 'Paused by Meta' };
+    case 'disabled':
+      return { tone: 'bad', label: 'Turned off by Meta' };
+    default:
+      return template.whatsappStatus
+        ? { tone: 'warn', label: 'In review at Meta' }
+        : { tone: 'warn', label: 'Pending' };
+  }
+}
+
+/** Meta's rejection reason in plain words ("INVALID_FORMAT" reads "Invalid format"), or null. */
+export function rejectionReasonText(reason: string | null): string | null {
+  const words = reason?.trim().replaceAll('_', ' ').toLowerCase();
+  if (!words || words === 'none') return null;
+  return words.charAt(0).toUpperCase() + words.slice(1);
+}
+
+/** A template the composer can offer: approved, not archived, and with nothing left to fill in. */
+export function isSendableTemplate(template: Template): boolean {
+  return (
+    template.approvalStatus === 'approved' && template.archivedAt === null && !template.needsFields
   );
 }
 

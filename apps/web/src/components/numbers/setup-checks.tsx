@@ -3,8 +3,9 @@ import { Link } from '@tanstack/react-router';
 import { ExternalLink } from 'lucide-react';
 import { type MicState, useMicPermission } from '../../lib/mic-permission';
 import type { CheckStatus } from '../../lib/numbers';
-import type { Setup, SetupCheck } from '../../lib/setup';
+import { editionProvidesNumbers, type Setup, type SetupCheck } from '../../lib/setup';
 import { focusRing } from '../../lib/ui-classes';
+import { SetupStepLink } from '../setup/setup-step-link';
 import { sectionHeading } from '../usage/usage-layout';
 import { CHECK_ROW_HEIGHT as ROW_HEIGHT } from './numbers-skeletons';
 import { StatusBadge } from './status-icon';
@@ -68,16 +69,27 @@ function CheckAction({ row }: { row: CheckRow }) {
       </a>
     );
   }
+  const label = status === 'fail' ? 'Fix' : 'Continue';
   return (
-    <Link to="/setup" search={{ step: fix.step }} className={actionClass}>
-      {status === 'fail' ? 'Fix' : 'Continue'}
-    </Link>
+    <SetupStepLink step={fix.step} numbersLabel={label} className={actionClass}>
+      {label}
+    </SetupStepLink>
   );
+}
+
+/**
+ * The server's checks this build shows. When the edition provides numbers, the workspace has no
+ * phone provider key of its own to save, so the credential check is left out.
+ */
+function shownChecks(checks: readonly SetupCheck[]): SetupCheck[] {
+  return editionProvidesNumbers()
+    ? checks.filter((check) => check.id !== 'credential')
+    : [...checks];
 }
 
 export function SetupChecks({ setup }: { setup: Setup }) {
   const mic = useMicPermission();
-  const rows: CheckRow[] = [...setup.checks, micCheck(mic.state)];
+  const rows: CheckRow[] = [...shownChecks(setup.checks), micCheck(mic.state)];
   const passing = rows.filter((row) => row.status === 'pass').length;
   return (
     <section aria-labelledby="setup-checks-heading">

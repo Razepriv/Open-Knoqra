@@ -10,6 +10,11 @@ import { PROVIDERS } from '@knoqra/providers';
 import { desc, eq } from 'drizzle-orm';
 import type { Context } from 'hono';
 import {
+  CONNECTION_REFUSALS,
+  type ConnectionRefusal,
+  checkConnectionOwnership,
+} from '../connectors/ownership';
+import {
   apiOrigin,
   CONNECTOR_FIELDS,
   CONNECTOR_PROVIDERS,
@@ -27,6 +32,7 @@ import {
 } from '../connectors/store';
 import type { Env } from '../env';
 import type { AppEnv, Tenant } from '../lib/context';
+import { isManagedConnection } from '../lib/credential-source';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { canManage } from '../lib/roles';
 import { isValidMasterKey } from '../lib/secret-envelope';
@@ -100,6 +106,12 @@ const ConnectorsSchema = z
   .object({
     providers: z.array(ConnectorProviderSchema),
     connection: ConnectionSchema.nullable(),
+    managed: z.boolean().openapi({
+      description:
+        'The workspace runs on a connection the edition provisioned with the numbers it provides: ' +
+        "`connection` is then null (its key and account are not the workspace's), and a " +
+        'connection of its own cannot be saved until those numbers are released.',
+    }),
   })
   .openapi('Connectors');
 
@@ -131,6 +143,11 @@ const saveResponses = {
   409: errorResponse(
     'Another provider is connected, the number belongs to another workspace, or no active organization',
   ),
+  // Telnyx only: the server asks Telnyx whether the key holds the connection before saving.
+  422: errorResponse(
+    'Telnyx: the connection is not on the API key’s own account, or Telnyx refused the key',
+  ),
+  502: errorResponse('Telnyx could not be reached to check the connection'),
   503: errorResponse('The server has no credentials master key'),
 };
 
@@ -139,9 +156,12 @@ const putTelnyxRoute = createRoute({
   path: '/api/v1/connectors/telnyx',
   tags: ['connectors'],
   summary: 'Connect Telnyx: save the API key, connection id, caller id and webhook public key',
+  description:
+    'The connection id must be a credential connection on the API key’s own Telnyx account: ' +
+    'the server asks Telnyx with that key before saving.',
   security,
   request: { body: { required: true, content: json(TelnyxConnectBody) } },
-  responses: saveResponses,
+  responses: { ...saveResponses, 429: errorResponse('Too many requests') },
 });
 
 const putPlivoRoute = createRoute({
@@ -222,7 +242,10 @@ type SaveFields = {
 // biome-ignore lint/suspicious/noExplicitAny: shared by two routes whose input types differ.
 type Ctx = Context<AppEnv, string, any>;
 
-/** The shared PUT: role, offer, master key and caller id checks, then the audited save. */
+/**
+ * The shared PUT: role, offer, master key and caller id checks, then the check that the key holds
+ * the connection (connectors/ownership.ts), then the audited save.
+ */
 async function save(c: Ctx, provider: ConnectorProvider, fields: SaveFields) {
   const { db, tenant } = c.var;
   if (!canManage(tenant.role)) {
@@ -248,6 +271,12 @@ async function save(c: Ctx, provider: ConnectorProvider, fields: SaveFields) {
   const phone = normalizePhone(fields.callerIdE164);
   if (!phone.ok)
     return fail(c, 400, 'validation_error', 'callerIdE164: Enter a valid phone number');
+  const check = await checkConnectionOwnership(
+    c.env,
+    { provider, secret: fields.secret, connectionId: fields.connectionId },
+    { orgId: tenant.orgId },
+  );
+  if (check !== 'owned') return refuseConnection(c, tenant, provider, check);
   try {
     const row = await withTenant(db, tenant.orgId, async (tx) => {
       const saved = await saveConnection(tx, {
@@ -256,7 +285,6 @@ async function save(c: Ctx, provider: ConnectorProvider, fields: SaveFields) {
         provider,
         ...fields,
         callerIdE164: phone.value,
-        routeNumber: c.env.APP_ENV !== 'production',
       });
       await insertVoiceAudit(tx, tenant, {
         action: 'voice.connection.update',
@@ -269,6 +297,22 @@ async function save(c: Ctx, provider: ConnectorProvider, fields: SaveFields) {
   } catch (error) {
     return refuseSave(c, tenant, provider, error);
   }
+}
+
+/** A connection the key does not hold, or that could not be checked: audited, nothing saved. */
+async function refuseConnection(
+  c: Ctx,
+  tenant: Tenant,
+  provider: ConnectorProvider,
+  refusal: ConnectionRefusal,
+) {
+  const { status, code, reason, message } = CONNECTION_REFUSALS[refusal];
+  await auditVoiceAlone(c.var.db, tenant, {
+    action: 'voice.connection.update',
+    outcome: 'denied',
+    metadata: { reason, provider },
+  });
+  return fail(c, status, code, message);
 }
 
 async function refuseSave(c: Ctx, tenant: Tenant, provider: ConnectorProvider, error: unknown) {
@@ -296,9 +340,11 @@ export const connectors = new OpenAPIHono<AppEnv>()
     const { db, tenant } = c.var;
     c.header('Cache-Control', 'no-store');
     const offered = offeredConnectors(c.env);
-    const connection = await withTenant(db, tenant.orgId, async (tx) => {
+    const { connection, managed } = await withTenant(db, tenant.orgId, async (tx) => {
       const row = await loadConnection(tx);
-      return row ? toConnectionJson(tx, c.env, row) : null;
+      // A managed connection's key, account and check are the edition's: never the workspace's.
+      if (await isManagedConnection(tx, c.env, row)) return { connection: null, managed: true };
+      return { connection: row ? await toConnectionJson(tx, c.env, row) : null, managed: false };
     });
     // A stored connection to a provider no longer offered is still shown, so it can be removed.
     const ids = CONNECTOR_PROVIDERS.filter(
@@ -311,7 +357,7 @@ export const connectors = new OpenAPIHono<AppEnv>()
       liveVerified: PROVIDERS[id].liveVerified,
       fields: CONNECTOR_FIELDS[id].map((f) => ({ ...f })),
     }));
-    return ok(c, { providers, connection }, 200);
+    return ok(c, { providers, connection, managed }, 200);
   })
   .openapi(putTelnyxRoute, (c) => {
     const body = c.req.valid('json');

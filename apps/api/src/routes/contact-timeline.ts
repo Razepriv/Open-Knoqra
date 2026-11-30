@@ -15,6 +15,7 @@ import type { AppEnv } from '../lib/context';
 import { decodeTimelineCursor, encodeTimelineCursor } from '../lib/cursor';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { safeText } from '../lib/schemas';
+import { visibleTimelineBody } from '../lib/timeline-body';
 
 const DEFAULT_PAGE_SIZE = 50;
 const MAX_PAGE_SIZE = 200;
@@ -64,7 +65,8 @@ export function toTimelineJson(row: TimelineEventRow): TimelineEventJson {
     contactId: row.contactId,
     kind: row.kind,
     title: row.title,
-    body: row.body,
+    // Some entries never show their body to anyone (lib/timeline-body.ts).
+    body: visibleTimelineBody(row),
     actorUserId: row.actorUserId,
     source: row.source,
     refType: row.refType,

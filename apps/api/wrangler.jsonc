@@ -4,7 +4,15 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-11-01",
   "compatibility_flags": ["nodejs_compat"],
-  "observability": { "enabled": true },
+  // Workers Logs keep the app's own lines, which redact credentials. Cloudflare's per-request
+  // record (invocation logs) keeps the full URL, and some URLs carry a live credential (a signed
+  // media link, an older reset link), so it is off, and query strings are dropped from URLs.
+  // `pnpm knoqra deploy` copies this into a self-hosted Worker's config.
+  "observability": {
+    "enabled": true,
+    "redact_query_string": true,
+    "logs": { "enabled": true, "invocation_logs": false }
+  },
   // Cron triggers, one per CRON_JOBS entry in src/cron/jobs.ts: stale-call sweep, provider balance
   // poll, ledger reconcile. Env blocks redeclare them.
   "triggers": { "crons": ["*/5 * * * *", "*/30 * * * *", "15 3 * * *"] },

@@ -19,6 +19,7 @@ import {
   storageKey,
 } from '../messaging/attachments';
 import { auditMessagingAlone } from '../messaging/audit';
+import { DRAFT_TTL_HOURS, hasDraftRoom } from '../messaging/drafts';
 import { AttachmentSchema } from '../messaging/json';
 import { MEDIA_PATH, verifyMediaUrl } from '../messaging/media-url';
 import { senderFor, telnyxMessagingClient } from '../messaging/senders';
@@ -47,6 +48,33 @@ const UPLOAD_REFUSALS = {
   too_large:
     'This file is larger than WhatsApp allows (images 5 MB, audio and video 16 MB, documents 100 MB).',
 } as const;
+
+const DRAFTS_FULL = `This workspace has too many files waiting to be sent. Files that aren't sent are removed after ${DRAFT_TTL_HOURS} hours, so try again later.`;
+const BODY_OVERRUN = 'The file is larger than the size sent with it. Upload it again.';
+
+/**
+ * Passes the body through, erroring once more than `max` bytes have come. Content-Length is checked
+ * before anything is read; this holds the body itself to it, so no more than the checked size is
+ * ever stored. `overran()` tells that refusal apart from any other failed upload.
+ */
+function capBody(max: number): {
+  stream: TransformStream<Uint8Array, Uint8Array>;
+  overran: () => boolean;
+} {
+  let seen = 0;
+  let over = false;
+  const stream = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      seen += chunk.byteLength;
+      if (seen > max) {
+        over = true;
+        throw new RangeError('upload body is longer than its Content-Length');
+      }
+      controller.enqueue(chunk);
+    },
+  });
+  return { stream, overran: () => over };
+}
 
 const IdParam = z.object({
   id: z
@@ -92,8 +120,11 @@ const uploadRoute = createRoute({
     404: errorResponse('No such conversation in the active organization'),
     409: errorResponse('No active organization'),
     411: errorResponse('Content-Length is required'),
-    413: errorResponse('Larger than WhatsApp allows'),
+    413: errorResponse('Larger than WhatsApp allows, or a body longer than its Content-Length'),
     422: errorResponse('Not a WhatsApp conversation, or a type WhatsApp cannot send'),
+    429: errorResponse(
+      'Too many uploads (rate_limited), or too many unsent files in the workspace (quota_exceeded)',
+    ),
     503: errorResponse('File storage is not set up on this server'),
   },
 });
@@ -161,7 +192,9 @@ export function mediaRoutes() {
 
       const waveform = query.waveform && parseWaveform(query.waveform) ? query.waveform : null;
       const contentType = baseMimeType(mime) === 'audio/ogg' ? 'audio/ogg' : baseMimeType(mime);
+      // The cap counts this upload from here, at its declared size, until it is sent or swept.
       const row = await withTenant(db, tenant.orgId, async (tx) => {
+        if (!(await hasDraftRoom(tx, tenant.orgId, length))) return null;
         const [created] = await tx
           .insert(messageAttachment)
           .values({
@@ -178,13 +211,18 @@ export function mediaRoutes() {
             uploadedBy: tenant.userId,
           })
           .returning();
+        if (!created) throw new Error('attachment insert returned no row');
         return created;
       });
-      if (!row) throw new Error('attachment insert returned no row');
+      if (!row) {
+        logger.warn('messaging.upload_refused', { orgId: tenant.orgId, reason: 'drafts_full' });
+        return fail(c, 429, 'quota_exceeded', DRAFTS_FULL);
+      }
+      const cap = capBody(length);
       try {
         await bucket.put(
           storageKey(tenant.orgId, row.id),
-          body.pipeThrough(new FixedLengthStream(length)),
+          body.pipeThrough(cap.stream).pipeThrough(new FixedLengthStream(length)),
           {
             httpMetadata: { contentType },
           },
@@ -193,6 +231,7 @@ export function mediaRoutes() {
         logger.warn('messaging.upload_failed', {
           attachmentId: row.id,
           orgId: tenant.orgId,
+          overran: cap.overran(),
           error,
         });
         await withTenant(db, tenant.orgId, (tx) =>
@@ -201,6 +240,7 @@ export function mediaRoutes() {
             .set({ status: 'failed' })
             .where(eq(messageAttachment.id, row.id)),
         );
+        if (cap.overran()) return fail(c, 413, 'payload_too_large', BODY_OVERRUN);
         return fail(c, 422, 'validation_error', 'The file did not arrive whole. Try again.');
       }
       const stored = await withTenant(db, tenant.orgId, async (tx) => {

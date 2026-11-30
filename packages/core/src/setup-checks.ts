@@ -19,6 +19,12 @@ export type SetupFix =
 export interface SetupFacts {
   provider: 'telnyx' | 'plivo' | 'fake' | 'none';
   credentialStored: boolean;
+  /**
+   * The stored credential may not be used right now (the edition refused it, for example the
+   * account a workspace's KNOQRA numbers live on is switched off): calls and texts are paused, and
+   * nothing the workspace sets up changes that.
+   */
+  credentialPaused: boolean;
   lastPoll: 'ok' | 'auth_failed' | 'unavailable' | null;
   numbersSynced: number;
   assignedForCalls: boolean;
@@ -55,6 +61,16 @@ function credentialCheck(f: SetupFacts): SetupCheck {
       title,
       detail: 'No phone provider key saved yet.',
       fix,
+    };
+  }
+  if (f.credentialPaused) {
+    return {
+      id: 'credential',
+      status: 'fail',
+      title,
+      detail:
+        'Saved, but calls and texts are paused for this workspace right now. Nothing to set up.',
+      fix: null,
     };
   }
   if (f.lastPoll === 'auth_failed') {

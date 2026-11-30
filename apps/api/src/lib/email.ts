@@ -99,6 +99,15 @@ export function resendEmailSender(opts: ResendOptions): EmailSender {
   };
 }
 
+/**
+ * Whether mail from `sender` reaches the recipient's inbox. The logging sender (local development)
+ * and the unconfigured one (no Resend key) do not: a link in such a message never reaches the
+ * address's owner.
+ */
+export function reachesInbox(sender: EmailSender): boolean {
+  return sender !== loggingEmailSender && sender !== unconfiguredEmailSender;
+}
+
 export function emailSenderFor(
   env: Pick<Env, 'APP_ENV' | 'RESEND_API_KEY' | 'EMAIL_FROM' | 'EMAIL_REPLY_TO'>,
 ): EmailSender {

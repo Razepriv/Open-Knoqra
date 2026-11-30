@@ -11,6 +11,7 @@ import { accessibilityProblems } from './completeness/a11y';
 import { isPending, readPendingRoutes } from './completeness/allowlist';
 import { expandRoutes, type RouteTarget, readRoutePatterns } from './completeness/routes';
 import { createThrowaway, seedWorkspace } from './completeness/seed';
+import { connectOwnTelnyx, PROVIDES_NUMBERS } from './edition';
 import { createContactApi, openInbox } from './inbox-helpers';
 import { TEST_PASSWORD, uniqueEmail } from './session';
 import { saveWithFreeCallerId } from './voice-helpers';
@@ -262,21 +263,39 @@ for (const theme of THEMES) {
         timeout: 60_000,
       });
 
-      await page.goto('/setup');
-      await expect(page.getByRole('heading', { level: 2, name: 'Connect Telnyx' })).toBeVisible();
-      await scan('setup connect step');
-      await page.getByLabel('API key').fill('KEY0123456789ABCDEFtestonly');
-      await page.getByLabel('Credential connection id').fill('conn-test');
-      await saveWithFreeCallerId(page, page, page.getByText('••••only'));
-      await scan('setup connect step, saved');
-      await page.getByRole('button', { name: 'Continue' }).click();
-      await expect(page.getByRole('heading', { level: 2, name: 'Choose a number' })).toBeVisible();
-      await scan('setup number step');
-      await page.getByRole('button', { name: 'Sync numbers' }).click();
-      await expect(page.getByRole('radio')).toHaveCount(3, { timeout: 20_000 });
-      await scan('setup number step, synced');
-      await page.getByRole('radio', { name: /\+1 202 555 0100/ }).check();
-      await page.getByRole('button', { name: 'Use for calls and messages' }).click();
+      if (PROVIDES_NUMBERS) {
+        // No connect or number step in the wizard there: the workspace's own provider connects in
+        // Settings, and its number is synced and assigned on Numbers.
+        await page.goto('/numbers');
+        await expect(page.getByRole('heading', { level: 1, name: 'Numbers' })).toBeVisible();
+        await scan('numbers, no provider of its own');
+        await connectOwnTelnyx(page);
+        await scan('settings connectors, saved');
+        await page.goto('/numbers');
+        await page.getByRole('button', { name: 'Sync numbers' }).click({ timeout: 20_000 });
+        const use = page.getByRole('combobox', { name: 'Assigned use for +1 202 555 0100' });
+        await use.selectOption({ label: 'Calls and messages' }, { timeout: 20_000 });
+        await scan('numbers, synced');
+        await page.goto('/setup');
+      } else {
+        await page.goto('/setup');
+        await expect(page.getByRole('heading', { level: 2, name: 'Connect Telnyx' })).toBeVisible();
+        await scan('setup connect step');
+        await page.getByLabel('API key').fill('KEY0123456789ABCDEFtestonly');
+        await page.getByLabel('Credential connection id').fill('conn-test');
+        await saveWithFreeCallerId(page, page, page.getByText('••••only'));
+        await scan('setup connect step, saved');
+        await page.getByRole('button', { name: 'Continue' }).click();
+        await expect(
+          page.getByRole('heading', { level: 2, name: 'Choose a number' }),
+        ).toBeVisible();
+        await scan('setup number step');
+        await page.getByRole('button', { name: 'Sync numbers' }).click();
+        await expect(page.getByRole('radio')).toHaveCount(3, { timeout: 20_000 });
+        await scan('setup number step, synced');
+        await page.getByRole('radio', { name: /\+1 202 555 0100/ }).check();
+        await page.getByRole('button', { name: 'Use for calls and messages' }).click();
+      }
       await expect(page.getByRole('heading', { level: 2, name: 'Test audio' })).toBeVisible({
         timeout: 20_000,
       });

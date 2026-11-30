@@ -31,6 +31,10 @@ import { CONNECTORS_SECTION as SECTION, VoiceSkeleton } from './voice-skeleton';
  * card shows its status; owners and admins connect, update and disconnect. Secrets are
  * write-only: after a save the field is cleared and only the last four characters come back.
  */
+/** Shown instead of the connectors when the workspace runs on a managed connection. */
+export const MANAGED_COPY =
+  'This workspace uses KNOQRA numbers, so there is no provider account to connect here. Release those numbers before you connect an account of your own.';
+
 export function ConnectorsSection({ me }: { me: Me }) {
   const connectors = useConnectors();
   const manager = isOwnerOrAdmin(me.organization.role);
@@ -39,6 +43,11 @@ export function ConnectorsSection({ me }: { me: Me }) {
       <Reveal loading={connectors.isPending}>
         {connectors.isPending ? (
           <VoiceSkeleton />
+        ) : connectors.data?.managed ? (
+          // The workspace runs on numbers KNOQRA provides: no key or account of its own to show.
+          <p className="max-w-[60ch] text-[14px] text-[color:var(--muted)] leading-relaxed">
+            {MANAGED_COPY}
+          </p>
         ) : connectors.data ? (
           <div className="flex flex-col gap-4">
             {connectors.data.providers.map((provider) => (

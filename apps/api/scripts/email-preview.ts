@@ -12,6 +12,7 @@ import { join, resolve } from 'node:path';
 import { parseFeed } from '../src/email/blog-feed';
 import type { RenderedEmail } from '../src/email/layout';
 import {
+  confirmEmailEmail,
   type EmailContext,
   passwordResetEmail,
   postsDigestEmail,
@@ -56,9 +57,21 @@ const emails: Record<string, RenderedEmail> = {
     blog: { home: null, posts: [] },
     unsubscribeUrl: null,
   }),
+  'confirm-email': confirmEmailEmail(ctx, {
+    email: 'ana@example.com',
+    url: `${ctx.deskOrigin}/confirm-email?token=sample-token`,
+    hours: 24,
+    newAccount: true,
+  }),
+  'confirm-email-existing-account': confirmEmailEmail(ctx, {
+    email: 'ana@example.com',
+    url: `${ctx.deskOrigin}/confirm-email?token=sample-token`,
+    hours: 24,
+    newAccount: false,
+  }),
   'password-reset': passwordResetEmail(ctx, {
     email: 'ana@example.com',
-    url: `${ctx.deskOrigin}/api/auth/reset-password/sample-token?callbackURL=%2Freset-password`,
+    url: `${ctx.deskOrigin}/reset-password#token=sample-token`,
   }),
   'newsletter-digest': postsDigestEmail(ctx, {
     posts: blog.posts,

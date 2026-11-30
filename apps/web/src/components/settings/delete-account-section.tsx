@@ -72,7 +72,7 @@ export function DeleteAccountSection() {
         <ul className="flex list-disc flex-col gap-1.5 pl-5 text-[13px] text-[color:var(--muted)] leading-snug">
           <li>
             A workspace only you use is closed: its contacts, calls, messages, notes and tasks are
-            deleted, and any subscription is cancelled.
+            deleted, and any subscription or auto top-up is cancelled.
           </li>
           <li>In a workspace with another owner, your work stays with the workspace.</li>
           <li>Payment and wallet records are kept as tax law requires, without your name.</li>

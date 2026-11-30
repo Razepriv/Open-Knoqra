@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { ApiError } from './api';
 import {
+  EXPORT_LIMIT_WAIT_MS,
   ExportTooLargeError,
   exportLedger,
   formatMicrosDecimal,
@@ -112,6 +114,55 @@ describe('exportLedger', () => {
       return { items: [row()], nextCursor: 'c1' };
     });
     await expect(exportLedger(filters, fetchPage, download, controller.signal)).rejects.toThrow();
+    expect(fetchPage).toHaveBeenCalledTimes(1);
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  it('waits out the rate limit and asks for the same page again', async () => {
+    const limited = new ApiError(
+      429,
+      'Too many requests. Wait a minute and try again.',
+      'rate_limited',
+    );
+    const fetchPage = vi
+      .fn()
+      .mockResolvedValueOnce({ items: [row({ id: 'le_1' })], nextCursor: 'c1' })
+      .mockRejectedValueOnce(limited)
+      .mockResolvedValueOnce({ items: [row({ id: 'le_2' })], nextCursor: null });
+    const download = vi.fn();
+    const wait = vi.fn().mockResolvedValue(undefined);
+    const signal = new AbortController().signal;
+    expect(await exportLedger(filters, fetchPage, download, signal, wait)).toBe(2);
+    expect(wait).toHaveBeenCalledExactlyOnceWith(EXPORT_LIMIT_WAIT_MS, signal);
+    expect(fetchPage).toHaveBeenNthCalledWith(2, filters, 'c1', 200, signal);
+    expect(fetchPage).toHaveBeenNthCalledWith(3, filters, 'c1', 200, signal);
+    expect(download).toHaveBeenCalledTimes(1);
+  });
+
+  it('gives up after 20 waits, and never waits for another failure', async () => {
+    const limited = new ApiError(429, 'Too many requests.', 'rate_limited');
+    const wait = vi.fn().mockResolvedValue(undefined);
+    const download = vi.fn();
+    await expect(
+      exportLedger(filters, vi.fn().mockRejectedValue(limited), download, undefined, wait),
+    ).rejects.toBe(limited);
+    expect(wait).toHaveBeenCalledTimes(20);
+    wait.mockClear();
+    const failed = new ApiError(500, 'Could not load the ledger.');
+    await expect(
+      exportLedger(filters, vi.fn().mockRejectedValue(failed), download, undefined, wait),
+    ).rejects.toBe(failed);
+    expect(wait).not.toHaveBeenCalled();
+    expect(download).not.toHaveBeenCalled();
+  });
+
+  it('stops waiting once aborted', async () => {
+    const controller = new AbortController();
+    const download = vi.fn();
+    const fetchPage = vi.fn().mockRejectedValue(new ApiError(429, 'Too many requests.'));
+    const exported = exportLedger(filters, fetchPage, download, controller.signal);
+    controller.abort();
+    await expect(exported).rejects.toThrow();
     expect(fetchPage).toHaveBeenCalledTimes(1);
     expect(download).not.toHaveBeenCalled();
   });

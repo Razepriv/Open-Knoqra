@@ -3,6 +3,7 @@ import { type ReactNode, useEffect, useMemo, useRef, useState } from 'react';
 import { deskSlot } from '../../extensions';
 import { isPaletteShortcut, useGlobalShortcut } from '../../lib/use-global-shortcut';
 import { useMediaQuery, WIDE_QUERY } from '../../lib/use-media-query';
+import { ConfirmEmailBanner } from '../confirm-email-banner';
 import { OfflineBanner } from '../states/offline-banner';
 import { CommandPalette } from './command-palette';
 import { ContextDrawer } from './context-drawer';
@@ -57,6 +58,7 @@ export function AppShell({ user, children }: AppShellProps) {
             contextButtonRef={contextButton}
           />
           <OfflineBanner />
+          <ConfirmEmailBanner />
           {ShellBanner ? <ShellBanner /> : null}
           <div
             className={`${shellLayout.content} ${

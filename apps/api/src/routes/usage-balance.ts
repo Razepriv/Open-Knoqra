@@ -3,10 +3,12 @@ import { mergeSpendDecisions } from '@knoqra/core';
 import { type Tx, withTenant } from '@knoqra/db';
 import type { Env } from '../env';
 import type { AppEnv, Tenant } from '../lib/context';
+import { isManagedConnection } from '../lib/credential-source';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { type UsageBalanceJson, UsageBalanceSchema } from '../lib/m4-schemas';
 import { callBillingOf } from '../lib/pricing';
 import { insertUsageAudit } from '../lib/usage-audit';
+import { loadConnection } from '../lib/voice-provider';
 import { pollOrgBalance } from '../services/balance-poll';
 import { walletSummary } from '../services/ledger';
 import { latestSnapshot, providerSpendDecision, snapshotJson } from '../services/provider-spend';
@@ -16,10 +18,19 @@ const MANAGER_ROLES = new Set(['owner', 'admin']);
 const canManage = (role: string): boolean =>
   role.split(',').some((r) => MANAGER_ROLES.has(r.trim()));
 
+/**
+ * Whether the workspace's provider balance is the edition's, not its own: a managed connection is on
+ * an account the edition shares between workspaces, whose balance is never shown to one of them.
+ */
+const managedBalance = async (tx: Tx, env: Env) =>
+  isManagedConnection(tx, env, await loadConnection(tx));
+
 async function balanceBody(tx: Tx, env: Env, orgId: string): Promise<UsageBalanceJson> {
   const now = new Date();
   const wallet = await walletSummary(tx, await openWallet(tx, env, orgId), now, callBillingOf(env));
-  const provider = snapshotJson(await latestSnapshot(tx));
+  // The spend decision still merges the provider's (it carries no amount), so calls stop the same
+  // way; a managed workspace gets no snapshot of the shared account.
+  const provider = (await managedBalance(tx, env)) ? null : snapshotJson(await latestSnapshot(tx));
   const spend = mergeSpendDecisions(wallet.status, await providerSpendDecision(tx, now));
   return { wallet, provider, spend };
 }
@@ -43,6 +54,10 @@ const getRoute = createRoute({
   path: '/api/v1/usage/balance',
   tags: ['usage'],
   summary: 'The wallet, the latest provider balance snapshot and the merged spend decision',
+  description:
+    '`provider` is null when no balance has been read, and always for a connection the edition ' +
+    "manages (its account is not the workspace's). `spend` merges the wallet's and the provider's " +
+    'decisions either way.',
   security,
   responses: {
     200: {
@@ -59,6 +74,7 @@ const refreshRoute = createRoute({
   path: '/api/v1/usage/balance/refresh',
   tags: ['usage'],
   summary: 'Poll the provider balance now (owners and admins)',
+  description: 'A connection the edition manages is not polled: its `provider` stays null.',
   security,
   responses: {
     200: { description: 'Refreshed balance', content: json(okEnvelope(UsageBalanceSchema)) },
@@ -81,13 +97,15 @@ usageBalanceRoutes
       await refuseForbidden(db, tenant);
       return fail(c, 403, 'forbidden', 'Only owners and admins can refresh the provider balance.');
     }
-    const polled = await pollOrgBalance(db, c.env, tenant.orgId);
+    // A managed workspace's balance is the shared account's: it is never polled on its behalf.
+    const managed = await withTenant(db, tenant.orgId, (tx) => managedBalance(tx, c.env));
+    const polled = managed ? null : await pollOrgBalance(db, c.env, tenant.orgId);
     const body = await withTenant(db, tenant.orgId, async (tx) => {
       await insertUsageAudit(tx, tenant, {
         action: 'usage.balance.refresh',
         outcome: 'allowed',
         entityType: 'provider_balance',
-        metadata: { status: polled?.status ?? 'none' },
+        metadata: { status: managed ? 'managed' : (polled?.status ?? 'none') },
       });
       return balanceBody(tx, c.env, tenant.orgId);
     });

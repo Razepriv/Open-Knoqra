@@ -9,6 +9,7 @@ import {
 const base: SetupFacts = {
   provider: 'telnyx',
   credentialStored: true,
+  credentialPaused: false,
   lastPoll: 'ok',
   numbersSynced: 1,
   assignedForCalls: true,
@@ -36,6 +37,7 @@ type Row = [string, Partial<SetupFacts>, SetupCheckId, string, unknown];
 
 const rows: Row[] = [
   ['credential not stored', { credentialStored: false }, 'credential', 'fail', CONNECT],
+  ['credential paused', { credentialPaused: true }, 'credential', 'fail', null],
   ['credential rejected', { lastPoll: 'auth_failed' }, 'credential', 'fail', CONNECT],
   ['credential unpolled', { lastPoll: null }, 'credential', 'pending', CONNECT],
   ['credential unavailable', { lastPoll: 'unavailable' }, 'credential', 'pending', CONNECT],

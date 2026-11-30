@@ -2,7 +2,7 @@
 import { MutationObserver, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, render, waitFor } from '@testing-library/react';
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { api } from '../../lib/api';
+import { ApiError, api } from '../../lib/api';
 import { type Call, callKey } from '../../lib/calls';
 import type { VoiceProvider } from '../../lib/voice';
 import { disconnectVoiceOptions, voiceStatusKey } from '../../lib/voice-connection';
@@ -88,7 +88,7 @@ beforeEach(() => {
   vi.spyOn(api, 'GET').mockImplementation((async (path: string) => {
     if (path === '/api/v1/voice/status') {
       statusFetches += 1;
-      return ok({ provider: 'fake', connected: false, last4: null });
+      return ok({ provider: 'fake', connected: false, last4: null, paused: false });
     }
     if (path === '/api/v1/calls/active') return { data: { data: null }, response: { status: 200 } };
     return ok(callIn(callState));
@@ -257,5 +257,30 @@ describe('the call session when the server says calling is not set up', () => {
     await dial();
     expect(session.error).not.toBeNull();
     expect(statusFetches).toBe(1);
+  });
+});
+
+describe('the call session and a call guard', () => {
+  it('passes the chosen reason to the server', async () => {
+    renderSession();
+    await act(async () => {
+      await session.dial({
+        to: '+12025550123',
+        reviewConfirmed: true,
+        attestation: 'business_line',
+      });
+    });
+    expect(startCall).toHaveBeenCalledWith(
+      expect.objectContaining({ reviewConfirmed: true, attestation: 'business_line' }),
+    );
+  });
+
+  it('asks for a fresh dial check after a refusal, so the dialer shows why', async () => {
+    const queryClient = renderSession();
+    const refresh = vi.spyOn(queryClient, 'invalidateQueries');
+    startCall.mockRejectedValueOnce(new ApiError(422, 'refused', 'daily_call_cap'));
+    await dial();
+    expect(session.error).toBeInstanceOf(ApiError);
+    expect(refresh).toHaveBeenCalledWith({ queryKey: ['calls', 'preflight'] });
   });
 });

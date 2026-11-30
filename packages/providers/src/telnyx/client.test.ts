@@ -84,6 +84,62 @@ describe('TelnyxProvider.createClientSession', () => {
   });
 });
 
+describe('TelnyxProvider.ownsCredentialConnection', () => {
+  const url = `${BASE}/credential_connections/1293384261075731499`;
+
+  it('reads the connection with the key and accepts it under its own id', async () => {
+    const { calls, fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url,
+        respond: json(200, {
+          data: { id: '1293384261075731499', record_type: 'credential_connection' },
+        }),
+      },
+    ]);
+    expect(await provider(fetchImpl).ownsCredentialConnection('1293384261075731499')).toBe(true);
+    expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
+  });
+
+  it('is false for a connection on another account (404) or one under another id', async () => {
+    const missing = stubFetch([
+      { method: 'GET', url, respond: json(404, { errors: [{ code: '10005' }] }) },
+    ]);
+    expect(await provider(missing.fetchImpl).ownsCredentialConnection('1293384261075731499')).toBe(
+      false,
+    );
+    const other = stubFetch([{ method: 'GET', url, respond: json(200, { data: { id: '42' } }) }]);
+    expect(await provider(other.fetchImpl).ownsCredentialConnection('1293384261075731499')).toBe(
+      false,
+    );
+  });
+
+  it('escapes the id into one path segment', async () => {
+    const { calls, fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url: `${BASE}/credential_connections/a%2F..%2Fb`,
+        respond: json(404, { errors: [{ code: '10005' }] }),
+      },
+    ]);
+    expect(await provider(fetchImpl).ownsCredentialConnection('a/../b')).toBe(false);
+    expect(calls).toHaveLength(1);
+  });
+
+  it('throws for a refused key and for an unreadable answer', async () => {
+    const refused = stubFetch([
+      { method: 'GET', url, respond: json(401, { errors: [{ code: '10009' }] }) },
+    ]);
+    await expect(
+      provider(refused.fetchImpl).ownsCredentialConnection('1293384261075731499'),
+    ).rejects.toMatchObject({ name: 'TelnyxApiError', status: 401 });
+    const garbled = stubFetch([{ method: 'GET', url, respond: json(200, { data: [] }) }]);
+    await expect(
+      provider(garbled.fetchImpl).ownsCredentialConnection('1293384261075731499'),
+    ).rejects.toMatchObject({ name: 'TelnyxApiError', code: 'invalid_response' });
+  });
+});
+
 describe('TelnyxProvider calls', () => {
   it('creates an outbound call with base64 client_state', async () => {
     const { calls, fetchImpl } = stubFetch([
@@ -212,7 +268,7 @@ describe('TelnyxProvider.fetchBalance', () => {
 });
 
 describe('TelnyxProvider.listNumbers', () => {
-  it('concatenates pages and maps capabilities, status and 10DLC state', async () => {
+  it('concatenates pages and maps capabilities, status, connection and 10DLC state', async () => {
     const { calls, fetchImpl } = stubFetch(numberRoutes());
     const numbers = await provider(fetchImpl).listNumbers();
     expect(calls.map((c) => c.url)).toEqual([NUMBERS_1, NUMBERS_2, CAMPAIGNS, WA_NUMBERS]);
@@ -222,6 +278,8 @@ describe('TelnyxProvider.listNumbers', () => {
         providerNumberId: 'pn-fixture-0100',
         e164: '+12025550100',
         status: 'active',
+        connectionId: 'conn-fixture-1',
+        customerReference: null,
         capabilities: { voice: true, sms: true, mms: true, whatsapp: false },
         tenDlc: 'registered',
         whatsapp: 'none',
@@ -230,6 +288,8 @@ describe('TelnyxProvider.listNumbers', () => {
         providerNumberId: 'pn-fixture-0101',
         e164: '+12025550101',
         status: 'active',
+        connectionId: 'conn-fixture-1',
+        customerReference: null,
         capabilities: { voice: true, sms: false, mms: false, whatsapp: false },
         tenDlc: 'not_required',
         whatsapp: 'none',
@@ -238,6 +298,8 @@ describe('TelnyxProvider.listNumbers', () => {
         providerNumberId: 'pn-fixture-0102',
         e164: '+12025550102',
         status: 'pending',
+        connectionId: null,
+        customerReference: null,
         capabilities: { voice: false, sms: true, mms: true, whatsapp: false },
         tenDlc: 'pending',
         whatsapp: 'none',
@@ -246,11 +308,43 @@ describe('TelnyxProvider.listNumbers', () => {
         providerNumberId: 'pn-fixture-0103',
         e164: '+12025550103',
         status: 'inactive',
+        connectionId: null,
+        customerReference: null,
         capabilities: { voice: false, sms: true, mms: true, whatsapp: false },
         tenDlc: 'failed',
         whatsapp: 'none',
       },
     ]);
+  });
+
+  it('reads the reference a number carries for its owner', async () => {
+    const page = {
+      data: [
+        {
+          id: 'pn-r',
+          phone_number: '+12025550105',
+          status: 'active',
+          connection_id: 'conn-fixture-1',
+          messaging_profile_id: null,
+          customer_reference: 'knoqra:org_1',
+        },
+        {
+          id: 'pn-s',
+          phone_number: '+12025550106',
+          status: 'active',
+          connection_id: 'conn-fixture-1',
+          messaging_profile_id: null,
+          customer_reference: 42,
+        },
+      ],
+      meta: { total_pages: 1, page_number: 1 },
+    };
+    const { fetchImpl } = stubFetch([
+      { method: 'GET', url: NUMBERS_1, respond: json(200, page) },
+      { method: 'GET', url: CAMPAIGNS, respond: json(200, { records: [] }) },
+    ]);
+    const numbers = await provider(fetchImpl).listNumbers();
+    expect(numbers.map((n) => n.customerReference)).toEqual(['knoqra:org_1', null]);
   });
 
   it('marks an SMS number with no campaign as none', async () => {
@@ -285,6 +379,84 @@ describe('TelnyxProvider.listNumbers', () => {
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(TelnyxApiError);
     expect((error as Error).message).not.toContain(API_KEY);
+  });
+});
+
+describe('TelnyxProvider.listNumbersOf', () => {
+  const numberRow = (id: string, e164: string) => ({
+    id,
+    phone_number: e164,
+    status: 'active',
+    connection_id: 'conn-fixture-1',
+    messaging_profile_id: 'mp',
+    customer_reference: 'knoqra:org_1',
+  });
+  const filtered = (digits: string) =>
+    `${BASE}/phone_numbers?filter%5Bphone_number%5D=${digits}&page%5Bnumber%5D=1&page%5Bsize%5D=250`;
+
+  it('reads each wanted number by its digits, never every page of the account', async () => {
+    const { calls, fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url: filtered('12025550100'),
+        // The filter matches digits anywhere: a longer number that contains them comes back too.
+        respond: json(200, {
+          data: [numberRow('pn-a', '+12025550100'), numberRow('pn-z', '+4412025550100')],
+          meta: { total_pages: 1, page_number: 1 },
+        }),
+      },
+      {
+        method: 'GET',
+        url: filtered('12025550101'),
+        respond: json(200, {
+          data: [numberRow('pn-b', '+12025550101')],
+          meta: { total_pages: 1, page_number: 1 },
+        }),
+      },
+      {
+        method: 'GET',
+        url: CAMPAIGNS,
+        respond: json(200, {
+          records: [{ phoneNumber: '+12025550100', assignmentStatus: 'ASSIGNED' }],
+        }),
+      },
+      { method: 'GET', url: WA_NUMBERS, respond: json(200, NO_WHATSAPP) },
+    ]);
+    const numbers = await provider(fetchImpl).listNumbersOf([
+      '+12025550100',
+      '+12025550101',
+      '+12025550100',
+    ]);
+    expect(calls.map((c) => c.url)).toEqual([
+      filtered('12025550100'),
+      filtered('12025550101'),
+      CAMPAIGNS,
+      WA_NUMBERS,
+    ]);
+    expect(numbers.map((n) => [n.providerNumberId, n.e164, n.tenDlc])).toEqual([
+      ['pn-a', '+12025550100', 'registered'],
+      ['pn-b', '+12025550101', 'none'],
+    ]);
+    expect(numbers[0]).toMatchObject({ customerReference: 'knoqra:org_1', whatsapp: 'none' });
+  });
+
+  it('makes no request for no numbers, or for a malformed one', async () => {
+    const { calls, fetchImpl } = stubFetch([]);
+    expect(await provider(fetchImpl).listNumbersOf([])).toEqual([]);
+    expect(await provider(fetchImpl).listNumbersOf(['2025550100', '+1202555O100'])).toEqual([]);
+    expect(calls).toEqual([]);
+  });
+
+  it('reads nothing more when none of the numbers is on the account', async () => {
+    const { calls, fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url: filtered('12025550100'),
+        respond: json(200, { data: [], meta: { total_pages: 1, page_number: 1 } }),
+      },
+    ]);
+    expect(await provider(fetchImpl).listNumbersOf(['+12025550100'])).toEqual([]);
+    expect(calls).toHaveLength(1);
   });
 });
 

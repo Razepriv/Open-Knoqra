@@ -1,7 +1,17 @@
 import { newId } from '@knoqra/core';
 import { auditEvent, contactPermissionEvent, timelineEvent, withTenant } from '@knoqra/db';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
+import { contactSources, digestSources } from '../src/otto/sources';
+import {
+  api,
+  get,
+  post,
+  signUp,
+  signUpTeammate,
+  uniqueEmail,
+  withAdminDb,
+  withAppDb,
+} from './helpers';
 
 type Envelope<T> = { data: T | null; error: { code: string; message: string } | null };
 type Contact = { id: string };
@@ -671,5 +681,64 @@ describe('lifting do not contact needs a reason (owner rule, 2026-11-13)', () =>
     expect((await data<Permissions>(r)).channels.every((c) => c.status === 'do_not_contact')).toBe(
       true,
     );
+  });
+});
+
+describe('entries whose body is never shown', () => {
+  it('drops the quoted text of a "Call transcript" entry for every reader and for Otto', async () => {
+    const id = await newContact(cookieA);
+    const mate = await signUpTeammate(orgA);
+    const me = (await (await get('/api/v1/me', cookieA)).json()) as Envelope<{
+      user: { id: string };
+    }>;
+    const ownerId = me.data?.user.id as string;
+    // As an older "Call transcript" entry was written, quoting the call; and a note beside it.
+    await withAdminDb((db) =>
+      db.insert(timelineEvent).values([
+        {
+          organizationId: orgA,
+          contactId: id,
+          kind: 'call',
+          title: 'Call transcript',
+          body: 'Contact: Our floor price is forty percent off',
+          source: 'transcription',
+          refType: 'call_transcript',
+          refId: `cl_${crypto.randomUUID().replaceAll('-', '')}`,
+          occurredAt: new Date(),
+        },
+        {
+          organizationId: orgA,
+          contactId: id,
+          kind: 'note',
+          title: 'Note',
+          body: 'Prefers mornings',
+          source: 'desk',
+          occurredAt: new Date(),
+        },
+      ]),
+    );
+
+    for (const cookie of [cookieA, mate.cookie]) {
+      const items = (await timeline(cookie, id)).items;
+      expect(items.find((i) => i.refType === 'call_transcript')).toMatchObject({
+        title: 'Call transcript',
+        body: null,
+      });
+      expect(items.find((i) => i.kind === 'note')?.body).toBe('Prefers mornings');
+      expect(JSON.stringify(items)).not.toContain('floor price');
+    }
+
+    const since = new Date(Date.now() - 3_600_000);
+    for (const userId of [ownerId, mate.userId]) {
+      const sources = await withAppDb((db) =>
+        withTenant(db, orgA, async (tx) => [
+          ...(await contactSources(tx, id, userId)),
+          ...(await digestSources(tx, { userId }, since)),
+        ]),
+      );
+      expect(sources.some((s) => s.text.includes('Call transcript'))).toBe(true);
+      expect(sources.some((s) => s.text.includes('Prefers mornings'))).toBe(true);
+      expect(JSON.stringify(sources)).not.toContain('floor price');
+    }
   });
 });

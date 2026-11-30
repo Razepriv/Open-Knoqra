@@ -232,53 +232,26 @@ here as a ruling. Sizes were measured at the design's real scale (see the pixel 
 
 #### CSP and the first paint (R4)
 
-`apps/web/index.html` has two inline scripts: the saved-theme script in `<head>` and the outline
-picker after `#root`. The picker adds `kq-is-auth kq-r-<page>` and `data-skeleton` on auth pages.
-A Content-Security-Policy without `'unsafe-inline'` (M6d) must list each script's `sha256-...` hash
-in `script-src`. The hash covers the exact bytes between `<script>` and `</script>`, which start
-with the newline after `<script>`, use LF line endings, and end with the four spaces before
-`</script>`. **Any edit, including a Biome reformat, changes the hash**, so recompute it and update
-the policy in the same commit. From the repo root:
+`apps/web/index.html` has two inline scripts: the saved-theme script in `<head>` (it also marks
+the desktop shell) and the outline picker after `#root`. The picker adds `kq-is-auth kq-r-<page>`
+and `data-skeleton` on auth pages. The Desk's Content-Security-Policy (`apps/web/public/_headers`)
+allows scripts by hash, not `'unsafe-inline'`. The hash covers the exact bytes between `<script>`
+and `</script>`, so any edit, including a Biome reformat, changes it.
 
-```sh
-node -e "const h=require('fs').readFileSync('apps/web/index.html','utf8');for(const m of h.matchAll(/<script>([\s\S]*?)<\/script>/g))console.log('sha256-'+require('crypto').createHash('sha256').update(m[1]).digest('base64'))"
-```
+Nobody keeps the hashes by hand. `pnpm --filter @knoqra/web build` runs
+`apps/web/scripts/security-headers.mjs` after `vite build`: it hashes every inline script in
+`dist/index.html` and writes the hashes into `dist/_headers` in place of the placeholder in
+`script-src`. A changed script never ships with a stale hash, as long as the deploy uses that build
+command. `apps/web/scripts/security-headers.test.ts` checks that both scripts are found and hashed.
 
-Current values, recomputed from `apps/web/index.html` at commit `9ad8939` (the file last changed in
-`0836424`):
+The full policy is the enforced `Content-Security-Policy`: the browser blocks anything it does not
+allow and reports it in the console. An edition can keep a directive it cannot yet prove safe in a
+`Content-Security-Policy-Report-Only` line of its own; the open-source Desk keeps none.
+`apps/web/e2e/security-headers.spec.ts` serves the production build under the finished headers and
+fails on any violation: the auth pages, eight signed-in pages, a call and a text.
 
-- Saved-theme script, in `<head>`: `sha256-qz4HycC8Jd6Up9VIe5zBIcfvenBSSRI5iTMeZTpgtsY=`
-- Outline picker, after `#root`: `sha256-LV5YzVGydicSrkUKtq3VzPww9xAwLm46BhXIpE3siJ8=`
-
-The saved-theme script, byte for byte:
-
-```html
-    <script>
-      // Apply a saved theme before first paint. With nothing saved, data-theme stays unset and
-      // the prefers-color-scheme block in tokens.css follows the system. See src/lib/theme.ts.
-      try {
-        const saved = localStorage.getItem('knoqra.theme');
-        if (saved === 'light' || saved === 'dark') document.documentElement.dataset.theme = saved;
-      } catch {}
-    </script>
-```
-
-The outline picker, byte for byte:
-
-```html
-    <script>
-      (() => {
-        var page = location.pathname.replace(/\/+$/, '').slice(1);
-        if (['sign-in', 'sign-up', 'forgot-password', 'reset-password', 'two-factor'].indexOf(page) < 0) return;
-        var outline = document.getElementById('kq-outline');
-        outline.className += ` kq-is-auth kq-r-${page}`;
-        outline.setAttribute('data-skeleton', page);
-      })();
-    </script>
-```
-
-The inline `<style>` in the same file is also inline, so a CSP needs `style-src` to allow it (a hash or a
-nonce). `apps/web/src/index-html.test.ts` keeps the outline's `--o-*` colour fallbacks equal to
+The inline `<style>` in the same file is allowed by `style-src 'unsafe-inline'`, which React's
+`style` attributes need too. `apps/web/src/index-html.test.ts` keeps the outline's `--o-*` colour fallbacks equal to
 `tokens.css`, so a token change that is not mirrored there fails a unit test.
 
 ### Deviations from the design

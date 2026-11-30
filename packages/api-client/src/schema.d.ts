@@ -3793,6 +3793,15 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                /** @description Too many requests */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
                 /** @description The phone provider could not be reached */
                 502: {
                     headers: {
@@ -4072,6 +4081,72 @@ export interface paths {
                 };
                 /** @description Not a WhatsApp template with its Meta name and language */
                 422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/messaging/templates/sync": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Read Meta's status for the WhatsApp templates now (owners and admins) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Templates, after the read */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["MessageTemplateSync"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Only owners and admins can check templates */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -4735,6 +4810,15 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
+                /** @description Too many requests */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
             };
         };
         post?: never;
@@ -4899,7 +4983,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description Larger than WhatsApp allows */
+                /** @description Larger than WhatsApp allows, or a body longer than its Content-Length */
                 413: {
                     headers: {
                         [name: string]: unknown;
@@ -4910,6 +4994,15 @@ export interface paths {
                 };
                 /** @description Not a WhatsApp conversation, or a type WhatsApp cannot send */
                 422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many uploads (rate_limited), or too many unsent files in the workspace (quota_exceeded) */
+                429: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -5011,7 +5104,7 @@ export interface paths {
         };
         /**
          * Whether this workspace can place calls, and through which provider
-         * @description `provider` is the voice provider calls would use now (`none` when calling is not set up). `connected` says whether a connection (any provider) is stored, and `last4` holds the last four characters of its secret. Never cached.
+         * @description `provider` is the voice provider calls would use now (`none` when calling is not set up). `connected` says whether a connection (any provider) is stored, and `last4` holds the last four characters of its secret (null for a connection the edition manages). `paused` is true when a stored connection may not be used right now (`provider` is then `none`): calling is paused and nothing needs setting up. Never cached.
          */
         get: {
             parameters: {
@@ -5069,7 +5162,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The workspace's Telnyx connection, without its key (null when it uses another provider) */
+        /** The workspace's Telnyx connection, without its key (null when it uses another provider; a connection the edition manages shows neither its key's last four nor its connection id) */
         get: {
             parameters: {
                 query?: never;
@@ -5166,6 +5259,33 @@ export interface paths {
                 };
                 /** @description The number can't be connected to this workspace, another provider is connected, or no active organization */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The connection is not on the API key’s own Telnyx account, or Telnyx refused the key */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many requests */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Telnyx could not be reached to check the connection */
+                502: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -5397,7 +5517,10 @@ export interface paths {
             cookie?: never;
         };
         get?: never;
-        /** Connect Telnyx: save the API key, connection id, caller id and webhook public key */
+        /**
+         * Connect Telnyx: save the API key, connection id, caller id and webhook public key
+         * @description The connection id must be a credential connection on the API key’s own Telnyx account: the server asks Telnyx with that key before saving.
+         */
         put: {
             parameters: {
                 query?: never;
@@ -5461,6 +5584,33 @@ export interface paths {
                 };
                 /** @description Another provider is connected, the number belongs to another workspace, or no active organization */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Telnyx: the connection is not on the API key’s own account, or Telnyx refused the key */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many requests */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Telnyx could not be reached to check the connection */
+                502: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -5561,6 +5711,24 @@ export interface paths {
                 };
                 /** @description Another provider is connected, the number belongs to another workspace, or no active organization */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Telnyx: the connection is not on the API key’s own account, or Telnyx refused the key */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Telnyx could not be reached to check the connection */
+                502: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -6053,6 +6221,15 @@ export interface paths {
                 };
                 /** @description No voice provider is set up, or no active organization */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many requests */
+                429: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -6628,7 +6805,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** The wallet, the latest provider balance snapshot and the merged spend decision */
+        /**
+         * The wallet, the latest provider balance snapshot and the merged spend decision
+         * @description `provider` is null when no balance has been read, and always for a connection the edition manages (its account is not the workspace's). `spend` merges the wallet's and the provider's decisions either way.
+         */
         get: {
             parameters: {
                 query?: never;
@@ -6687,7 +6867,10 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Poll the provider balance now (owners and admins) */
+        /**
+         * Poll the provider balance now (owners and admins)
+         * @description A connection the edition manages is not polled: its `provider` stays null.
+         */
         post: {
             parameters: {
                 query?: never;
@@ -7251,13 +7434,13 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description Consent blocks the call, or the number is invalid */
+                /** @description Consent blocks the call, the number is invalid, or a call guard refused it (calling hours, the daily cap, a reason needed) */
                 422: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
-                        "application/json": components["schemas"]["Error"];
+                        "application/json": components["schemas"]["CallRefusal"];
                     };
                 };
                 /** @description Too many requests */
@@ -8139,7 +8322,7 @@ export interface components {
             data: null;
             error: {
                 /** @enum {string} */
-                code: "unauthenticated" | "no_active_org" | "forbidden" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members";
+                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                 message: string;
             };
         };
@@ -8148,6 +8331,8 @@ export interface components {
                 id: string;
                 name: string;
                 email: string;
+                /** @description True while the email address is not confirmed and this deployment can mail a link to confirm it (two-factor sign-in waits for it). The Desk then offers a fresh link. False once it is confirmed, and where mail does not reach inboxes. */
+                emailConfirmationNeeded: boolean;
             };
             organization: {
                 id: string;
@@ -8214,7 +8399,7 @@ export interface components {
                 contactId: string | null;
                 error: {
                     /** @enum {string} */
-                    code: "unauthenticated" | "no_active_org" | "forbidden" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members";
+                    code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                     message: string;
                 } | null;
             }[];
@@ -8641,13 +8826,20 @@ export interface components {
             body: string;
             placeholders: string[];
             /** @enum {string} */
-            approvalStatus: "pending" | "approved" | "rejected";
+            approvalStatus: "pending" | "approved" | "rejected" | "paused" | "disabled";
             /** Format: date-time */
             archivedAt: string | null;
             /** Format: date-time */
             createdAt: string;
             whatsappTemplateName: string | null;
             whatsappLanguage: string | null;
+            whatsappCategory: string | null;
+            whatsappStatus: string | null;
+            whatsappRejectionReason: string | null;
+            whatsappQuality: string | null;
+            /** Format: date-time */
+            whatsappSyncedAt: string | null;
+            needsFields: boolean;
         };
         CreateMessageTemplate: {
             name: string;
@@ -8656,6 +8848,11 @@ export interface components {
             body: string;
             whatsappTemplateName?: string;
             whatsappLanguage?: string;
+        };
+        MessageTemplateSync: {
+            /** @enum {string} */
+            result: "synced" | "recent" | "no_account" | "provider_error";
+            items: components["schemas"]["MessageTemplate"][];
         };
         ConversationPage: {
             items: components["schemas"]["Conversation"][];
@@ -8820,11 +9017,14 @@ export interface components {
             provider: "fake" | "telnyx" | "plivo" | "none";
             connected: boolean;
             last4: string | null;
+            /** @description The stored connection may not be used right now (provider is then none): calls are paused and there is nothing to set up. */
+            paused: boolean;
         };
         VoiceConnection: {
             /** @enum {string} */
             provider: "telnyx";
-            apiKeyLast4: string;
+            /** @description Null for a connection the edition manages (its key is not the workspace's). */
+            apiKeyLast4: string | null;
             connectionId: string | null;
             callerIdE164: string | null;
             /** Format: date-time */
@@ -8845,6 +9045,8 @@ export interface components {
         Connectors: {
             providers: components["schemas"]["ConnectorProvider"][];
             connection: components["schemas"]["ConnectorConnection"];
+            /** @description The workspace runs on a connection the edition provisioned with the numbers it provides: `connection` is then null (its key and account are not the workspace's), and a connection of its own cannot be saved until those numbers are released. */
+            managed: boolean;
         };
         ConnectorProvider: {
             /** @enum {string} */
@@ -9049,6 +9251,11 @@ export interface components {
             /** Format: date-time */
             completedAt: string | null;
             checks: components["schemas"]["SetupCheck"][];
+            /**
+             * @description Whose provider account the stored connection is on: the workspace's `own`, or `managed` when the edition provisioned it with the numbers it provides (its key and account are not the workspace's to manage). Null when no connection is stored.
+             * @enum {string|null}
+             */
+            credentialSource: "own" | "managed" | null;
         };
         SetupStepState: {
             /** @enum {string} */
@@ -9174,6 +9381,7 @@ export interface components {
             } | null;
             spend: components["schemas"]["SpendDecision"];
             reserveMicros: number;
+            includedMinutes: number;
             rate: {
                 country: string;
                 countryName: string;
@@ -9181,11 +9389,24 @@ export interface components {
                 numberType: "landline" | "mobile" | "mobile_or_landline" | "toll_free" | "special";
                 priceMicrosPerMinute: number;
             } | null;
+            guard: components["schemas"]["CallGuard"] | null;
         };
         CallContact: {
             id: string;
             displayName: string;
         } | null;
+        CallGuard: {
+            /** @enum {string} */
+            code: "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+            message: string;
+            recipientLocalTime: string | null;
+            recipientTimeZone: string | null;
+            windowStart: string | null;
+            windowEnd: string | null;
+            /** Format: date-time */
+            retryAt: string | null;
+            attestations: ("recipient_requested" | "business_line")[];
+        };
         CreatedCall: {
             call: components["schemas"]["Call"];
             dial: components["schemas"]["CallDial"];
@@ -9232,10 +9453,22 @@ export interface components {
             from: string;
             clientState: string;
         };
+        CallRefusal: {
+            data: {
+                guard: components["schemas"]["CallGuard"];
+            } | null;
+            error: {
+                /** @enum {string} */
+                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                message: string;
+            };
+        };
         CreateCall: {
             to?: string;
             contactId?: string;
             reviewConfirmed?: boolean;
+            /** @enum {string} */
+            attestation?: "recipient_requested" | "business_line";
             idempotencyKey: string;
         };
         CallPage: {

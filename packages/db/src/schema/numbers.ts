@@ -35,6 +35,11 @@ export const phoneNumber = pgTable(
     whatsappDisplayName: text('whatsapp_display_name'),
     /** WhatsApp's quality rating (GREEN, YELLOW, RED, NA), as the last sync read it. */
     whatsappQualityRating: text('whatsapp_quality_rating'),
+    /**
+     * The WhatsApp business account (Meta's WABA id) the number belongs to, as the last sync read
+     * it. A workspace's WhatsApp templates are its sender number's account's templates.
+     */
+    whatsappWabaId: text('whatsapp_waba_id'),
     lastSyncedAt: timestamp('last_synced_at', { withTimezone: true }),
     createdAt: createdAt(),
     updatedAt: timestamp('updated_at', { withTimezone: true })

@@ -1,5 +1,6 @@
 import { env } from 'cloudflare:workers';
 import {
+  auditEvent,
   call,
   callEvent,
   ledgerEntry,
@@ -13,11 +14,13 @@ import { FakeProvider, TelnyxWebhookAdapter } from '@knoqra/providers';
 import { and, eq, inArray } from 'drizzle-orm';
 import { describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
+import { runCallMeter } from '../src/events/call-meter';
 import { logger } from '../src/lib/logger';
 import { handleProviderEvents } from '../src/queue/consumer';
 import { handleDeadLetters, isDeadLetterQueue } from '../src/queue/dead-letter';
+import type { CallMeterMessage } from '../src/queue/messages';
 import { ingestWebhook } from '../src/routes/webhooks';
-import { settleReservation } from '../src/services/ledger';
+import { ensureWallet, settleReservation } from '../src/services/ledger';
 import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
 
 /*
@@ -749,6 +752,269 @@ describe('inbound', () => {
     expect(events).toHaveLength(2);
     const late = events.find((e) => e.signal === 'ringing');
     expect(late).toMatchObject({ stateBefore: 'no_answer', stateAfter: 'no_answer' });
+  });
+
+  /** A consumer env whose queue records the meter steps the pipeline plans. */
+  function meterQueue() {
+    const steps: { body: CallMeterMessage; delaySeconds?: number }[] = [];
+    const queue = {
+      send: async (body: CallMeterMessage, opts?: { delaySeconds?: number }) =>
+        void steps.push({ body, ...(opts ?? {}) }),
+    };
+    return { steps, env: { ...env, PROVIDER_EVENTS: queue } as unknown as Env };
+  }
+
+  /** The development starter credit: $5 on the wallet. */
+  const fundWallet = (u: User) =>
+    withAppDb((db) =>
+      withTenant(db, u.orgId, (tx) => ensureWallet(tx, u.orgId, { starterCredit: true })),
+    );
+
+  const callLedger = (orgId: string, callId: string) =>
+    withAppDb((db) =>
+      withTenant(db, orgId, (tx) =>
+        tx
+          .select()
+          .from(ledgerEntry)
+          .where(and(eq(ledgerEntry.refType, 'call'), eq(ledgerEntry.refId, callId))),
+      ),
+    );
+
+  const answerAudits = (callId: string) =>
+    withAdminDb((db) =>
+      db
+        .select()
+        .from(auditEvent)
+        .where(and(eq(auditEvent.entityId, callId), eq(auditEvent.action, 'call.answer'))),
+    );
+
+  it('an inbound call answered at the provider without the answer API is held, metered and charged', async () => {
+    const u = await newUser('pipe-inbound-ungated');
+    await fundWallet(u);
+    const providerCallId = nextId('fake_in');
+    const meter = meterQueue();
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.initiated', 0),
+        inboundBody(u, providerCallId, 'call.ringing', 1),
+        inboundBody(u, providerCallId, 'call.answered', 2),
+        inboundBody(u, providerCallId, 'call.completed', 302, { billable_seconds: 300 }),
+      ]),
+      meter.env,
+    );
+    const created = await inboundCall(providerCallId);
+    if (!created) throw new Error('no inbound call');
+
+    // Five billed minutes at the flat inbound rate, captured once from the hold of the answer.
+    const lines = await callLedger(u.orgId, created.id);
+    expect(lines.filter((l) => l.kind === 'capture').map((l) => l.balanceDeltaMicros)).toEqual([
+      -50_000,
+    ]);
+    expect(lines.map((l) => l.kind).sort()).toEqual(['capture', 'reserve']);
+    expect(created).toMatchObject({
+      state: 'completed',
+      billableSeconds: 300,
+      costMicros: 50_000,
+      paidMinutes: 10,
+    });
+    expect(created.reservationId).toBe(lines.find((l) => l.kind === 'reserve')?.id);
+    // The answer planned the first mid-call extension, as for a call answered through the API.
+    expect(meter.steps.map((s) => s.body)).toEqual([
+      { kind: 'call.meter', step: 'extend', orgId: u.orgId, callId: created.id, paidMinutes: 10 },
+    ]);
+    // Recorded as an answer nobody made through KNOQRA.
+    const audits = await answerAudits(created.id);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ actorUserId: null, outcome: 'allowed' });
+    expect(audits[0]?.metadata).toMatchObject({ via: 'provider' });
+  });
+
+  /** A consumer env whose realtime records every frame published. */
+  function realtimeRecorder(base: Env) {
+    const frames: { type: string; data: unknown }[] = [];
+    const stub = {
+      broadcast: async (message: { type: string; data: unknown }) => void frames.push(message),
+    };
+    const realtime = { idFromName: (name: string) => name, get: () => stub };
+    return { frames, env: { ...base, ORG_REALTIME: realtime } as unknown as Env };
+  }
+
+  it('tells the Desk the wallet changed when the provider answer holds the first block', async () => {
+    const u = await newUser('pipe-inbound-wallet-frame');
+    await fundWallet(u);
+    const providerCallId = nextId('fake_in');
+    const recorder = realtimeRecorder(meterQueue().env);
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.initiated', 0),
+        inboundBody(u, providerCallId, 'call.ringing', 1),
+        inboundBody(u, providerCallId, 'call.answered', 2),
+      ]),
+      recorder.env,
+    );
+    const created = await inboundCall(providerCallId);
+    expect(created).toMatchObject({ state: 'connected', paidMinutes: 10 });
+    expect(created?.reservationId).not.toBeNull();
+
+    // The first block (10 minutes at the flat inbound rate) is held, so less is available.
+    const wallets = recorder.frames.filter((f) => f.type === 'wallet.updated');
+    expect(wallets).toHaveLength(1);
+    expect(wallets[0]?.data).toMatchObject({ heldMicros: 100_000 });
+    const summary = wallets[0]?.data as { balanceMicros: number; availableMicros: number };
+    expect(summary.availableMicros).toBe(summary.balanceMicros - 100_000);
+  });
+
+  it('sends no wallet update when the provider answer holds nothing', async () => {
+    const u = await newUser('pipe-inbound-no-wallet-frame');
+    const providerCallId = nextId('fake_in');
+    const recorder = realtimeRecorder(meterQueue().env);
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.initiated', 0),
+        inboundBody(u, providerCallId, 'call.ringing', 1),
+        inboundBody(u, providerCallId, 'call.answered', 2),
+      ]),
+      recorder.env,
+    );
+    expect((await inboundCall(providerCallId))?.cutoffReason).toBe('insufficient_funds');
+    expect(recorder.frames.map((f) => f.type)).not.toContain('wallet.updated');
+  });
+
+  it('an inbound call answered through the answer API is held once and charged once', async () => {
+    const u = await newUser('pipe-inbound-gated');
+    const providerCallId = nextId('fake_in');
+    const meter = meterQueue();
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.initiated', 0),
+        inboundBody(u, providerCallId, 'call.ringing', 1),
+      ]),
+    );
+    const created = await inboundCall(providerCallId);
+    if (!created) throw new Error('no inbound call');
+    const answered = await post(`/api/v1/calls/${created.id}/answer`, u.cookie, {});
+    expect(answered.status).toBe(200);
+    const answer = inboundBody(u, providerCallId, 'call.answered', 2);
+    const hangup = inboundBody(u, providerCallId, 'call.completed', 302, { billable_seconds: 300 });
+    await consume(await ingestAll([answer, hangup]), meter.env);
+    // The same webhooks again change nothing.
+    await consume(await ingestAll([answer, hangup]), meter.env);
+
+    const lines = await callLedger(u.orgId, created.id);
+    expect(lines.map((l) => l.kind).sort()).toEqual(['capture', 'reserve']);
+    expect(lines.find((l) => l.kind === 'capture')?.balanceDeltaMicros).toBe(-50_000);
+    expect(await callRow(created.id)).toMatchObject({
+      state: 'completed',
+      costMicros: 50_000,
+      paidMinutes: 10,
+    });
+    expect(meter.steps).toHaveLength(1);
+    // Only the answer API's own audit row: the provider's answer found the call already held.
+    expect((await answerAudits(created.id)).map((a) => a.actorUserId)).toEqual([u.userId]);
+  });
+
+  it('an inbound call answered at the provider that the wallet cannot cover is cut off at once', async () => {
+    const u = await newUser('pipe-inbound-refused');
+    const providerCallId = nextId('fake_in');
+    const meter = meterQueue();
+    const answer = inboundBody(u, providerCallId, 'call.answered', 2);
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.initiated', 0),
+        inboundBody(u, providerCallId, 'call.ringing', 1),
+        answer,
+      ]),
+      meter.env,
+    );
+    const created = await inboundCall(providerCallId);
+    if (!created) throw new Error('no inbound call');
+    expect(created).toMatchObject({
+      state: 'connected',
+      reservationId: null,
+      paidMinutes: null,
+      cutoffReason: 'insufficient_funds',
+    });
+    expect(created.cutoffAt).not.toBeNull();
+    // A cut-off for now, for a call that holds no minutes.
+    expect(meter.steps).toEqual([
+      {
+        body: {
+          kind: 'call.meter',
+          step: 'cutoff',
+          orgId: u.orgId,
+          callId: created.id,
+          paidMinutes: 0,
+        },
+      },
+    ]);
+    const audits = await answerAudits(created.id);
+    expect(audits).toHaveLength(1);
+    expect(audits[0]).toMatchObject({ actorUserId: null, outcome: 'denied' });
+
+    // The answer delivered again holds nothing and plans nothing more.
+    await consume(await ingestAll([answer]), meter.env);
+    expect(meter.steps).toHaveLength(1);
+
+    const step = meter.steps[0]?.body as CallMeterMessage;
+    // Delivered by the queue like any meter step.
+    const acked: unknown[] = [];
+    await handleProviderEvents(
+      {
+        queue: 'knoqra-provider-events',
+        messages: [{ body: step, ack: () => acked.push(step), retry: () => undefined }],
+      } as unknown as MessageBatch<CallMeterMessage>,
+      meter.env,
+    );
+    expect(acked).toEqual([step]);
+    expect(await callRow(created.id)).toMatchObject({
+      state: 'completed',
+      hangupCause: 'cut_off',
+      cutoffReason: 'insufficient_funds',
+      billableSeconds: 0,
+      costMicros: 0,
+    });
+    // The step delivered again does nothing.
+    expect(await withAppDb((db) => runCallMeter(db, meter.env, step))).toBe('noop');
+    // The provider's own hangup, after the cut-off, changes nothing either.
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.completed', 30, { billable_seconds: 28 }),
+      ]),
+      meter.env,
+    );
+    expect(await callRow(created.id)).toMatchObject({ state: 'completed', costMicros: 0 });
+    expect(await callLedger(u.orgId, created.id)).toEqual([]);
+  });
+
+  it('an inbound billed hangup that arrives before its answer is charged once, and the late answer holds nothing', async () => {
+    const u = await newUser('pipe-inbound-reordered');
+    await fundWallet(u);
+    const providerCallId = nextId('fake_in');
+    const meter = meterQueue();
+    const hangup = inboundBody(u, providerCallId, 'call.completed', 302, { billable_seconds: 300 });
+    await consume(
+      await ingestAll([
+        inboundBody(u, providerCallId, 'call.initiated', 0),
+        hangup,
+        inboundBody(u, providerCallId, 'call.answered', 2),
+      ]),
+      meter.env,
+    );
+    await consume(await ingestAll([hangup]), meter.env);
+    const created = await inboundCall(providerCallId);
+    if (!created) throw new Error('no inbound call');
+    expect(created).toMatchObject({
+      state: 'completed',
+      billableSeconds: 300,
+      costMicros: 50_000,
+    });
+    const lines = await callLedger(u.orgId, created.id);
+    expect(lines.filter((l) => l.kind === 'capture').map((l) => l.balanceDeltaMicros)).toEqual([
+      -50_000,
+    ]);
+    expect(lines.map((l) => l.kind).sort()).toEqual(['capture', 'reserve']);
+    expect(lines.reduce((sum, l) => sum + l.heldDeltaMicros, 0)).toBe(0);
+    expect(meter.steps).toEqual([]);
   });
 });
 

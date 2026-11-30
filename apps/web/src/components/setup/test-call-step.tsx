@@ -1,18 +1,20 @@
 import { Button } from '@knoqra/ui';
-import { Link } from '@tanstack/react-router';
 import { PhoneOff } from 'lucide-react';
 import { type FormEvent, useEffect, useRef, useState } from 'react';
-import { callErrorMessage } from '../../lib/calls';
+import { callErrorMessage, VOICE_PAUSED_COPY } from '../../lib/calls';
 import { callStateLine, dialTarget, isLiveState } from '../../lib/dial';
 import { type Setup, useUpdateSetup } from '../../lib/setup';
+import { useVoiceStatus } from '../../lib/voice-connection';
 import { useCallSession } from '../calls/call-session';
 import { CheckboxField } from '../checkbox-field';
 import { Field } from '../field';
 import { FormAlert } from '../form-alert';
+import { SetupStepLink } from './setup-step-link';
 
 /** Step 4: place a real call to a phone the person owns, through the same session as the Calls page. */
 export function TestCallStep({ setup }: { setup: Setup }) {
   const session = useCallSession();
+  const paused = useVoiceStatus().data?.paused === true;
   const update = useUpdateSetup();
   const [phone, setPhone] = useState('');
   const [authorized, setAuthorized] = useState(false);
@@ -60,7 +62,8 @@ export function TestCallStep({ setup }: { setup: Setup }) {
     previousId.current = current?.id ?? null;
     setStartedId(null);
     setArmed(true);
-    void session.dial({ to, reviewConfirmed: true });
+    // The phone is the caller's own: they asked for this call (a US call without consent needs it).
+    void session.dial({ to, reviewConfirmed: true, attestation: 'recipient_requested' });
   };
 
   const reset = () => {
@@ -134,17 +137,18 @@ export function TestCallStep({ setup }: { setup: Setup }) {
       />
       {session.error ? (
         <p role="alert" className="text-[13px] text-[color:var(--danger-text)] leading-snug">
-          {callErrorMessage(session.error)}
-          {(session.error as { code?: string }).code === 'voice_not_configured' ? (
+          {paused && (session.error as { code?: string }).code === 'voice_not_configured'
+            ? VOICE_PAUSED_COPY
+            : callErrorMessage(session.error)}
+          {!paused && (session.error as { code?: string }).code === 'voice_not_configured' ? (
             <>
               {' '}
-              <Link
-                to="/setup"
-                search={{ step: 'connect' }}
+              <SetupStepLink
+                step="connect"
                 className="text-[color:var(--text)] underline underline-offset-4"
               >
                 Go to Connect Telnyx
-              </Link>
+              </SetupStepLink>
             </>
           ) : null}
         </p>

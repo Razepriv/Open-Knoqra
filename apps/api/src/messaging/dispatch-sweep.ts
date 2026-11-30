@@ -1,6 +1,7 @@
 import { type Database, message, withTenant } from '@knoqra/db';
 import { and, eq, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import type { Env } from '../env';
+import { includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import { retryOnConflict } from '../lib/retry';
 import { dispatchMessage, loadMessageJson, publishMessage } from './send';
@@ -78,7 +79,12 @@ export async function sweepOrgDispatch(
           )
           .for('update');
         if (!still) return undefined;
-        await recordProviderResult(tx, id, { ok: false, failure: { ...INTERRUPTED_FAILURE } });
+        await recordProviderResult(
+          tx,
+          id,
+          { ok: false, failure: { ...INTERRUPTED_FAILURE } },
+          includedUsageOf(env),
+        );
         return loadMessageJson(tx, env, id);
       }),
     );

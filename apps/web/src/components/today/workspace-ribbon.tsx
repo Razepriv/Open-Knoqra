@@ -29,12 +29,11 @@ export function WorkspaceRibbon() {
             Import a CSV
           </Link>
         </li>
-        <li className="flex items-center gap-3 rounded-[16px] border-[1.5px] border-[color:var(--muted)] border-dashed px-3 py-3 font-medium text-[14px] text-[color:var(--muted)]">
-          <Phone size={16} strokeWidth={1.75} aria-hidden="true" />
-          Connect a number
-          <span className="ml-auto font-[family-name:var(--font-mono)] text-[11px] uppercase tracking-[.04em]">
-            Coming in M2
-          </span>
+        <li>
+          <Link to="/numbers" className={stepLink}>
+            <Phone size={16} strokeWidth={1.75} aria-hidden="true" />
+            Get a number
+          </Link>
         </li>
       </ul>
     </Panel>

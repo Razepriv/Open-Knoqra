@@ -5,9 +5,17 @@ import {
   type MessageTemplate,
   useApproveTemplate,
   useArchiveTemplate,
+  useChannels,
+  useSyncTemplates,
   useTemplates,
 } from '../../lib/inbox';
-import { CHANNEL_LABEL, canMarkApproved, type InboxChannel } from '../../lib/inbox-format';
+import {
+  CHANNEL_LABEL,
+  canMarkApproved,
+  type InboxChannel,
+  rejectionReasonText,
+  templateStatus,
+} from '../../lib/inbox-format';
 import { textPill } from '../../lib/ui-classes';
 import { isOwnerOrAdmin } from '../../lib/wallet-form';
 import { DialogShell } from '../dialog-shell';
@@ -22,13 +30,12 @@ export interface TemplatesDialogProps {
 
 const CHANNELS: readonly InboxChannel[] = ['sms', 'whatsapp'];
 
-const APPROVAL: Record<
-  MessageTemplate['approvalStatus'],
-  { tone: 'ok' | 'warn' | 'bad'; label: string }
-> = {
-  approved: { tone: 'ok', label: 'Approved' },
-  pending: { tone: 'warn', label: 'Pending' },
-  rejected: { tone: 'bad', label: 'Rejected' },
+/** What the "Check with Meta" button says after a check. */
+const SYNC_RESULT: Record<string, string> = {
+  synced: 'Checked with Meta just now.',
+  recent: 'Checked with Meta less than a minute ago.',
+  no_account: 'Connect a live WhatsApp number first.',
+  provider_error: "We couldn't reach WhatsApp. Try again in a minute.",
 };
 
 /** Every template by channel, with its approval state; create new ones and archive old ones. */
@@ -49,6 +56,8 @@ export function TemplatesDialog({ open, onOpenChange, returnFocus }: TemplatesDi
 function TemplatesBody() {
   const templates = useTemplates();
   const manager = isOwnerOrAdmin(useMe().data?.organization.role);
+  const whatsapp = useChannels().data?.whatsapp;
+  const liveWhatsApp = whatsapp !== undefined && !whatsapp.sandbox && whatsapp.address !== null;
   const items = templates.data?.items ?? [];
   return (
     <div className="flex flex-col gap-6">
@@ -72,6 +81,7 @@ function TemplatesBody() {
                 channel={channel}
                 templates={items.filter((template) => template.channel === channel)}
                 manager={manager}
+                liveWhatsApp={liveWhatsApp}
               />
             ))}
           </div>
@@ -86,23 +96,33 @@ function ChannelTemplates({
   channel,
   templates,
   manager,
+  liveWhatsApp,
 }: {
   channel: InboxChannel;
   templates: readonly MessageTemplate[];
   manager: boolean;
+  liveWhatsApp: boolean;
 }) {
   const label = CHANNEL_LABEL[channel];
   return (
     <section aria-label={`${label} templates`} className="flex flex-col gap-2">
-      <h3 className="font-[family-name:var(--font-mono)] font-medium text-[11px] text-[color:var(--muted)] uppercase tracking-[.04em]">
-        {`${label} templates`}
-      </h3>
+      <div className="flex items-center gap-2">
+        <h3 className="flex-1 font-[family-name:var(--font-mono)] font-medium text-[11px] text-[color:var(--muted)] uppercase tracking-[.04em]">
+          {`${label} templates`}
+        </h3>
+        {channel === 'whatsapp' && manager && liveWhatsApp ? <CheckWithMeta /> : null}
+      </div>
       {templates.length === 0 ? (
         <p className="text-[13px] text-[color:var(--muted)]">{`No ${label} templates yet.`}</p>
       ) : (
         <ul className="flex flex-col gap-[6px]">
           {templates.map((template) => (
-            <TemplateRow key={template.id} template={template} manager={manager} />
+            <TemplateRow
+              key={template.id}
+              template={template}
+              manager={manager}
+              liveWhatsApp={liveWhatsApp}
+            />
           ))}
         </ul>
       )}
@@ -110,17 +130,57 @@ function ChannelTemplates({
   );
 }
 
-function TemplateRow({ template, manager }: { template: MessageTemplate; manager: boolean }) {
+/** Reads Meta's statuses now, and says how that went. */
+function CheckWithMeta() {
+  const check = useSyncTemplates();
+  const said = check.isError
+    ? "We couldn't check with Meta. Try again in a minute."
+    : check.data
+      ? SYNC_RESULT[check.data.result]
+      : null;
+  return (
+    <div className="flex items-center gap-2">
+      {said ? (
+        <span role="status" className="text-[12px] text-[color:var(--muted)]">
+          {said}
+        </span>
+      ) : null}
+      <button
+        type="button"
+        disabled={check.isPending}
+        aria-busy={check.isPending}
+        onClick={() => check.mutate()}
+        className={`${textPill} h-[30px] text-[12px]`}
+      >
+        Check with Meta
+      </button>
+    </div>
+  );
+}
+
+function TemplateRow({
+  template,
+  manager,
+  liveWhatsApp,
+}: {
+  template: MessageTemplate;
+  manager: boolean;
+  liveWhatsApp: boolean;
+}) {
   const archive = useArchiveTemplate();
   const approve = useApproveTemplate();
   const [failed, setFailed] = useState<'archive' | 'approve' | null>(null);
-  const approval = APPROVAL[template.approvalStatus];
+  const approval = templateStatus(template);
+  const reason =
+    template.approvalStatus === 'rejected'
+      ? rejectionReasonText(template.whatsappRejectionReason)
+      : null;
   return (
     <li className="flex flex-col gap-1 rounded-[14px] bg-[color:var(--cell)] px-3 py-[10px]">
       <div className="flex items-center gap-2">
         <span className="min-w-0 flex-1 truncate font-semibold text-[13px]">{template.name}</span>
         <StatusDot status={approval.tone} label={approval.label} className="text-[12px]" />
-        {manager && canMarkApproved(template) ? (
+        {manager && canMarkApproved(template, liveWhatsApp) ? (
           <button
             type="button"
             aria-label={`Mark ${template.name} approved in Meta`}
@@ -152,6 +212,21 @@ function TemplateRow({ template, manager }: { template: MessageTemplate; manager
       <p className="whitespace-pre-wrap break-words text-[12.5px] text-[color:var(--muted)] leading-[1.4]">
         {template.body}
       </p>
+      {template.whatsappCategory ? (
+        <p className="text-[12px] text-[color:var(--muted)]">
+          {template.whatsappCategory === 'marketing'
+            ? "Marketing. WhatsApp doesn't deliver marketing templates to US numbers."
+            : `${template.whatsappCategory.charAt(0).toUpperCase()}${template.whatsappCategory.slice(1)}`}
+        </p>
+      ) : null}
+      {reason ? (
+        <p className="text-[12px] text-[color:var(--danger-text)]">{`Meta's reason: ${reason}`}</p>
+      ) : null}
+      {template.needsFields ? (
+        <p className="text-[12px] text-[color:var(--muted)]">
+          This template has blanks KNOQRA can't fill in yet, so it can't be sent from here for now.
+        </p>
+      ) : null}
       {failed ? (
         <p role="alert" className="text-[12.5px] text-[color:var(--danger-text)]">
           {failed === 'archive'

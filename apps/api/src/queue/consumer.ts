@@ -42,6 +42,8 @@ async function processRawEvent(
     else logger.debug('queue.skipped_final', { rawEventId, status });
     return 'skipped';
   }
+  // Only open rows are claimed, and a row is given to a workspace only as it becomes final
+  // (events/raw-event.ts), so here the column is still the connection that verified it.
   const connectorOrgId = raw.organizationId ?? null;
   const guard = await guardOutboundCall(
     { env, db, rawEventId, connectorOrgId, ...(deps.fetch ? { fetch: deps.fetch } : {}) },

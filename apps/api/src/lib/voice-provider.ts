@@ -16,6 +16,7 @@ import {
 } from '../connectors/registry';
 import type { Env } from '../env';
 import type { Tenant } from './context';
+import { fakeProviderEnabled } from './fake-provider';
 import { logger } from './logger';
 
 export type VoiceProviderChoice =
@@ -39,18 +40,18 @@ export class VoiceUpstreamError extends Error {
   }
 }
 
-type ChoiceEnv = Pick<Env, 'PROVIDER' | 'APP_ENV' | 'FAKE_WEBHOOK_SECRET'>;
+type ChoiceEnv = Pick<Env, 'PROVIDER' | 'APP_ENV' | 'FAKE_WEBHOOK_SECRET' | 'KNOQRA_EDITION'>;
 
 /**
  * The workspace's connected provider when real providers are on and it has a connection; the fake
- * provider outside production when the fake webhook secret is set; otherwise none.
+ * provider where this deployment runs it (fake-provider.ts); otherwise none.
  */
 export function selectVoiceProvider(
   env: ChoiceEnv,
   connection: ProviderCredentialRow | null,
 ): VoiceProviderChoice {
   if (realProvidersOn(env) && connection) return { kind: connection.provider, connection };
-  if (env.APP_ENV !== 'production' && env.FAKE_WEBHOOK_SECRET) return { kind: 'fake' };
+  if (fakeProviderEnabled(env)) return { kind: 'fake' };
   return { kind: 'none' };
 }
 
@@ -60,17 +61,44 @@ export async function loadConnection(tx: Tx): Promise<ProviderCredentialRow | nu
   return connection ?? null;
 }
 
-/** The tenant's connection (RLS-scoped `tx`), then the provider choice for it. */
-export async function loadVoiceChoice(tx: Tx, env: ChoiceEnv): Promise<VoiceProviderChoice> {
-  return selectVoiceProvider(env, await loadConnection(tx));
+/**
+ * Whether an edition refuses the workspace's stored connection (RLS-scoped `tx`): the workspace may
+ * not use its key itself any more (ApiExtension.connectionRefused). Hang-ups that end a call do not
+ * ask: they always may.
+ */
+export async function connectionRefused(
+  tx: Tx,
+  env: Pick<Env, 'EXTENSIONS'>,
+  connection: ProviderCredentialRow,
+): Promise<boolean> {
+  for (const extension of env.EXTENSIONS ?? []) {
+    if (await extension.connectionRefused?.(tx, env as Env, connection)) return true;
+  }
+  return false;
 }
 
-/** Outside production, a workspace on the fake provider gets the development starter credit. */
+/**
+ * The tenant's connection (RLS-scoped `tx`), then the provider choice for it: none when an edition
+ * refuses the connection, so it mints no browser login and authorizes no call.
+ */
+export async function loadVoiceChoice(
+  tx: Tx,
+  env: ChoiceEnv & Pick<Env, 'EXTENSIONS'>,
+): Promise<VoiceProviderChoice> {
+  const connection = await loadConnection(tx);
+  if (connection && (await connectionRefused(tx, env, connection))) return { kind: 'none' };
+  return selectVoiceProvider(env, connection);
+}
+
+/**
+ * A workspace on the fake provider gets the development starter credit, only where this deployment
+ * runs the fake provider (never on KNOQRA Cloud outside local development and tests).
+ */
 export function grantsStarterCredit(
-  env: Pick<Env, 'APP_ENV'>,
+  env: Pick<Env, 'APP_ENV' | 'FAKE_WEBHOOK_SECRET' | 'KNOQRA_EDITION'>,
   choice: VoiceProviderChoice,
 ): boolean {
-  return env.APP_ENV !== 'production' && choice.kind === 'fake';
+  return choice.kind === 'fake' && fakeProviderEnabled(env);
 }
 
 export async function issueFakeToken(tenant: Tenant, webhookSecret: string): Promise<VoiceToken> {

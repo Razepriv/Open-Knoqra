@@ -13,8 +13,11 @@ import { ApiError, api, NetworkError, throwIfFailed } from '../../lib/api';
 import {
   activeCallKey,
   type Call,
+  type CallAttestation,
   callErrorMessage,
   callKey,
+  isGuardRefusal,
+  preflightRoot,
   useActiveCall,
   useAnswerCall,
   useCall,
@@ -58,6 +61,8 @@ export interface DialInput {
   to?: string;
   contactId?: string;
   reviewConfirmed: boolean;
+  /** The caller's reason for a US call without call consent, when the dial check asked for one. */
+  attestation?: CallAttestation;
 }
 
 export interface CallSessionValue {
@@ -370,6 +375,7 @@ export function CallSessionProvider({
           ...(input.to === undefined ? {} : { to: input.to }),
           ...(input.contactId === undefined ? {} : { contactId: input.contactId }),
           reviewConfirmed: input.reviewConfirmed,
+          ...(input.attestation === undefined ? {} : { attestation: input.attestation }),
         });
         createdId = created.call.id;
         mutedRef.current = false;
@@ -398,6 +404,11 @@ export function CallSessionProvider({
         }
         if (isNotConfigured(caught)) {
           void queryClient.invalidateQueries({ queryKey: voiceStatusKey });
+        }
+        // A call guard refused (calling hours, the daily cap, a reason): the dial check asks the
+        // server again, so the dialer shows why and what to do.
+        if (isGuardRefusal(caught)) {
+          void queryClient.invalidateQueries({ queryKey: preflightRoot });
         }
         setError(toSessionError(caught));
       } finally {

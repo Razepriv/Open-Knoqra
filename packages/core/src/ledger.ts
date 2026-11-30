@@ -14,13 +14,15 @@ export function callReserveMicros(platformFeeMicrosPerMinute = 0): number {
 
 /**
  * The hold for a call priced per destination: 10 minutes at its price, plus the platform fee for
- * those minutes when one is set.
+ * those minutes when one is set. `minutes` is fewer when part of the block is covered another way
+ * (an edition's included minutes).
  */
 export function callHoldMicros(
   priceMicrosPerMinute: number,
   platformFeeMicrosPerMinute = 0,
+  minutes = CALL_RESERVE_MINUTES,
 ): number {
-  return CALL_RESERVE_MINUTES * (priceMicrosPerMinute + platformFeeMicrosPerMinute);
+  return minutes * (priceMicrosPerMinute + platformFeeMicrosPerMinute);
 }
 
 /** KNOQRA's fee for a call: every started (billed) minute at the platform rate. */

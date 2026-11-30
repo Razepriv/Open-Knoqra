@@ -11,10 +11,21 @@ import { requestDb } from './lib/db';
 import { fail } from './lib/envelope';
 import { httpExceptionResponse } from './lib/http-error';
 import { configureLogging, logger } from './lib/logger';
-import { AUTH_BASE_PATH, RATE_LIMITED_AUTH_ROUTES, RULES, rateLimit } from './lib/rate-limit';
+import {
+  AUTH_BASE_PATH,
+  authLimitedShape,
+  RATE_LIMITED_AUTH_ROUTES,
+  RULES,
+  rateLimit,
+  SESSION_SECRET_ROUTES,
+  sessionSecretLimit,
+} from './lib/rate-limit';
 import { redactPath } from './lib/redact-path';
 import { createLicenseChecker } from './license/status';
+import { authBodyLimit } from './middleware/auth-body-limit';
+import { originCheck } from './middleware/origin-check';
 import { requestId } from './middleware/request-id';
+import { securityHeaders } from './middleware/security-headers';
 import { tenant } from './middleware/tenant';
 import { reportError } from './observability/report';
 import { calls } from './routes/calls';
@@ -91,6 +102,10 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
 
   app.use('*', requestId);
 
+  // nosniff, framing, referrer, CSP and HSTS on every response, errors and Better Auth's included.
+  // Routes that set their own (HTML pages, media files) keep theirs (middleware/security-headers.ts).
+  app.use('*', securityHeaders);
+
   // Full error detail in logs only for local development (see lib/logger.ts).
   app.use('*', async (c, next) => {
     configureLogging({ appEnv: c.env.APP_ENV });
@@ -141,6 +156,9 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   app.use('/api/media/*', requestDb);
   app.route('/', mediaFile);
 
+  // Every 429 on the auth routes in the API's `rate_limited` envelope, whichever limit answered.
+  // Then a body over 16 KB is refused before anything reads it: the routes take bodies from anyone.
+  app.use('/api/auth/*', authLimitedShape, authBodyLimit);
   // Durable per-address limits on the auth routes that guess or spend a secret. Registered before
   // the database chain, so a limited request opens no connection. Exact paths only: Better Auth
   // answers any other spelling of these paths (trailing slash, doubled slash, other case) with 404.
@@ -150,8 +168,19 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
     rateLimit(RULES.auth),
   );
   app.use('/api/auth/*', requestDb, requestAuth);
+  // Durable per-user limit on the password and two-factor code checks a signed-in user can make.
+  // After requestAuth, which reads the session; before the handler, so a limited check does none.
+  app.on(
+    'POST',
+    SESSION_SECRET_ROUTES.map((route) => `${AUTH_BASE_PATH}/${route}`),
+    sessionSecretLimit,
+  );
   app.on(['GET', 'POST'], '/api/auth/*', (c) => c.var.auth.handler(c.req.raw));
 
+  // CSRF defence: a state-changing session request must come from a trusted origin
+  // (middleware/origin-check.ts). First on /api/v1/*, so a refused request opens no database
+  // connection. Every edition goes through createApp, so the Cloud API has it too.
+  app.use('/api/v1/*', originCheck);
   // Before the session chain: upgrade and Origin checks need no database (see routes/realtime.ts).
   app.use(REALTIME_PATH, realtimeGuard);
   app.use('/api/v1/*', requestDb, requestAuth, tenant());
@@ -164,6 +193,32 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   app.on('POST', '/api/v1/voice/token', rateLimit(RULES.voice_token));
   app.on('DELETE', '/api/v1/me', rateLimit(RULES.account_delete));
   app.on('POST', '/api/v1/conversations/:id/messages', rateLimit(RULES.message_send));
+  // A WhatsApp reaction is a message to the provider too: it shares the workspace's send limit,
+  // taken in its handler only once it is about to be sent (messaging/reactions.ts).
+  app.on(
+    'POST',
+    '/api/v1/conversations/:id/attachments',
+    rateLimit(RULES.upload_user),
+    rateLimit(RULES.upload_org),
+  );
+  app.on(
+    'POST',
+    ['/api/v1/numbers/sync', '/api/v1/messaging/channels/refresh'],
+    rateLimit(RULES.numbers_sync),
+  );
+  app.on(
+    'PUT',
+    ['/api/v1/connectors/telnyx', '/api/v1/voice/connection'],
+    rateLimit(RULES.connection_save),
+  );
+  // Numbers and usage: the provider searches, quotes, purchases and balance reads, the number
+  // assignments and the ledger pages, each per workspace (src/lib/rate-limit.ts).
+  app.on('GET', '/api/v1/numbers/available', rateLimit(RULES.numbers_search));
+  app.on('POST', '/api/v1/numbers/quotes', rateLimit(RULES.numbers_search));
+  app.on('POST', '/api/v1/numbers/purchase', rateLimit(RULES.number_purchase));
+  app.on('PATCH', '/api/v1/numbers/:id', rateLimit(RULES.numbers_assign));
+  app.on('POST', '/api/v1/usage/balance/refresh', rateLimit(RULES.balance_refresh));
+  app.on('GET', '/api/v1/usage/ledger', rateLimit(RULES.usage_ledger));
   // Extension guards on core session routes: after the limits above, before the routes below.
   for (const extension of extensions) extension.sessionGuards?.(app);
   app.route('/', me);

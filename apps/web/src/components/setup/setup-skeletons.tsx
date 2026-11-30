@@ -1,4 +1,5 @@
 import { Panel, Skeleton } from '@knoqra/ui';
+import { SETUP_STEPS, wizardSteps } from '../../lib/setup-steps';
 
 /** A labelled input's footprint: the label line over a 48 px cell, like `Field`. */
 function FieldSkeleton({ label }: { label: string }) {
@@ -10,11 +11,15 @@ function FieldSkeleton({ label }: { label: string }) {
   );
 }
 
-/** The stepper's footprint: four step pills in a row. */
+/** The stepper's footprint: a pill per step the wizard shows in this build, in a row. */
 export function StepperSkeleton() {
+  const steps = wizardSteps();
   return (
-    <div aria-hidden="true" className="grid gap-2 sm:grid-cols-4">
-      {['one', 'two', 'three', 'four'].map((id) => (
+    <div
+      aria-hidden="true"
+      className={`grid gap-2 ${steps.length === SETUP_STEPS.length ? 'sm:grid-cols-4' : 'sm:grid-cols-2'}`}
+    >
+      {steps.map((id) => (
         <Skeleton key={id} height={52} label="Loading setup steps" className="w-full" />
       ))}
     </div>

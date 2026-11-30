@@ -1,8 +1,23 @@
+import type { OrgRealtime } from '../do/org-realtime';
 import type { Env } from '../env';
 import { logger } from './logger';
 
 /** Header the Worker route sets, after authenticating, to tag a socket with its user. */
 export const REALTIME_USER_HEADER = 'x-knoqra-user';
+/** Header the Worker route sets with the id of the session that opened the socket. */
+export const REALTIME_SESSION_HEADER = 'x-knoqra-session';
+/** Header the Worker route sets with when that session expires, in milliseconds since 1970. */
+export const REALTIME_SESSION_EXPIRES_HEADER = 'x-knoqra-session-expires';
+/** Header the Worker route sets with when that session was created, in milliseconds since 1970. */
+export const REALTIME_SESSION_CREATED_HEADER = 'x-knoqra-session-created';
+
+/**
+ * Close code a socket gets when its session has ended: signed out, revoked, ended by a password
+ * reset or an account deletion, or expired. The Desk reconnects after any close, and a session that
+ * is gone gets no new socket.
+ */
+export const SESSION_ENDED_CLOSE = 4001;
+export const SESSION_ENDED_REASON = 'session ended';
 
 /**
  * Server-to-client realtime frames, sent as JSON. `message.updated` carries a whole `Message` (new
@@ -39,4 +54,55 @@ export async function publish(
   } catch (error) {
     logger.error('realtime.publish_failed', { orgId, error });
   }
+}
+
+/** Calls the realtime object of each distinct workspace in `orgIds`; logs a failure, never throws. */
+async function eachWorkspace(
+  env: Env,
+  orgIds: Iterable<string>,
+  what: string,
+  call: (stub: DurableObjectStub<OrgRealtime>) => Promise<unknown>,
+): Promise<void> {
+  for (const orgId of new Set(orgIds)) {
+    try {
+      await call(env.ORG_REALTIME.get(env.ORG_REALTIME.idFromName(orgId)));
+    } catch (error) {
+      // Org id only. Should this fail, the socket still stops hearing anything once its session's
+      // expiry passes (OrgRealtime.broadcast).
+      logger.error(what, { orgId, error });
+    }
+  }
+}
+
+/**
+ * Closes the sockets one session opened, in each of `orgIds` (the workspaces it could have opened
+ * one in), because the session has ended, and has each workspace refuse that session from now on
+ * (until `expiresAt`, its expiry). Never throws: a failure is logged per workspace.
+ */
+export function closeSessionSockets(
+  env: Env,
+  orgIds: Iterable<string>,
+  sessionId: string,
+  expiresAt: number,
+): Promise<void> {
+  return eachWorkspace(env, orgIds, 'realtime.close_session_failed', (stub) =>
+    stub.closeSession(sessionId, expiresAt),
+  );
+}
+
+/**
+ * Closes a user's sockets in each of `orgIds`, because every session they had at `endedBefore`
+ * has ended (a password reset, revoke-sessions, an account deletion), and has each workspace refuse
+ * those sessions from now on. A session created later is not affected. Never throws: a failure is
+ * logged per workspace.
+ */
+export function closeUserSockets(
+  env: Env,
+  orgIds: Iterable<string>,
+  userId: string,
+  endedBefore: number,
+): Promise<void> {
+  return eachWorkspace(env, orgIds, 'realtime.close_user_failed', (stub) =>
+    stub.closeUser(userId, endedBefore),
+  );
 }

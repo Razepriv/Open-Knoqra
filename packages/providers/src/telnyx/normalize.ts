@@ -34,7 +34,12 @@ const payloadSchema = z.object({
   call_control_id: z.string().min(1),
   client_state: optional(z.string()),
   direction: optional(z.enum(['incoming', 'outgoing'])),
-  from: optional(z.string().min(1)),
+  // A blank caller id is no caller id: read like a missing one, so the call guard still sees an
+  // outgoing call that shows none (and 911 dialed that way), instead of the whole event failing.
+  from: z
+    .string()
+    .nullish()
+    .transform((value) => (value == null || value.trim() === '' ? undefined : value)),
   to: optional(z.string().min(1)),
   hangup_cause: optional(z.string()),
   start_time: optional(z.iso.datetime({ offset: true })),
@@ -153,7 +158,8 @@ export function telnyxOutboundStart(body: unknown): TelnyxOutboundStart | null {
     connectionId:
       typeof connectionId === 'string' && connectionId !== ''
         ? connectionId
-        : typeof connectionId === 'number'
+        : // A JSON number past 2^53 has lost digits (Telnyx's ids are 19 digits long): unknown.
+          typeof connectionId === 'number' && Number.isSafeInteger(connectionId)
           ? String(connectionId)
           : null,
     occurredAt: envelope.data.data.occurred_at,

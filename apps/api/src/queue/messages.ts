@@ -13,7 +13,7 @@ export type CallMeterStep = 'extend' | 'cutoff';
 /**
  * One meter step for one call. `paidMinutes` is the call's paid minutes when the step was planned:
  * a step whose call has moved on (extended since, or ended) does nothing, so a late or repeated
- * delivery is harmless.
+ * delivery is harmless. Only a cut-off can be planned at 0: an answered call that holds nothing.
  */
 export interface CallMeterMessage {
   kind: 'call.meter';
@@ -37,6 +37,6 @@ export function isCallMeterMessage(body: unknown): body is CallMeterMessage {
     m.callId !== '' &&
     typeof m.paidMinutes === 'number' &&
     Number.isSafeInteger(m.paidMinutes) &&
-    m.paidMinutes > 0
+    (m.paidMinutes > 0 || (m.paidMinutes === 0 && m.step === 'cutoff'))
   );
 }

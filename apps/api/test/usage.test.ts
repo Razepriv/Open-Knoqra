@@ -109,6 +109,10 @@ describe('describeEntry', () => {
     expect(describeEntry('reserve', 'other', null, 'number_order')).toBe('Hold for number');
     expect(describeEntry('capture', 'other', null, 'number_order')).toBe('Number charge');
     expect(describeEntry('release', 'other', null, 'number_order')).toBe('Hold released');
+    expect(describeEntry('reserve', 'other', null, 'whatsapp_signup')).toBe(
+      'Hold for WhatsApp setup',
+    );
+    expect(describeEntry('capture', 'other', null, 'whatsapp_signup')).toBe('WhatsApp setup');
     expect(describeEntry('capture', 'voice', null, 'call')).toBe('Call charge');
     expect(describeEntry('capture', 'other', null, 'test')).toBe('other');
   });

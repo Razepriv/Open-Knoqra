@@ -23,7 +23,7 @@ The fake provider covers development and tests. These cannot be verified without
 
 M2 is built and tested against the fake provider. Before any real call goes through Telnyx (production, or staging with `PROVIDER=telnyx`):
 
-- [ ] **Blocker: number ownership verification (M4).** In production, saving the caller id in Settings, Voice does not route inbound calls to the workspace, because the number is unverified user input and anyone could claim a number they do not own. Until M4's setup checks verify that the Telnyx account owns the number and write `provider_number_route`, inbound calls in production are parked as `unknown_call`. Outside production the save still claims the number for testing.
+- [ ] **Number ownership.** Saving the caller id in Settings routes inbound calls to the workspace only when a number sync already shows the workspace's Telnyx account owns that number, in every environment: anyone could otherwise claim a number they do not own. Sync the numbers and assign the calls number on the Numbers page; until then inbound calls to it are parked as `unknown_call`.
 - [ ] In the Telnyx portal, create a **credential connection** (WebRTC) and note its connection id.
 - [ ] Set that connection's **webhook URL** to the API Worker's own domain: `https://api.<your domain>/webhooks/telnyx`. Not the web origin: the web Worker does not forward `/webhooks/*`.
 - [ ] Copy the platform's webhook **public key** and set it: `pnpm knoqra setup` (or `wrangler secret put TELNYX_PUBLIC_KEY -c wrangler.selfhost.jsonc`). Until then `/webhooks/telnyx` answers 404 and Telnyx will see failures.

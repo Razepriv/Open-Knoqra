@@ -11,6 +11,7 @@ import {
 import type { ProviderUsage } from '@knoqra/providers';
 import { and, eq, gte, lt, sql } from 'drizzle-orm';
 import type { Env } from '../env';
+import { includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import type { ReconciliationJson } from '../lib/m4-schemas';
 import { callBillingOf } from '../lib/pricing';
@@ -154,7 +155,11 @@ export async function reconcileOrgDay(
         ),
       );
     const providerMicros = fetched === null ? null : toMicros(usageSum?.sum);
-    const capturedMicros = toMicros(captured?.sum);
+    // Minutes an edition covered outside the wallet (a plan's included minutes; none in the core)
+    // were billed by the provider too: count their estimated cost, so they are never passed on to
+    // the wallet as drift.
+    const coveredMicros = await includedUsageOf(env).coveredCallCostMicros(tx, { orgId, from, to });
+    const capturedMicros = toMicros(captured?.sum) + coveredMicros;
     const plan = planReconciliation({
       capturedMicros,
       adjustedMicros: toMicros(adjusted?.sum),

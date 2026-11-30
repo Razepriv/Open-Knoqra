@@ -1,6 +1,6 @@
-// Better Auth 1.7.20 tables for the Drizzle adapter (provider 'pg'), plugins organization() + twoFactor().
-// Matches `auth@1.7.20 generate` output for apps/api/src/auth/auth.ts (verified in Task 6: no column,
-// index or relation differences; only formatting and `/* @__PURE__ */` annotations differ).
+// Better Auth 1.7.28 tables for the Drizzle adapter (provider 'pg'), plugins organization() + twoFactor().
+// Matches `auth@1.7.28 generate` output for apps/api/src/auth/auth.ts (checked again for 1.7.28: no
+// column, index or relation differences; only formatting and `/* @__PURE__ */` annotations differ).
 // After changing auth plugins or options: `pnpm --filter @knoqra/api auth:generate`, reconcile
 // this file, then `pnpm --filter @knoqra/db generate`. Do not add app-specific columns here.
 import { relations } from 'drizzle-orm';
@@ -36,6 +36,9 @@ export const session = pgTable(
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
     activeOrganizationId: text('active_organization_id'),
+    // `session.additionalFields` in auth.ts: when this session's sign-in passed two-factor (a code,
+    // a backup code, or a trusted device). Null for a sign-in with the password alone.
+    twoFactorVerifiedAt: timestamp('two_factor_verified_at'),
   },
   (table) => [index('session_userId_idx').on(table.userId)],
 );

@@ -14,6 +14,9 @@ vi.mock('@tanstack/react-router', () => ({
   Link: ({ children }: { children: ReactNode }) => <a href="/setup">{children}</a>,
 }));
 
+// The open-source build: no extensions (the setup link reads the edition's `providesNumbers`).
+vi.mock('../../extensions', () => ({ deskExtensions: () => [], deskSlot: () => null }));
+
 vi.mock('./call-session', () => ({
   useCallSession: () => ({
     current: null,
@@ -28,8 +31,12 @@ vi.mock('./call-session', () => ({
 
 vi.mock('./dial-state-banner', () => ({ DialStateBanner: () => null }));
 
+const voiceStatus = vi.hoisted(() => ({
+  data: { provider: 'telnyx', paused: false } as { provider: string; paused: boolean },
+}));
+
 vi.mock('../../lib/voice-connection', () => ({
-  useVoiceStatus: () => ({ data: { provider: 'telnyx' }, isPending: false }),
+  useVoiceStatus: () => ({ data: voiceStatus.data, isPending: false }),
 }));
 
 vi.mock('../../lib/contacts', async (importActual) => ({
@@ -60,7 +67,10 @@ beforeAll(async () => {
   ({ Dialer } = await import('./dialer'));
 }, 60_000);
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  voiceStatus.data = { provider: 'telnyx', paused: false };
+});
 
 const callButton = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Call' });
 
@@ -79,4 +89,12 @@ describe('Dialer and emergency numbers', () => {
       expect(callButton().disabled).toBe(true);
     },
   );
+});
+
+describe('Dialer while calling is paused', () => {
+  it('keeps Call disabled for an ordinary number', () => {
+    voiceStatus.data = { provider: 'none', paused: true };
+    render(<Dialer initialTo="+12025550123" />);
+    expect(callButton().disabled).toBe(true);
+  });
 });

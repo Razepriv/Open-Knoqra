@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
 import { normalizePhone } from '@knoqra/core';
 import { type ProviderCredentialRow, type Tx, withTenant } from '@knoqra/db';
+import { CONNECTION_REFUSALS, checkConnectionOwnership } from '../connectors/ownership';
 import { TelnyxConnectBody } from '../connectors/registry';
 import {
   ConnectorConflictError,
@@ -9,15 +10,18 @@ import {
   saveConnection,
 } from '../connectors/store';
 import type { AppEnv, Tenant } from '../lib/context';
+import { isManagedConnection } from '../lib/credential-source';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { logger } from '../lib/logger';
 import { canManage } from '../lib/roles';
 import { isValidMasterKey, SecretEnvelopeError } from '../lib/secret-envelope';
 import { auditVoiceAlone, insertVoiceAudit } from '../lib/voice-audit';
 import {
+  connectionRefused,
   issueFakeToken,
   issueVoiceToken,
   loadConnection,
+  loadVoiceChoice,
   selectVoiceProvider,
   VoiceUpstreamError,
 } from '../lib/voice-provider';
@@ -29,7 +33,9 @@ const NUMBER_CONFLICT = "This number can't be connected to this workspace.";
 const ConnectionSchema = z
   .object({
     provider: z.literal('telnyx'),
-    apiKeyLast4: z.string(),
+    apiKeyLast4: z.string().nullable().openapi({
+      description: "Null for a connection the edition manages (its key is not the workspace's).",
+    }),
     connectionId: z.string().nullable(),
     callerIdE164: z.string().nullable(),
     updatedAt: z.iso.datetime(),
@@ -54,6 +60,10 @@ const VoiceStatusSchema = z
     provider: z.enum(['fake', 'telnyx', 'plivo', 'none']),
     connected: z.boolean(),
     last4: z.string().nullable(),
+    paused: z.boolean().openapi({
+      description:
+        'The stored connection may not be used right now (provider is then none): calls are paused and there is nothing to set up.',
+    }),
   })
   .openapi('VoiceStatus');
 
@@ -68,7 +78,9 @@ const statusRoute = createRoute({
   description:
     '`provider` is the voice provider calls would use now (`none` when calling is not set up). ' +
     '`connected` says whether a connection (any provider) is stored, and `last4` holds the last ' +
-    'four characters of its secret. Never cached.',
+    'four characters of its secret (null for a connection the edition manages). `paused` is true when a stored connection may not be used ' +
+    'right now (`provider` is then `none`): calling is paused and nothing needs setting up. ' +
+    'Never cached.',
   security,
   responses: {
     200: { description: 'Voice status', content: json(okEnvelope(VoiceStatusSchema)) },
@@ -82,7 +94,7 @@ const getRoute = createRoute({
   path: '/api/v1/voice/connection',
   tags: ['voice'],
   summary:
-    "The workspace's Telnyx connection, without its key (null when it uses another provider)",
+    "The workspace's Telnyx connection, without its key (null when it uses another provider; a connection the edition manages shows neither its key's last four nor its connection id)",
   security,
   responses: {
     200: {
@@ -109,6 +121,11 @@ const putRoute = createRoute({
     409: errorResponse(
       "The number can't be connected to this workspace, another provider is connected, or no active organization",
     ),
+    422: errorResponse(
+      'The connection is not on the API key’s own Telnyx account, or Telnyx refused the key',
+    ),
+    429: errorResponse('Too many requests'),
+    502: errorResponse('Telnyx could not be reached to check the connection'),
     503: errorResponse('The server has no credentials master key'),
   },
 });
@@ -184,18 +201,32 @@ export const voice = new OpenAPIHono<AppEnv>()
     const { db, tenant } = c.var;
     c.header('Cache-Control', 'no-store');
     // Reads only the stored last four: nothing is decrypted here.
-    const row = await withTenant(db, tenant.orgId, (tx) => loadConnection(tx));
-    const choice = selectVoiceProvider(c.env, row);
-    return ok(
-      c,
-      { provider: choice.kind, connected: row !== null, last4: row?.apiKeyLast4 ?? null },
-      200,
-    );
+    const { row, paused, managed } = await withTenant(db, tenant.orgId, async (tx) => {
+      const found = await loadConnection(tx);
+      return {
+        row: found,
+        paused: found !== null && (await connectionRefused(tx, c.env, found)),
+        managed: await isManagedConnection(tx, c.env, found),
+      };
+    });
+    const provider = paused ? 'none' : selectVoiceProvider(c.env, row).kind;
+    // A managed connection's key is the edition's: its last four are never the workspace's to see.
+    const last4 = managed ? null : (row?.apiKeyLast4 ?? null);
+    return ok(c, { provider, connected: row !== null, last4, paused }, 200);
   })
   .openapi(getRoute, async (c) => {
     const { db, tenant } = c.var;
-    const row = await withTenant(db, tenant.orgId, (tx) => findConnection(tx));
-    return ok(c, row ? toConnectionJson(row) : null, 200);
+    const json = await withTenant(db, tenant.orgId, async (tx) => {
+      const row = await findConnection(tx);
+      if (!row) return null;
+      // A managed connection's key and connection are the edition's: the workspace sees that it is
+      // connected (its senders depend on it), never which key or connection.
+      if (await isManagedConnection(tx, c.env, row)) {
+        return { ...toConnectionJson(row), apiKeyLast4: null, connectionId: null };
+      }
+      return toConnectionJson(row);
+    });
+    return ok(c, json, 200);
   })
   .openapi(putRoute, async (c) => {
     const { db, tenant } = c.var;
@@ -211,6 +242,21 @@ export const voice = new OpenAPIHono<AppEnv>()
     if (!phone.ok) {
       return fail(c, 400, 'validation_error', 'callerIdE164: Enter a valid phone number');
     }
+    // The key must hold the connection on its own account (connectors/ownership.ts).
+    const check = await checkConnectionOwnership(
+      c.env,
+      { provider: PROVIDER, secret: body.apiKey, connectionId: body.connectionId },
+      { orgId: tenant.orgId },
+    );
+    if (check !== 'owned') {
+      const { status, code, reason, message } = CONNECTION_REFUSALS[check];
+      await auditVoiceAlone(db, tenant, {
+        action: 'voice.connection.update',
+        outcome: 'denied',
+        metadata: { reason, provider: PROVIDER },
+      });
+      return fail(c, status, code, message);
+    }
     try {
       const row = await withTenant(db, tenant.orgId, async (tx) => {
         const saved = await saveConnection(tx, {
@@ -221,7 +267,6 @@ export const voice = new OpenAPIHono<AppEnv>()
           connectionId: body.connectionId,
           accountId: null,
           callerIdE164: phone.value,
-          routeNumber: c.env.APP_ENV !== 'production',
         });
         await insertVoiceAudit(tx, tenant, {
           action: 'voice.connection.update',
@@ -269,8 +314,8 @@ export const voice = new OpenAPIHono<AppEnv>()
   .openapi(tokenRoute, async (c) => {
     const { db, tenant } = c.var;
     c.header('Cache-Control', 'no-store');
-    const connection = await withTenant(db, tenant.orgId, (tx) => loadConnection(tx));
-    const choice = selectVoiceProvider(c.env, connection);
+    // None also when the edition refuses the stored connection (ApiExtension.connectionRefused).
+    const choice = await withTenant(db, tenant.orgId, (tx) => loadVoiceChoice(tx, c.env));
     if (choice.kind === 'none') {
       return fail(
         c,

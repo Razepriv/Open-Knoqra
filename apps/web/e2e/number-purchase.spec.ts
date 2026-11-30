@@ -1,6 +1,8 @@
 import { expect, type Page, test } from '@playwright/test';
+import { openOwnTelnyxForm, PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 import { PIPELINE } from './usage-helpers';
+import { CALLER_ID_TAKEN } from './voice-helpers';
 
 // Runs on the fake provider: area code 202 offers +1 202 555 0150 to 0159 at $1.00 up front and
 // $1.00 a month, and an order for a number ending 0159 fails. A bought number is claimed by one
@@ -28,13 +30,15 @@ test.afterEach(async ({ page }) => {
 });
 
 async function connectTelnyx(page: Page): Promise<void> {
-  await page.getByLabel('API key').fill('KEY0123456789ABCDEFtestonly');
-  await page.getByLabel('Credential connection id').fill('conn-test');
-  const taken = page.getByText('This number is connected to another workspace');
-  const saved = page.getByText('••••only');
+  // The wizard's connect step, or Settings > Connectors where the edition provides numbers.
+  const form = await openOwnTelnyxForm(page);
+  await form.getByLabel('API key').fill('KEY0123456789ABCDEFtestonly');
+  await form.getByLabel('Credential connection id').fill('conn-test');
+  const taken = form.getByText(CALLER_ID_TAKEN);
+  const saved = form.getByText('••••only');
   for (let attempt = 0; attempt < 5; attempt += 1) {
-    await page.getByLabel('Caller id').fill(randomCallerId());
-    await page.getByRole('button', { name: 'Save connection' }).click();
+    await form.getByLabel('Caller id').fill(randomCallerId());
+    await form.getByRole('button', { name: 'Save connection' }).click();
     await expect(saved.or(taken)).toBeVisible(PIPELINE);
     if (await saved.isVisible()) return;
   }
@@ -43,12 +47,12 @@ async function connectTelnyx(page: Page): Promise<void> {
 
 async function signUpAndConnect(page: Page): Promise<void> {
   await signUp(page);
-  await page.goto('/setup');
   await connectTelnyx(page);
-  await expect(page.getByRole('status').filter({ hasText: 'Telnyx credential' })).toContainText(
-    'Saved',
-    PIPELINE,
-  );
+  if (!PROVIDES_NUMBERS) {
+    await expect(
+      page.getByRole('status').filter({ hasText: 'Phone provider credential' }),
+    ).toContainText('Saved', PIPELINE);
+  }
 }
 
 async function available(page: Page): Promise<number> {
@@ -98,7 +102,7 @@ test('the owner searches, confirms $2.00 and buys a number on the Numbers page',
   await expect(dialog).toContainText('+1 202 555 0150');
   await expect(dialog).toContainText('Total charged now');
   await expect(dialog).toContainText(
-    'Charged to your KNOQRA wallet now. Telnyx bills you the same amount.',
+    'Charged to your KNOQRA wallet now. Your phone provider bills you the same amount.',
   );
   await dialog.getByRole('button', { name: 'Buy for $2.00' }).click();
   await expect(dialog.getByText('Number bought and set for calls and messages.')).toBeVisible(
@@ -156,7 +160,7 @@ test('a number the provider refuses says nothing was charged and leaves the wall
   const dialog = page.getByRole('dialog', { name: 'Buy this number' });
   await dialog.getByRole('button', { name: 'Buy for $2.00' }).click();
   await expect(
-    dialog.getByText("Telnyx couldn't complete this order. Nothing was charged."),
+    dialog.getByText("Your phone provider couldn't complete this order. Nothing was charged."),
   ).toBeVisible(PIPELINE);
   await expect(dialog.getByRole('button', { name: 'Search again' })).toBeVisible();
   expect(await available(page)).toBe(before);
@@ -180,6 +184,8 @@ test('another area code lists its own numbers', async ({ page }) => {
 test('the setup wizard offers Get a number and finishes the step after a purchase', async ({
   page,
 }) => {
+  // Where the edition provides numbers the wizard has no number step: buying is on Numbers, above.
+  test.skip(PROVIDES_NUMBERS, 'no number step in the wizard where the edition provides numbers');
   await signUpAndConnect(page);
   await page.getByRole('button', { name: 'Continue' }).click();
   await expect(

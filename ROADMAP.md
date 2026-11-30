@@ -33,10 +33,10 @@ KNOQRA's hosted service: customers pay by UPI or card, verify their identity, an
 
 | Milestone | Scope | Status |
 | --- | --- | --- |
-| M7 Billing and price book | Price book, top-ups and plans, bonus credit, number rent, invoices, refunds, pricing toggle | Planned |
-| M8 Managed Telnyx and call safety | Platform Telnyx account, numbers per workspace, per-workspace limits, server-connected calls, emergency-call notice | Planned |
-| M9 Identity verification | Passkeys, mobile one-time code, PAN or masked Aadhaar upload, face scan with liveness, review queue, Telnyx compliance sync, cron status check, approval notification | Planned |
-| M10 Purchase gate and launch | Number purchase only when paid and verified, legal pages, live test | Planned |
+| M7 Billing and price book | Top-ups and monthly plans by UPI or card, bonus credit, number rent, invoices, refunds, auto top-up, pricing toggle | Live. GST details on invoices depend on the company's GST registration |
+| M8 Managed Telnyx and call safety | KNOQRA's own Telnyx account, numbers bought for each workspace, per-workspace limits, emergency numbers blocked, emergency-call notice | Live |
+| M9 Identity verification | Mobile one-time code, PAN or masked Aadhaar upload, face scan with liveness, a review queue where a person checks each case, status checks, approval notification | Live. Passkeys are not built yet |
+| M10 Purchase gate and launch | Number purchase only when paid and verified, legal pages | Live |
 
 ## Later phases
 
@@ -44,18 +44,22 @@ These are directions, not commitments, and will be re-scoped when Phase 1 lands.
 
 ### Phase 2: teams and money
 
-- Teams and a shared inbox
+- Teams: invites, roles, seats and a workspace switcher
+- Team calls that ring the person who last called, and a shared inbox with assignment
+- Call recording, a call queue and an activity report per member
+- A lightweight CRM: companies and deals
+- Spend caps and approvals on the shared wallet
+- HubSpot sync and webhooks
 - Support tickets
-- Wallet and billing
-- A lightweight CRM
 
 ### Phase 3: AI go-to-market
 
 - Website intelligence
 - Ideal customer profile (ICP) definition
 - Prospect discovery
-- Watches on accounts and signals
-- Campaigns
+- Watches on accounts and signals, starting with hiring
+- Call-first sequences: a call first, then email, then WhatsApp once the person agrees
+- Email as a channel, sent from your own mailbox
 - Permissioned AI voice, only where consent and eligibility checks allow it
 
 ### Phase 4: revenue operations
@@ -63,6 +67,11 @@ These are directions, not commitments, and will be re-scoped when Phase 1 lands.
 - Pipeline reporting built on recorded activity
 - Attribution from first touch to closed work
 - Operational controls for larger teams
+
+### Later: Post
+
+Physical letters that lead to a conversation, with a QR code and, once a print partner can supply it,
+an NFC card. Being explored, not scheduled.
 
 ## How to take part
 

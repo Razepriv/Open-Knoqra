@@ -162,6 +162,7 @@
                   "unauthenticated",
                   "no_active_org",
                   "forbidden",
+                  "origin_not_allowed",
                   "invalid_phone",
                   "emergency_not_supported",
                   "duplicate_contact",
@@ -202,7 +203,12 @@
                   "license_required",
                   "license_invalid",
                   "invalid_password",
-                  "sole_owner_with_members"
+                  "sole_owner_with_members",
+                  "admin_two_factor_required",
+                  "reauth_required",
+                  "outside_calling_window",
+                  "daily_call_cap",
+                  "us_call_confirmation_required"
                 ]
               },
               "message": {
@@ -228,9 +234,13 @@
               },
               "email": {
                 "type": "string"
+              },
+              "emailConfirmationNeeded": {
+                "type": "boolean",
+                "description": "True while the email address is not confirmed and this deployment can mail a link to confirm it (two-factor sign-in waits for it). The Desk then offers a fresh link. False once it is confirmed, and where mail does not reach inboxes."
               }
             },
-            "required": ["id", "name", "email"]
+            "required": ["id", "name", "email", "emailConfirmationNeeded"]
           },
           "organization": {
             "type": "object",
@@ -436,6 +446,7 @@
                         "unauthenticated",
                         "no_active_org",
                         "forbidden",
+                        "origin_not_allowed",
                         "invalid_phone",
                         "emergency_not_supported",
                         "duplicate_contact",
@@ -476,7 +487,12 @@
                         "license_required",
                         "license_invalid",
                         "invalid_password",
-                        "sole_owner_with_members"
+                        "sole_owner_with_members",
+                        "admin_two_factor_required",
+                        "reauth_required",
+                        "outside_calling_window",
+                        "daily_call_cap",
+                        "us_call_confirmation_required"
                       ]
                     },
                     "message": {
@@ -1922,7 +1938,7 @@
           },
           "approvalStatus": {
             "type": "string",
-            "enum": ["pending", "approved", "rejected"]
+            "enum": ["pending", "approved", "rejected", "paused", "disabled"]
           },
           "archivedAt": {
             "type": ["string", "null"],
@@ -1937,6 +1953,25 @@
           },
           "whatsappLanguage": {
             "type": ["string", "null"]
+          },
+          "whatsappCategory": {
+            "type": ["string", "null"]
+          },
+          "whatsappStatus": {
+            "type": ["string", "null"]
+          },
+          "whatsappRejectionReason": {
+            "type": ["string", "null"]
+          },
+          "whatsappQuality": {
+            "type": ["string", "null"]
+          },
+          "whatsappSyncedAt": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "needsFields": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -1949,7 +1984,13 @@
           "archivedAt",
           "createdAt",
           "whatsappTemplateName",
-          "whatsappLanguage"
+          "whatsappLanguage",
+          "whatsappCategory",
+          "whatsappStatus",
+          "whatsappRejectionReason",
+          "whatsappQuality",
+          "whatsappSyncedAt",
+          "needsFields"
         ]
       },
       "CreateMessageTemplate": {
@@ -1982,6 +2023,22 @@
           }
         },
         "required": ["name", "channel", "body"]
+      },
+      "MessageTemplateSync": {
+        "type": "object",
+        "properties": {
+          "result": {
+            "type": "string",
+            "enum": ["synced", "recent", "no_account", "provider_error"]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageTemplate"
+            }
+          }
+        },
+        "required": ["result", "items"]
       },
       "ConversationPage": {
         "type": "object",
@@ -2521,9 +2578,13 @@
           },
           "last4": {
             "type": ["string", "null"]
+          },
+          "paused": {
+            "type": "boolean",
+            "description": "The stored connection may not be used right now (provider is then none): calls are paused and there is nothing to set up."
           }
         },
-        "required": ["provider", "connected", "last4"]
+        "required": ["provider", "connected", "last4", "paused"]
       },
       "VoiceConnection": {
         "type": ["object", "null"],
@@ -2533,7 +2594,8 @@
             "enum": ["telnyx"]
           },
           "apiKeyLast4": {
-            "type": "string"
+            "type": ["string", "null"],
+            "description": "Null for a connection the edition manages (its key is not the workspace's)."
           },
           "connectionId": {
             "type": ["string", "null"]
@@ -2597,9 +2659,13 @@
           },
           "connection": {
             "$ref": "#/components/schemas/ConnectorConnection"
+          },
+          "managed": {
+            "type": "boolean",
+            "description": "The workspace runs on a connection the edition provisioned with the numbers it provides: `connection` is then null (its key and account are not the workspace's), and a connection of its own cannot be saved until those numbers are released."
           }
         },
-        "required": ["providers", "connection"]
+        "required": ["providers", "connection", "managed"]
       },
       "ConnectorProvider": {
         "type": "object",
@@ -3285,9 +3351,22 @@
             "items": {
               "$ref": "#/components/schemas/SetupCheck"
             }
+          },
+          "credentialSource": {
+            "type": ["string", "null"],
+            "enum": ["own", "managed", null],
+            "description": "Whose provider account the stored connection is on: the workspace's `own`, or `managed` when the edition provisioned it with the numbers it provides (its key and account are not the workspace's to manage). Null when no connection is stored."
           }
         },
-        "required": ["steps", "currentStep", "lastStep", "dismissedAt", "completedAt", "checks"]
+        "required": [
+          "steps",
+          "currentStep",
+          "lastStep",
+          "dismissedAt",
+          "completedAt",
+          "checks",
+          "credentialSource"
+        ]
       },
       "SetupStepState": {
         "type": "object",
@@ -3690,6 +3769,10 @@
           "reserveMicros": {
             "type": "integer"
           },
+          "includedMinutes": {
+            "type": "integer",
+            "minimum": 0
+          },
           "rate": {
             "type": ["object", "null"],
             "properties": {
@@ -3708,9 +3791,28 @@
               }
             },
             "required": ["country", "countryName", "numberType", "priceMicrosPerMinute"]
+          },
+          "guard": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CallGuard"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
-        "required": ["to", "contact", "decision", "spend", "reserveMicros", "rate"]
+        "required": [
+          "to",
+          "contact",
+          "decision",
+          "spend",
+          "reserveMicros",
+          "includedMinutes",
+          "rate",
+          "guard"
+        ]
       },
       "CallContact": {
         "type": ["object", "null"],
@@ -3723,6 +3825,51 @@
           }
         },
         "required": ["id", "displayName"]
+      },
+      "CallGuard": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "enum": ["outside_calling_window", "daily_call_cap", "us_call_confirmation_required"]
+          },
+          "message": {
+            "type": "string"
+          },
+          "recipientLocalTime": {
+            "type": ["string", "null"]
+          },
+          "recipientTimeZone": {
+            "type": ["string", "null"]
+          },
+          "windowStart": {
+            "type": ["string", "null"]
+          },
+          "windowEnd": {
+            "type": ["string", "null"]
+          },
+          "retryAt": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "attestations": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["recipient_requested", "business_line"]
+            }
+          }
+        },
+        "required": [
+          "code",
+          "message",
+          "recipientLocalTime",
+          "recipientTimeZone",
+          "windowStart",
+          "windowEnd",
+          "retryAt",
+          "attestations"
+        ]
       },
       "CreatedCall": {
         "type": "object",
@@ -3881,6 +4028,92 @@
         },
         "required": ["provider", "to", "from", "clientState"]
       },
+      "CallRefusal": {
+        "type": "object",
+        "properties": {
+          "data": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "guard": {
+                    "$ref": "#/components/schemas/CallGuard"
+                  }
+                },
+                "required": ["guard"]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "error": {
+            "type": "object",
+            "properties": {
+              "code": {
+                "type": "string",
+                "enum": [
+                  "unauthenticated",
+                  "no_active_org",
+                  "forbidden",
+                  "origin_not_allowed",
+                  "invalid_phone",
+                  "emergency_not_supported",
+                  "duplicate_contact",
+                  "not_found",
+                  "invalid_signature",
+                  "invalid_payload",
+                  "validation_error",
+                  "payload_too_large",
+                  "internal_error",
+                  "quota_exceeded",
+                  "ai_unavailable",
+                  "ai_busy",
+                  "otto_not_connected",
+                  "otto_upgrade_required",
+                  "invalid_api_key",
+                  "send_blocked",
+                  "send_paused",
+                  "template_required",
+                  "duplicate_template",
+                  "consent_reason_required",
+                  "not_configured",
+                  "voice_not_configured",
+                  "call_blocked",
+                  "needs_review",
+                  "call_in_progress",
+                  "spend_blocked",
+                  "invalid_state",
+                  "outcome_exists",
+                  "number_not_owned",
+                  "provider_auth",
+                  "provider_unavailable",
+                  "number_not_synced",
+                  "credential_changed",
+                  "rate_limited",
+                  "quote_invalid",
+                  "connector_conflict",
+                  "rate_unavailable",
+                  "license_required",
+                  "license_invalid",
+                  "invalid_password",
+                  "sole_owner_with_members",
+                  "admin_two_factor_required",
+                  "reauth_required",
+                  "outside_calling_window",
+                  "daily_call_cap",
+                  "us_call_confirmation_required"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            },
+            "required": ["code", "message"]
+          }
+        },
+        "required": ["data", "error"]
+      },
       "CreateCall": {
         "type": "object",
         "properties": {
@@ -3896,6 +4129,10 @@
           },
           "reviewConfirmed": {
             "type": "boolean"
+          },
+          "attestation": {
+            "type": "string",
+            "enum": ["recipient_requested", "business_line"]
           },
           "idempotencyKey": {
             "type": "string",
@@ -8307,6 +8544,16 @@
               }
             }
           },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
           "502": {
             "description": "The phone provider could not be reached",
             "content": {
@@ -8629,6 +8876,68 @@
           },
           "422": {
             "description": "Not a WhatsApp template with its Meta name and language",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messaging/templates/sync": {
+      "post": {
+        "tags": ["messaging"],
+        "summary": "Read Meta's status for the WhatsApp templates now (owners and admins)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Templates, after the read",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/MessageTemplateSync"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only owners and admins can check templates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
             "content": {
               "application/json": {
                 "schema": {
@@ -9425,6 +9734,16 @@
                 }
               }
             }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -9643,7 +9962,7 @@
             }
           },
           "413": {
-            "description": "Larger than WhatsApp allows",
+            "description": "Larger than WhatsApp allows, or a body longer than its Content-Length",
             "content": {
               "application/json": {
                 "schema": {
@@ -9654,6 +9973,16 @@
           },
           "422": {
             "description": "Not a WhatsApp conversation, or a type WhatsApp cannot send",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many uploads (rate_limited), or too many unsent files in the workspace (quota_exceeded)",
             "content": {
               "application/json": {
                 "schema": {
@@ -9753,7 +10082,7 @@
       "get": {
         "tags": ["voice"],
         "summary": "Whether this workspace can place calls, and through which provider",
-        "description": "`provider` is the voice provider calls would use now (`none` when calling is not set up). `connected` says whether a connection (any provider) is stored, and `last4` holds the last four characters of its secret. Never cached.",
+        "description": "`provider` is the voice provider calls would use now (`none` when calling is not set up). `connected` says whether a connection (any provider) is stored, and `last4` holds the last four characters of its secret (null for a connection the edition manages). `paused` is true when a stored connection may not be used right now (`provider` is then `none`): calling is paused and nothing needs setting up. Never cached.",
         "security": [
           {
             "session": []
@@ -9805,7 +10134,7 @@
     "/api/v1/voice/connection": {
       "get": {
         "tags": ["voice"],
-        "summary": "The workspace's Telnyx connection, without its key (null when it uses another provider)",
+        "summary": "The workspace's Telnyx connection, without its key (null when it uses another provider; a connection the edition manages shows neither its key's last four nor its connection id)",
         "security": [
           {
             "session": []
@@ -9923,6 +10252,36 @@
           },
           "409": {
             "description": "The number can't be connected to this workspace, another provider is connected, or no active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The connection is not on the API key’s own Telnyx account, or Telnyx refused the key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Telnyx could not be reached to check the connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -10137,6 +10496,7 @@
       "put": {
         "tags": ["connectors"],
         "summary": "Connect Telnyx: save the API key, connection id, caller id and webhook public key",
+        "description": "The connection id must be a credential connection on the API key’s own Telnyx account: the server asks Telnyx with that key before saving.",
         "security": [
           {
             "session": []
@@ -10214,6 +10574,36 @@
           },
           "409": {
             "description": "Another provider is connected, the number belongs to another workspace, or no active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Telnyx: the connection is not on the API key’s own account, or Telnyx refused the key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Telnyx could not be reached to check the connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -10317,6 +10707,26 @@
           },
           "409": {
             "description": "Another provider is connected, the number belongs to another workspace, or no active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Telnyx: the connection is not on the API key’s own account, or Telnyx refused the key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "Telnyx could not be reached to check the connection",
             "content": {
               "application/json": {
                 "schema": {
@@ -10817,6 +11227,16 @@
           },
           "409": {
             "description": "No voice provider is set up, or no active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many requests",
             "content": {
               "application/json": {
                 "schema": {
@@ -11451,6 +11871,7 @@
       "get": {
         "tags": ["usage"],
         "summary": "The wallet, the latest provider balance snapshot and the merged spend decision",
+        "description": "`provider` is null when no balance has been read, and always for a connection the edition manages (its account is not the workspace's). `spend` merges the wallet's and the provider's decisions either way.",
         "security": [
           {
             "session": []
@@ -11503,6 +11924,7 @@
       "post": {
         "tags": ["usage"],
         "summary": "Poll the provider balance now (owners and admins)",
+        "description": "A connection the edition manages is not polled: its `provider` stays null.",
         "security": [
           {
             "session": []
@@ -12142,11 +12564,11 @@
             }
           },
           "422": {
-            "description": "Consent blocks the call, or the number is invalid",
+            "description": "Consent blocks the call, the number is invalid, or a call guard refused it (calling hours, the daily cap, a reason needed)",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Error"
+                  "$ref": "#/components/schemas/CallRefusal"
                 }
               }
             }

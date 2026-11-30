@@ -77,6 +77,7 @@ describe('disconnectConnectorOptions', () => {
     queryClient.setQueryData<Connectors>(connectorsKey, {
       providers: [],
       connection: SAVED as Connectors['connection'],
+      managed: false,
     });
     const onDisconnected = vi.fn();
     const observer = new MutationObserver(
@@ -120,6 +121,18 @@ describe('connector copy', () => {
     );
     expect(connectorErrorCopy(new Error('boom'))).toBe(
       'Something went wrong. Try again in a moment.',
+    );
+  });
+
+  it('explains a key or connection id Telnyx did not confirm, and an unanswered check', () => {
+    expect(connectorErrorCopy(new ApiError(422, 'raw', 'validation_error'))).toBe(
+      "This connection id isn't on the Telnyx account of this API key. Check both in the Telnyx portal.",
+    );
+    expect(connectorErrorCopy(new ApiError(422, 'raw', 'provider_auth'))).toBe(
+      'Telnyx did not accept this API key. Check it and try again.',
+    );
+    expect(connectorErrorCopy(new ApiError(502, 'raw', 'provider_unavailable'))).toBe(
+      'Telnyx could not be reached to check the connection. Try again in a minute.',
     );
   });
 

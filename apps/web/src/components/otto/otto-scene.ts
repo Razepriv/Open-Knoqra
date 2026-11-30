@@ -11,7 +11,6 @@ import {
   BufferAttribute,
   CapsuleGeometry,
   CatmullRomCurve3,
-  Clock,
   Color,
   DirectionalLight,
   DoubleSide,
@@ -28,6 +27,7 @@ import {
   Scene,
   SphereGeometry,
   SRGBColorSpace,
+  Timer,
   TorusGeometry,
   TubeGeometry,
   Vector2,
@@ -498,7 +498,8 @@ export function mountOtto(host: HTMLElement, opts: OttoSceneOptions): OttoScene 
     throw error;
   }
   host.appendChild(r.domElement);
-  const clock = new Clock();
+  // Timer, not Clock: three deprecated Clock in r183 and warns in the console for each one made.
+  const timer = new Timer();
   const st: MotionState = {
     yaw: 0,
     pitch: 0,
@@ -532,11 +533,10 @@ export function mountOtto(host: HTMLElement, opts: OttoSceneOptions): OttoScene 
   };
   const tick = () => {
     raf = requestAnimationFrame(tick);
-    if (!visible) {
-      clock.getDelta();
-      return;
-    }
-    render(Math.min(0.05, clock.getDelta()));
+    // Updated on hidden frames too, so the time spent off screen never lands in one big step.
+    timer.update();
+    if (!visible) return;
+    render(Math.min(0.05, timer.getDelta()));
   };
   const fitToHost = () => {
     const w = Math.max(1, host.clientWidth);

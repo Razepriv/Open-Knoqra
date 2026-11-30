@@ -31,6 +31,7 @@ import {
   resendSmsRegistrationCode,
   SmsRegistrationBody,
   type SmsRegistrationDetails,
+  smsRegistrationRefusal,
   submitSmsRegistration,
   verifySmsRegistrationCode,
 } from '../messaging/sms-registration';
@@ -145,7 +146,7 @@ const refreshRoute = createRoute({
   tags: ['messaging'],
   summary: 'Check SMS and WhatsApp status with the phone provider now (sync, registration)',
   security,
-  responses: managerResponses,
+  responses: { ...managerResponses, 429: errorResponse('Too many requests') },
 });
 
 const REGISTRATION_DETAIL: Record<SmsRegistrationState, string> = {
@@ -166,9 +167,11 @@ interface Facts {
   senders: Map<MessagingChannel, typeof channelConnection.$inferSelect>;
   displayNames: Map<string, string | null>;
   registration: SmsRegistrationRow | undefined;
+  /** Why an edition refuses this workspace US texting registration, or null. */
+  smsRefusal: string | null;
 }
 
-async function loadFacts(tx: Tx): Promise<Facts> {
+async function loadFacts(tx: Tx, env: Env): Promise<Facts> {
   const [credential] = await tx
     .select({ id: providerCredential.id })
     .from(providerCredential)
@@ -184,6 +187,7 @@ async function loadFacts(tx: Tx): Promise<Facts> {
     senders: new Map(senders.map((s) => [s.channel, s] as const)),
     displayNames: new Map(numbers.map((n) => [n.e164, n.displayName] as const)),
     registration,
+    smsRefusal: await smsRegistrationRefusal(tx, env),
   };
 }
 
@@ -231,6 +235,8 @@ export function channelStatus(
       channel === 'whatsapp'
         ? 'Meta did not approve this WhatsApp number. Check your WhatsApp Business account.'
         : 'The US texting registration was not approved.';
+  } else if (channel === 'sms' && facts.smsRefusal !== null) {
+    detail = `${facts.smsRefusal} Replies still arrive.`;
   } else {
     detail =
       channel === 'whatsapp'
@@ -247,7 +253,9 @@ export function channelStatus(
         ? 'no_connection'
         : state === 'live' || (channel === 'sms' && regInFlight)
           ? 'done'
-          : 'ok';
+          : channel === 'sms' && facts.smsRefusal !== null
+            ? 'not_live'
+            : 'ok';
   const registrationJson = registration
     ? {
         state: registration.state,
@@ -272,7 +280,7 @@ export function channelStatus(
 
 async function channelsOf(c: { env: Env; var: AppEnv['Variables'] }) {
   const { db, tenant } = c.var;
-  const facts = await withTenant(db, tenant.orgId, loadFacts);
+  const facts = await withTenant(db, tenant.orgId, (tx) => loadFacts(tx, c.env));
   return {
     sms: channelStatus('sms', facts, c.env, tenant.role),
     whatsapp: channelStatus('whatsapp', facts, c.env, tenant.role),

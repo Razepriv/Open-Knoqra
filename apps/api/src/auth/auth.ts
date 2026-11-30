@@ -1,22 +1,42 @@
 import { expo } from '@better-auth/expo';
 import type { Database } from '@knoqra/db';
 import * as schema from '@knoqra/db/schema';
-import { betterAuth } from 'better-auth';
+import { type BetterAuthPlugin, betterAuth, type GenericEndpointContext } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
-import { APIError, createAuthMiddleware } from 'better-auth/api';
+import { APIError, createAuthMiddleware, getSessionFromCtx } from 'better-auth/api';
 import { organization, twoFactor } from 'better-auth/plugins';
 import {
-  announceNewsletterChange,
+  holdNewsletterOptIn,
   saveNewsletterChoice,
   saveTermsAcceptance,
 } from '../email/newsletter';
-import { passwordResetEmail } from '../email/templates';
-import { emailContext, sendWelcomeEmail, welcomeFacts } from '../email/welcome';
+import { confirmEmailEmail, passwordResetEmail } from '../email/templates';
+import { emailContext } from '../email/welcome';
 import type { Env } from '../env';
-import { type EmailSender, emailSenderFor } from '../lib/email';
+import { type EmailSender, emailSenderFor, reachesInbox } from '../lib/email';
 import { logger } from '../lib/logger';
-import { safeText } from '../lib/schemas';
-import { ensurePersonalWorkspace, firstMembershipOrgId, initialOrganizationId } from './workspace';
+import {
+  AUTH_BASE_PATH,
+  AUTH_MAIL_PATHS,
+  LIMITED_MESSAGE,
+  RETRY_AFTER_SECONDS,
+  recipientAllowed,
+  TWO_FACTOR_LOCK_SECONDS,
+} from '../lib/rate-limit';
+import { closeSessionSockets, closeUserSockets } from '../lib/realtime';
+import { DisplayName } from '../lib/schemas';
+import { AUTH_LOGGER } from './auth-logger';
+import {
+  afterEmailConfirmed,
+  CONFIRM_LINK_HOURS,
+  confirmationPageLink,
+  confirmEmailByReset,
+  holdWelcomeEmail,
+  isNewAccount,
+} from './email-confirmed';
+import { resetPageLink } from './reset-link';
+import { SESSION_EXPIRES_IN_SECONDS } from './session-lifetime';
+import { ensurePersonalWorkspace, initialOrganizationId, membershipOrgIds } from './workspace';
 
 /**
  * Organization-plugin endpoints that stay reachable: the Desk reads and switches the user's own
@@ -89,13 +109,83 @@ export const BLOCKED_AUTH_PATHS: readonly string[] = [
   ...BLOCKED_USER_PATHS,
 ];
 
-/** Same rule as `PATCH /api/v1/me`. */
-const DisplayName = safeText({ min: 1, max: 120 });
+/**
+ * Better Auth paths that create a session only once a second factor was checked in the same
+ * request: the sign-in step after the password, and the first code that turns two-factor on.
+ */
+const TWO_FACTOR_VERIFY_PATHS: readonly string[] = [
+  '/two-factor/verify-totp',
+  '/two-factor/verify-backup-code',
+  '/two-factor/verify-otp',
+];
+
+/**
+ * Better Auth paths that can turn two-factor on for the signed-in user: the setup itself, and the
+ * first code, which finishes it. Each waits for a confirmed email address (hooks.before).
+ */
+const TWO_FACTOR_SETUP_PATHS: readonly string[] = [
+  '/two-factor/enable',
+  ...TWO_FACTOR_VERIFY_PATHS,
+];
+
+/**
+ * True when a request on `path` from this signed-in user would turn two-factor on without a
+ * confirmed address. Enabling always would. A verify path would only finish a setup, which Better
+ * Auth does for a session whose user has two-factor off: such a setup may have begun before setup
+ * waited for a confirmed address. With two-factor already on, a verify path only checks a code.
+ * The sign-in code step has no session yet and is never refused here.
+ */
+function twoFactorSetupNeedsConfirmedEmail(
+  path: string | undefined,
+  user: { emailVerified: boolean; twoFactorEnabled?: boolean | null } | null | undefined,
+): boolean {
+  if (!path || !TWO_FACTOR_SETUP_PATHS.includes(path) || !user || user.emailVerified) return false;
+  return path === '/two-factor/enable' || user.twoFactorEnabled !== true;
+}
+
+/**
+ * When a session being created passed two-factor: now on a verify path, otherwise null. Null also
+ * replaces the value Better Auth copies from the old session when it swaps one (turning two-factor
+ * off, for example), so a session never carries another sign-in's second factor.
+ */
+export function twoFactorVerifiedAtFor(path: string | undefined, now = new Date()): Date | null {
+  return path !== undefined && TWO_FACTOR_VERIFY_PATHS.includes(path) ? now : null;
+}
+
+/**
+ * Marks a password sign-in that Better Auth let through on a device trusted after an earlier code
+ * ("Trust this device for 30 days"). The two-factor plugin's hook runs first: while a code is
+ * still due it deletes the new session and clears `newSession`, so a session still here for an
+ * account with two-factor on was signed in on a trusted device. Listed after `twoFactor()`, since
+ * plugin hooks run in plugin order.
+ */
+export function trustedDeviceSignIns(): BetterAuthPlugin {
+  return {
+    id: 'knoqra-trusted-device-sign-in',
+    hooks: {
+      after: [
+        {
+          matcher: (context) => context.path === '/sign-in/email',
+          handler: createAuthMiddleware(async (ctx) => {
+            const signedIn = ctx.context.newSession;
+            if (!signedIn) return;
+            const { twoFactorEnabled } = signedIn.user as { twoFactorEnabled?: boolean | null };
+            if (twoFactorEnabled !== true) return;
+            await ctx.context.internalAdapter.updateSession(signedIn.session.token, {
+              twoFactorVerifiedAt: new Date(),
+            });
+          }),
+        },
+      ],
+    },
+  };
+}
 
 /**
  * Validates a display name Better Auth is about to write, so its endpoints follow the API's text
- * rules: a NUL byte would otherwise reach Postgres (a 500) and a long name would break the `Me`
- * contract. Answers 400 and returns the trimmed name.
+ * rules (the same `DisplayName` as `PATCH /api/v1/me`): a NUL byte would otherwise reach Postgres
+ * (a 500), a long name would break the `Me` contract and a line break would start a line of its
+ * own in an email. Answers 400 and returns the trimmed name.
  */
 function checkedDisplayName(name: unknown): string {
   const parsed = DisplayName.safeParse(name);
@@ -105,6 +195,29 @@ function checkedDisplayName(name: unknown): string {
     });
   }
   return parsed.data;
+}
+
+/**
+ * Error code of a sign-up that lacks the explicit consent tick for the terms and the privacy
+ * policy. The Desk maps it to its own copy (apps/web/src/lib/auth-errors.ts).
+ */
+export const TERMS_NOT_ACCEPTED = 'TERMS_NOT_ACCEPTED';
+
+/**
+ * The per-recipient mail limit (lib/rate-limit.ts) of a route that emails the address in its body.
+ * Throws a 429, which `authLimitedShape` turns into the `rate_limited` envelope every limit answers
+ * with. A body without a string `email` is left to Better Auth's own validation, which refuses it.
+ */
+async function limitRecipient(env: Env, path: string, body: unknown): Promise<void> {
+  if (!AUTH_MAIL_PATHS.includes(path)) return;
+  const email = (body as { email?: unknown } | undefined)?.email;
+  if (typeof email !== 'string') return;
+  if (await recipientAllowed(env, email, `${AUTH_BASE_PATH}${path}`)) return;
+  throw new APIError(
+    'TOO_MANY_REQUESTS',
+    { code: 'RATE_LIMITED', message: LIMITED_MESSAGE },
+    { 'Retry-After': RETRY_AFTER_SECONDS },
+  );
 }
 
 /** Shared with the drift test so production routes stay covered by BLOCKED_ORGANIZATION_PATHS. */
@@ -143,6 +256,69 @@ export function trustedOriginsFor(env: Pick<Env, 'BETTER_AUTH_URL' | 'APP_ENV'>)
 }
 
 /**
+ * True when `target` leads to the Desk: a path, or an absolute URL on the origin of `authBaseUrl`
+ * (Better Auth's base URL, which is the Desk's). It is resolved exactly as Better Auth builds its
+ * redirect (`new URL(target, baseURL)`), so a value that only looks like a Desk path, such as
+ * `//host` or `/\host`, resolves to its real origin and fails.
+ */
+export function isDeskRedirect(target: string, authBaseUrl: string): boolean {
+  try {
+    const desk = new URL(authBaseUrl);
+    const resolved = new URL(target, desk);
+    return (
+      (resolved.protocol === 'https:' || resolved.protocol === 'http:') &&
+      resolved.origin === desk.origin
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where Better Auth reads the page a password reset link opens: the reset request's `redirectTo`,
+ * then the `callbackURL` of its own link (`/reset-password/<token>`), which answers with a redirect
+ * to that page with the live reset token appended. The email no longer carries that link
+ * (resetPageLink), but links emailed before still reach it until they expire, and anyone can call
+ * it with a token they hold.
+ */
+const RESET_REDIRECTS: Record<string, { field: 'redirectTo' | 'callbackURL'; code: string }> = {
+  '/request-password-reset': { field: 'redirectTo', code: 'INVALID_REDIRECT_URL' },
+  '/reset-password/:token': { field: 'callbackURL', code: 'INVALID_CALLBACK_URL' },
+};
+
+/**
+ * A reset token may only reach the Desk's reset page. Better Auth checks these targets against the
+ * trusted origins, but that list holds the whole `knoqra://` scheme for the mobile app's Origin
+ * header, and any installed app can claim a custom scheme. The mobile app sends the Desk's page
+ * too (`EXPO_PUBLIC_WEB_URL`), so nothing needs the scheme here. Answers 403 with Better Auth's own
+ * code; an absent or empty target passes (Better Auth then redirects to its own error page).
+ */
+function assertResetRedirect(ctx: {
+  path?: string;
+  body?: unknown;
+  query?: unknown;
+  context: { baseURL: string };
+}): void {
+  const rule = ctx.path ? RESET_REDIRECTS[ctx.path] : undefined;
+  if (!rule) return;
+  const source = (rule.field === 'redirectTo' ? ctx.body : ctx.query) as
+    | Record<string, unknown>
+    | undefined;
+  const value = source?.[rule.field];
+  const targets = Array.isArray(value) ? value : [value];
+  for (const target of targets) {
+    // Not a string: Better Auth's own body and query validation answers 400.
+    if (typeof target !== 'string' || target === '') continue;
+    if (!isDeskRedirect(target, ctx.context.baseURL)) {
+      throw new APIError('FORBIDDEN', {
+        code: rule.code,
+        message: rule.field === 'redirectTo' ? 'Invalid redirectURL' : 'Invalid callbackURL',
+      });
+    }
+  }
+}
+
+/**
  * The `@better-auth/expo` plugin trusts `exp://` by itself when `process.env.NODE_ENV` is
  * `development`, bypassing `trustedOriginsFor`. That is only acceptable on a local base URL in a
  * non-deployed environment: staging and production, or any non-local `BETTER_AUTH_URL` (a bare
@@ -163,6 +339,62 @@ export function assertSafeAuthConfig(
   }
 }
 
+/**
+ * Better Auth paths that end every session of the user at once, and start none: their sockets are
+ * closed for the whole user (`closeUserSockets`). Better Auth runs the session delete hook only for
+ * the first 100 rows it reads, and expired rows are never removed, so a hook per row could miss a
+ * live session. A password change that signs the other sessions out is not here: it creates a new
+ * session in the same request, which a user-wide close could catch.
+ */
+const USER_WIDE_END_PATHS: readonly string[] = ['/reset-password', '/revoke-sessions'];
+
+/** Requests on a `USER_WIDE_END_PATHS` path whose user-wide close already ran. */
+const userWideEnded = new WeakSet<object>();
+
+/** The workspaces a user's sessions could have opened sockets in: their own, plus `active`. */
+async function socketWorkspaces(db: Database, userId: string, active: unknown): Promise<string[]> {
+  const orgIds = typeof active === 'string' ? [active] : [];
+  try {
+    orgIds.push(...(await membershipOrgIds(db, userId)));
+  } catch (error) {
+    logger.error('auth.session_sockets_lookup_failed', {
+      userId,
+      error: error instanceof Error ? error : 'unknown',
+    });
+  }
+  return orgIds;
+}
+
+/**
+ * Closes the realtime sockets of a session that has just ended, in every workspace it could have
+ * opened one in, and has those workspaces refuse it from now on. On a path that ends all of the
+ * user's sessions, the first deleted row closes every session of the user instead. Skips a session
+ * that cannot have sockets: one created in this same request (the first step of a two-factor
+ * sign-in deletes the session it just made, before any client held it) and one already expired
+ * (the realtime object neither sends to nor accepts it). Never throws, so ending a session never
+ * fails because of it.
+ */
+async function endSessionSockets(
+  env: Env,
+  db: Database,
+  ended: { id: string; userId: string; expiresAt: Date; activeOrganizationId?: unknown },
+  context: GenericEndpointContext | null,
+): Promise<void> {
+  if (context?.context.newSession?.session.id === ended.id) return;
+  if (context && USER_WIDE_END_PATHS.includes(context.path ?? '')) {
+    if (userWideEnded.has(context)) return;
+    userWideEnded.add(context);
+    // Better Auth deleted every session row of the user before running this hook.
+    const orgIds = await socketWorkspaces(db, ended.userId, ended.activeOrganizationId);
+    await closeUserSockets(env, orgIds, ended.userId, Date.now());
+    return;
+  }
+  const expiresAt = new Date(ended.expiresAt).getTime();
+  if (!(expiresAt > Date.now())) return;
+  const orgIds = await socketWorkspaces(db, ended.userId, ended.activeOrganizationId);
+  await closeSessionSockets(env, orgIds, ended.id, expiresAt);
+}
+
 export interface AuthDeps {
   email?: EmailSender;
   /**
@@ -180,6 +412,11 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
   assertSafeAuthConfig(env, globalThis.process?.env?.NODE_ENV);
   const email = deps.email ?? emailSenderFor(env);
   const deployed = env.APP_ENV === 'production' || env.APP_ENV === 'staging';
+  const background = deps.waitUntil ?? ((promise: Promise<unknown>) => void promise);
+  // Where mail does not reach inboxes (local development, or a self-hosted deployment without
+  // Resend) nobody could open a confirmation link, nor a reset link that would take an address
+  // back, so two-factor does not wait for a confirmed address there.
+  const confirmationsDeliverable = reachesInbox(email);
   return betterAuth({
     appName: 'KNOQRA',
     basePath: '/api/auth',
@@ -206,85 +443,206 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
       minPasswordLength: 12,
       // A reset usually follows a lost or stolen password: sign out every other session with it.
       revokeSessionsOnPasswordReset: true,
-      sendResetPassword: async ({ user, url }) => {
+      // The email links to the Desk's reset page with the token in the fragment (resetPageLink),
+      // never to Better Auth's GET link, which carries it in a request URL.
+      sendResetPassword: async ({ user, token }) => {
+        const url = resetPageLink(env.BETTER_AUTH_URL, token);
         const message = passwordResetEmail(emailContext(env), { email: user.email, url });
         await email.send({ to: user.email, ...message });
+      },
+      // The reset link only reached the address's inbox, so a finished reset proves the address.
+      // With revokeSessionsOnPasswordReset this hands an account someone else created on the
+      // address to its owner, who can then turn on two-factor. A newsletter opt-in still waiting
+      // for the address is dropped, not passed on (confirmEmailByReset).
+      onPasswordReset: async ({ user }) => {
+        if (user.emailVerified) return;
+        try {
+          await confirmEmailByReset(db, user.id);
+        } catch (error) {
+          logger.error('auth.reset_confirm_failed', {
+            userId: user.id,
+            error: error instanceof Error ? error.message : 'unknown',
+          });
+        }
+      },
+    },
+    // Sign-up mails a link to confirm the address but does not wait for it: the Desk and the app
+    // work at once. That first email carries fixed words only; the welcome email (with the name
+    // and workspace name the person typed) and the mailing list wait for the address to be
+    // confirmed. Two-factor waits for it too (hooks.before), so whoever signed up with someone
+    // else's address cannot lock the owner out of the reset that takes it back. The link opens a
+    // Desk page that confirms only when its button is pressed (confirmationPageLink).
+    emailVerification: {
+      sendOnSignUp: true,
+      autoSignInAfterVerification: false,
+      expiresIn: CONFIRM_LINK_HOURS * 60 * 60,
+      sendVerificationEmail: async ({ user, token }) => {
+        const message = confirmEmailEmail(emailContext(env), {
+          email: user.email,
+          url: confirmationPageLink(env.BETTER_AUTH_URL, token),
+          hours: CONFIRM_LINK_HOURS,
+          newAccount: isNewAccount(user.createdAt),
+        });
+        await email.send({ to: user.email, ...message });
+      },
+      afterEmailVerification: async (user) => {
+        await afterEmailConfirmed(env, db, email, user, background);
       },
     },
     plugins: [
       // M0: one personal workspace per user, created server-side by the hooks below (direct
       // Drizzle inserts, which this option does not gate). Users cannot create more.
       organization({ ...ORGANIZATION_OPTIONS }),
-      twoFactor({ issuer: 'KNOQRA' }),
+      // Ten wrong codes in a row lock the account's codes for TWO_FACTOR_LOCK_SECONDS. The same
+      // constant sets the wait in the 429 the API answers then (authLimitedShape).
+      twoFactor({
+        issuer: 'KNOQRA',
+        accountLockout: { durationSeconds: TWO_FACTOR_LOCK_SECONDS },
+      }),
+      trustedDeviceSignIns(),
       // Mobile sign-in: lets the Expo client send its app origin. Adds no organization paths.
       expo(),
     ],
+    session: {
+      // Better Auth's default lifetime, stated so the realtime object can rely on it.
+      expiresIn: SESSION_EXPIRES_IN_SECONDS,
+      additionalFields: {
+        // When this session's sign-in passed two-factor, or null (packages/db/src/schema/auth.ts).
+        // Set only by the server, never from a request body, for routes that need such a sign-in.
+        twoFactorVerifiedAt: { type: 'date', required: false, input: false },
+      },
+    },
     // The hooks query `db` directly. That is safe only while the Drizzle adapter runs without
     // real transactions (its default): with `transaction: true`, a hook running inside Better
     // Auth's transaction would wait forever for the request's single pooled connection.
     databaseHooks: {
       user: {
+        // Better Auth takes an optional profile image (any string, no length bound) at sign-up.
+        // KNOQRA never shows one, so it is never stored: a sign-up cannot park data in it.
         create: {
-          before: async (user) => ({ data: { ...user, name: checkedDisplayName(user.name) } }),
+          before: async (user) => ({
+            data: { ...user, name: checkedDisplayName(user.name), image: null },
+          }),
           after: async (user) => {
             await ensurePersonalWorkspace(db, user);
+            // The welcome waits for the address to be confirmed (afterEmailConfirmed).
+            try {
+              await holdWelcomeEmail(db, user.id, user.createdAt);
+            } catch (error) {
+              // The account exists: a lost welcome email must not turn sign-up into an error.
+              logger.error('auth.welcome_hold_failed', {
+                userId: user.id,
+                error: error instanceof Error ? error : 'unknown',
+              });
+            }
           },
         },
         update: {
-          // Only a write that sets the name is checked; other user updates pass through.
-          before: async (user) =>
-            user.name === undefined
-              ? { data: user }
-              : { data: { ...user, name: checkedDisplayName(user.name) } },
+          // Better Auth merges what this returns over the update, so an image is overwritten with
+          // null rather than left out. Only a write that sets the name is checked; other user
+          // updates pass through.
+          before: async (user) => {
+            const data = user.image === undefined ? user : { ...user, image: null };
+            return data.name === undefined
+              ? { data }
+              : { data: { ...data, name: checkedDisplayName(data.name) } };
+          },
         },
       },
       session: {
         create: {
           // Also repairs a user left without any membership: the next sign-in recreates the
           // personal workspace instead of failing every request with no_active_org.
-          before: async (newSession) => {
+          before: async (newSession, ctx) => {
             const activeOrganizationId = await initialOrganizationId(db, newSession.userId);
-            return { data: { ...newSession, activeOrganizationId } };
+            const twoFactorVerifiedAt = twoFactorVerifiedAtFor(ctx?.path);
+            return { data: { ...newSession, activeOrganizationId, twoFactorVerifiedAt } };
+          },
+        },
+        // Every way Better Auth ends a session deletes its row through this hook: sign-out,
+        // revoke-session, revoke-sessions, revoke-other-sessions, a password reset or change that
+        // signs sessions out, and an expired session found at a session check. Its realtime
+        // sockets close at once, so a revoked session stops hearing the workspace's live events.
+        delete: {
+          after: async (ended, context) => {
+            await endSessionSockets(env, db, ended, context);
           },
         },
       },
     },
     hooks: {
-      // After a successful sign-up: record the newsletter choice from the form (an extra body
-      // field Better Auth ignores) and send the welcome email. The database reads happen now,
-      // before the response closes the request's connection; the mail goes out in the background.
+      // Two-factor needs a confirmed address. Otherwise whoever signed up with someone else's
+      // address could turn it on, and the owner's password reset would still end at a code only
+      // the other person has. That covers the first code too, which finishes a setup begun
+      // earlier (twoFactorSetupNeedsConfirmedEmail). The Desk mails a fresh link when it gets
+      // this answer to turning two-factor on.
+      //
+      // Sign-up needs the explicit consent tick for the terms and the privacy policy (India's DPDP
+      // Act). The Desk's form and the mobile app (from build 3; build 5 is the live store version)
+      // send it as an extra body field Better Auth ignores. Without it nothing is created. The
+      // message must not contain the word "name": the Desk puts such a 400 on the name field.
+      // A password reset link may only open the Desk (assertResetRedirect).
+      // Then a reset, a sign-up or a fresh confirmation link takes one from the count of the
+      // address it would email.
+      before: createAuthMiddleware(async (ctx) => {
+        assertResetRedirect(ctx);
+        if (confirmationsDeliverable && TWO_FACTOR_SETUP_PATHS.includes(ctx.path)) {
+          const current = await getSessionFromCtx(ctx);
+          const signedInUser = current?.user as
+            | { emailVerified: boolean; twoFactorEnabled?: boolean | null }
+            | undefined;
+          if (twoFactorSetupNeedsConfirmedEmail(ctx.path, signedInUser)) {
+            throw new APIError('FORBIDDEN', {
+              code: 'EMAIL_NOT_VERIFIED',
+              message: 'Confirm your email address before you turn on two-factor sign-in',
+            });
+          }
+        }
+        if (ctx.path === '/sign-up/email') {
+          const fields = ctx.body as { acceptTerms?: unknown } | undefined;
+          if (fields?.acceptTerms !== true) {
+            throw new APIError('BAD_REQUEST', {
+              code: TERMS_NOT_ACCEPTED,
+              message: 'Accept the terms and the privacy policy to create an account',
+            });
+          }
+        }
+        await limitRecipient(env, ctx.path, ctx.body);
+      }),
+      // After a successful sign-up: record the terms consent and the newsletter choice from the
+      // form (extra body fields Better Auth ignores). Nothing goes to the mailing list and no
+      // welcome email is sent yet: the opt-in is held back and both wait for the address to be
+      // confirmed (afterEmailConfirmed).
       after: createAuthMiddleware(async (ctx) => {
         if (ctx.path !== '/sign-up/email') return;
         const created = ctx.context.newSession;
         if (!created) return;
         const { user } = created;
         const fields = ctx.body as { newsletter?: unknown; acceptTerms?: unknown } | undefined;
-        const newsletter = fields?.newsletter === true;
-        const background = deps.waitUntil ?? ((promise: Promise<unknown>) => void promise);
-        try {
-          // Consent record for the terms and privacy policy. Recorded when the form sends it; not
-          // required yet, because mobile builds before 1.0.0 (3) don't send it.
-          if (fields?.acceptTerms === true) await saveTermsAcceptance(db, user.id);
-          if (newsletter) {
-            await saveNewsletterChoice(db, user.id, true);
-            background(
-              announceNewsletterChange(env, {
-                userId: user.id,
-                email: user.email,
-                name: user.name,
-                subscribed: true,
-                source: 'sign-up',
-              }),
-            );
+        // Consent record for the terms and privacy policy: when, and which version. The before hook
+        // refused every sign-up without the tick. Logged on its own, so a failure here reads as
+        // what it is: an account whose consent record must be repaired.
+        if (fields?.acceptTerms === true) {
+          try {
+            await saveTermsAcceptance(db, user.id);
+          } catch (error) {
+            // The Error itself, so the logger redacts the query values in its message.
+            logger.error('auth.terms_record_failed', {
+              userId: user.id,
+              error: error instanceof Error ? error : 'unknown',
+            });
           }
-          const organizationId = await firstMembershipOrgId(db, user.id);
-          if (!organizationId) return;
-          const facts = await welcomeFacts(env, db, organizationId);
-          background(sendWelcomeEmail(env, email, user, facts, newsletter));
+        }
+        if (fields?.newsletter !== true) return;
+        try {
+          const at = new Date();
+          await saveNewsletterChoice(db, user.id, true, at);
+          await holdNewsletterOptIn(db, user.id, at);
         } catch (error) {
-          // Sign-up already succeeded: a missing welcome email must not turn it into an error.
-          logger.error('email.welcome_prepare_failed', {
-            error: error instanceof Error ? error.message : 'unknown',
+          // Sign-up already succeeded: a lost opt-in must not turn it into an error.
+          logger.error('auth.newsletter_record_failed', {
+            userId: user.id,
+            error: error instanceof Error ? error : 'unknown',
           });
         }
       }),
@@ -299,6 +657,13 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
       ipAddress: { ipAddressHeaders: ['cf-connecting-ip'] },
       ...(deps.waitUntil ? { backgroundTasks: { handler: deps.waitUntil } } : {}),
     },
+    // Better Auth's own lines go through lib/logger.ts, redacted like every other line: its console
+    // logger would print a failed query's bound values (emails, names, session tokens).
+    logger: AUTH_LOGGER,
+    // An unexpected error leaves auth.handler and reaches the API's error handler, which logs it
+    // redacted and answers 500 internal_error. Without this, Better Auth and its router print the
+    // raw error to the console. APIErrors (400, 401, 422 and the like) still become responses.
+    onAPIError: { throw: true },
     telemetry: { enabled: false },
   });
 }

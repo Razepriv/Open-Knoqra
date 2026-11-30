@@ -62,6 +62,27 @@ describe('handleScheduled', () => {
     expect((await readRun(second.name))?.lastStatus).toBe('ok');
   });
 
+  it('hands each job the time the invocation was scheduled for, not when the job starts', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const scheduledTime = Date.UTC(2026, 10, 24, 10, 0, 0);
+    const seen: unknown[] = [];
+    // The first job takes a while: the second still gets the invocation's scheduled time.
+    const slow = job('slow', async (_env, _ctx, scheduledAt) => {
+      seen.push(scheduledAt);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    const next = job('next', async (_env, _ctx, scheduledAt) => {
+      seen.push(scheduledAt);
+    });
+    await handleScheduled(
+      { cron: EVERY_FIVE, scheduledTime, noRetry() {} } as ScheduledController,
+      env,
+      ctx,
+      [slow, next],
+    );
+    expect(seen).toEqual([new Date(scheduledTime), new Date(scheduledTime)]);
+  });
+
   it('records a successful run as ok with its duration', async () => {
     vi.spyOn(console, 'log').mockImplementation(() => undefined);
     const run = vi.fn(async () => undefined);
@@ -146,6 +167,10 @@ describe('CRON_JOBS', () => {
       ['ledger-reconcile', '15 3 * * *'],
       ['message-dispatch-sweep', '*/5 * * * *'],
       ['messaging-status', '*/30 * * * *'],
+      ['whatsapp-template-sync', '*/5 * * * *'],
+      ['media-draft-sweep', '*/30 * * * *'],
+      ['message-hold-sweep', '*/30 * * * *'],
+      ['raw-event-purge', '15 3 * * *'],
     ]);
   });
 });

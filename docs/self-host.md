@@ -44,6 +44,7 @@ It asks seven groups of questions. Nothing you paste is shown on screen. Answers
    - On Neon: your project → Connect, pick the owner role (usually `neondb_owner`), turn off **Connection pooling**, and copy the string. If you paste a pooled (`-pooler.`) address, setup switches it to the direct one.
    - Setup can test the connection.
    - This login is used only to create the app's own restricted login, `knoqra_app`, and to run migrations. The app itself never connects as the owner.
+   - Use a login that is a superuser or has `BYPASSRLS` (check with `select rolsuper, rolbypassrls from pg_roles where rolname = current_user;`). A few database functions it owns read across workspaces: the check that an inbound SMS or WhatsApp message on the shared Telnyx URL still belongs to the workspace its number is routed to, and the hand-over of a number's route to its new owner. With a login that has only `CREATEROLE`, everything else works, but that check is off: the API logs `messaging.route_check_unavailable` once, and inbound messages route as they did without it.
 3. **Address.**
    - A domain: the Desk is at `https://app.example.com` and the API at `https://api.example.com`.
    - A workers.dev address: the Desk is at `https://knoqra-web.<your-subdomain>.workers.dev` and the API at `https://knoqra-api.<your-subdomain>.workers.dev`. Setup looks up your subdomain.
@@ -97,7 +98,7 @@ Hyperdrive caching stays off because cached reads would ignore each workspace's 
    - **SMS:** press Enable and fill in your business details. KNOQRA registers your number for US business texting (10DLC) with your own Telnyx account: brand, campaign and number. Telnyx bills the registration fees. Sending switches on when carriers approve it, usually within 1 to 3 business days.
    - **WhatsApp:** connect a WhatsApp Business number in the Telnyx portal, then press Enable and Check again. KNOQRA finds the number and shows it as live once Meta approves it.
 
-WhatsApp files are stored in the R2 bucket `knoqra-media`. To create it by hand: `wrangler r2 bucket create knoqra-media`. Without the bucket, uploads answer 503 and inbound files show as unavailable. Outbound files are fetched by Telnyx from your API address, so `API_PUBLIC_ORIGIN` (set by `pnpm knoqra deploy`) must be your public `https://` API address.
+WhatsApp files are stored in the R2 bucket `knoqra-media`. To create it by hand: `wrangler r2 bucket create knoqra-media`. Without the bucket, uploads answer 503 and inbound files show as unavailable. Outbound files are fetched by Telnyx from your API address, so `API_PUBLIC_ORIGIN` (set by `pnpm knoqra deploy`) must be your public `https://` API address. A workspace can hold at most 50 files that were uploaded but not yet sent (500 MB in all), and the `media-draft-sweep` cron job deletes unsent files from the bucket after 24 hours.
 
 Telnyx webhooks go to `https://api.example.com/webhooks/telnyx` (your API address). The Desk shows the exact webhook URLs for each connection, including Plivo's answer URL.
 
@@ -156,7 +157,7 @@ The generated API config always sets `KNOQRA_EDITION` to `selfhost`, `PROVIDER` 
 | `KNOQRA_DOMAIN` or `KNOQRA_WORKERS_SUBDOMAIN` | The domain, or the account's workers.dev subdomain. |
 | `CONNECTORS` | `telnyx`, `plivo` or `telnyx,plivo`. |
 | `TELNYX_PUBLIC_KEY` | Optional. The Telnyx webhook public key. |
-| `RESEND_API_KEY`, `EMAIL_FROM` | Optional. Password-reset and welcome mail (branded HTML with a plain-text version; templates in `apps/api/src/email`). |
+| `RESEND_API_KEY`, `EMAIL_FROM` | Optional. Password-reset, email-confirmation and welcome mail (branded HTML with a plain-text version; templates in `apps/api/src/email`). With them set, two-factor sign-in can only be turned on once the account's email address is confirmed (the link in the confirmation email opens the Desk's `/confirm-email` page, whose button confirms it), and the Desk asks anyone whose address is not confirmed to confirm it, with a button that mails a fresh link. |
 | `EMAIL_REPLY_TO` | Optional. Where replies to your mail go, for example your support inbox. |
 | `EMAIL_POSTAL_ADDRESS` | Optional. Your postal address, one line, shown in every email footer. Required by law in marketing mail. |
 | `BLOG_FEED_URL` | Optional. An RSS 2.0 feed whose three newest posts appear in the welcome email. |

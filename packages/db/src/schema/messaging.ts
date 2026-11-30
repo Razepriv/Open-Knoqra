@@ -28,7 +28,12 @@ export const MESSAGE_PROVIDERS = ['fake', 'telnyx'] as const;
 export type MessageProvider = (typeof MESSAGE_PROVIDERS)[number];
 export const MESSAGE_DIRECTIONS = ['inbound', 'outbound'] as const;
 export type MessageDirection = (typeof MESSAGE_DIRECTIONS)[number];
-export const APPROVAL_STATUSES = ['pending', 'approved', 'rejected'] as const;
+/**
+ * Where a template stands. SMS templates are always `approved`. A live WhatsApp template follows
+ * Meta's status, read by the template sync: `paused` and `disabled` are Meta's quality holds (a
+ * paused template comes back on its own; a disabled one does not), and neither can be sent.
+ */
+export const APPROVAL_STATUSES = ['pending', 'approved', 'rejected', 'paused', 'disabled'] as const;
 export type ApprovalStatus = (typeof APPROVAL_STATUSES)[number];
 
 const inList = (values: readonly string[]) => sql.raw(values.map((v) => `'${v}'`).join(', '));
@@ -59,6 +64,11 @@ export const channelConnection = pgTable(
       .default('not_started'),
     createdAt: createdAt(),
     updatedAt: updatedAt(),
+    /**
+     * When the WhatsApp template sync last read this sender's account's templates in full. A new
+     * sender starts unset, so its templates are read on the next run.
+     */
+    templatesSyncedAt: timestamp('templates_synced_at', { withTimezone: true }),
   },
   (table) => [
     unique('channel_connection_organization_id_channel_unique').on(
@@ -181,11 +191,36 @@ export const messageTemplate = pgTable(
     whatsappTemplateName: text('whatsapp_template_name'),
     /** The Meta template's language code, such as `en` or `en_US`. */
     whatsappLanguage: text('whatsapp_language'),
+    /**
+     * The provider's id for the WhatsApp template (Telnyx's template UUID), once the template sync
+     * matched or imported it. Unique per workspace.
+     */
+    providerTemplateId: text('provider_template_id'),
+    /** The WhatsApp business account (Meta's WABA id) the template belongs to. */
+    whatsappWabaId: text('whatsapp_waba_id'),
+    /** Meta's category, lowercased: `marketing`, `utility` or `authentication`. */
+    whatsappCategory: text('whatsapp_category'),
+    /**
+     * Meta's own status as last read (APPROVED, PENDING, IN_APPEAL, ...), or `NOT_FOUND` when the
+     * account has no template with this name and language. `approval_status` is what KNOQRA acts on.
+     */
+    whatsappStatus: text('whatsapp_status'),
+    /** Meta's reason for a rejection, when it gave one (never `NONE`). */
+    whatsappRejectionReason: text('whatsapp_rejection_reason'),
+    /** Meta's quality rating for the template (GREEN, YELLOW, RED, UNKNOWN). */
+    whatsappQuality: text('whatsapp_quality'),
+    /** Meta's components (header, body, footer, buttons) as last read, for display. */
+    whatsappComponents: jsonb('whatsapp_components'),
+    /** When the template sync last read this template from the provider. */
+    whatsappSyncedAt: timestamp('whatsapp_synced_at', { withTimezone: true }),
   },
   (table) => [
     uniqueIndex('message_template_active_name_unique')
       .on(table.organizationId, table.channel, sql`lower(${table.name})`)
       .where(sql`${table.archivedAt} is null`),
+    uniqueIndex('message_template_provider_template_unique')
+      .on(table.organizationId, table.providerTemplateId)
+      .where(sql`${table.providerTemplateId} is not null`),
     unique('message_template_organization_id_id_unique').on(table.organizationId, table.id),
     check(
       'message_template_channel_check',

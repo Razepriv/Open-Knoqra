@@ -1,5 +1,4 @@
 import { Button, Reveal, Skeleton } from '@knoqra/ui';
-import { Link } from '@tanstack/react-router';
 import { useRef, useState } from 'react';
 import { ApiError } from '../../lib/api';
 import { formatPhone } from '../../lib/contacts';
@@ -13,10 +12,12 @@ import {
   useAvailableNumbers,
 } from '../../lib/number-purchase';
 import { loadFailed } from '../../lib/query-state';
+import { editionProvidesNumbers } from '../../lib/setup';
 import { CheckboxField } from '../checkbox-field';
 import { Field } from '../field';
 import { FormAlert } from '../form-alert';
 import { SelectField } from '../select-field';
+import { SetupStepLink } from '../setup/setup-step-link';
 import { BuyNumberDialog } from './buy-number-dialog';
 
 const chip =
@@ -56,14 +57,15 @@ function SearchError({ error }: { error: unknown }) {
   if (error instanceof ApiError && error.code === 'voice_not_configured') {
     return (
       <p role="alert" className="text-[14px] text-[color:var(--danger-text)] leading-snug">
-        Connect your phone provider before buying a number.{' '}
-        <Link
-          to="/setup"
-          search={{ step: 'connect' }}
+        {editionProvidesNumbers()
+          ? 'This search needs your own phone provider, and none is connected.'
+          : 'Connect your phone provider before buying a number.'}{' '}
+        <SetupStepLink
+          step="connect"
           className="text-[color:var(--text)] underline underline-offset-4"
         >
           Go to setup
-        </Link>
+        </SetupStepLink>
       </p>
     );
   }
@@ -72,6 +74,9 @@ function SearchError({ error }: { error: unknown }) {
   }
   if (error instanceof ApiError && error.code === 'provider_unavailable') {
     return <FormAlert message="Your phone provider did not answer. Try again in a minute." />;
+  }
+  if (error instanceof ApiError && error.code === 'rate_limited') {
+    return <FormAlert message="Too many searches. Wait a minute and try again." />;
   }
   return <FormAlert message="Could not search for numbers. Try again in a moment." />;
 }

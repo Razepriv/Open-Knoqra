@@ -1,11 +1,29 @@
 import { Button } from '@knoqra/ui';
 import { Link } from '@tanstack/react-router';
-import { Ban, CircleGauge, PhoneOff, Receipt, ShieldAlert, ShieldCheck } from 'lucide-react';
+import {
+  Ban,
+  CircleGauge,
+  Clock,
+  PhoneOff,
+  Receipt,
+  ShieldAlert,
+  ShieldCheck,
+  Timer,
+} from 'lucide-react';
 import type { CSSProperties } from 'react';
 import { deskSlot } from '../../extensions';
-import { type CallPreflight, spendNoteCopy } from '../../lib/calls';
+import {
+  ATTESTATION_LABELS,
+  type CallAttestation,
+  type CallGuard,
+  type CallPreflight,
+  guardCopy,
+  spendNoteCopy,
+  VOICE_PAUSED_COPY,
+} from '../../lib/calls';
 import { blockedReasonCopy } from '../../lib/dial';
 import { formatMicros } from '../../lib/money';
+import { editionProvidesNumbers, GET_NUMBER_ANCHOR } from '../../lib/setup-steps';
 import { textPill } from '../../lib/ui-classes';
 import { CheckboxField } from '../checkbox-field';
 import { DialCheckSkeleton } from './call-skeletons';
@@ -13,6 +31,7 @@ import { DialCheckSkeleton } from './call-skeletons';
 /** Where the dialer's pre-call check stands for what is in the number field. */
 export type DialCheck =
   | { kind: 'setup' }
+  | { kind: 'paused' }
   | { kind: 'empty' }
   | { kind: 'checking' }
   | { kind: 'error'; message: string; retry: () => void }
@@ -22,6 +41,9 @@ export interface DialStateBannerProps {
   check: DialCheck;
   confirmed: boolean;
   onConfirmedChange: (confirmed: boolean) => void;
+  /** The reason chosen for a US call a call guard asks about, or null. */
+  attestation: CallAttestation | null;
+  onAttestationChange: (attestation: CallAttestation) => void;
   /** Clears the dialer, for "Choose another number". */
   onReset: () => void;
 }
@@ -40,7 +62,9 @@ const reviewStyle: CSSProperties = {
 };
 
 /**
- * When the workspace has no voice provider, a setup prompt that links to Settings › Voice.
+ * When the workspace has no voice provider, a setup prompt that links to Settings › Voice, or to
+ * Numbers when the edition provides numbers; when its connection is paused, a plain note with no
+ * link (there is nothing to set up).
  * Otherwise, what the server says about calling this number now: plain (allowed, with the hold it takes),
  * blocked (red stripe, Call disabled), or needs review (a required checkbox). Spend warnings sit
  * under it. Nothing here decides anything; the dialer reads the same preflight to enable Call.
@@ -49,18 +73,42 @@ export function DialStateBanner({
   check,
   confirmed,
   onConfirmedChange,
+  attestation,
+  onAttestationChange,
   onReset,
 }: DialStateBannerProps) {
   if (check.kind === 'setup') {
+    // An edition that provides numbers sets calling up with the number it sells.
+    const getNumber = editionProvidesNumbers();
     return (
       <div className={`${card} bg-[color:var(--cell)]`}>
         <p className={`${body} flex items-start gap-2`}>
           <PhoneOff size={16} strokeWidth={1.75} aria-hidden="true" className="mt-px shrink-0" />
-          <span>Calling is not set up. Connect a provider in Settings to place calls.</span>
+          <span>
+            {getNumber
+              ? 'Calling is not set up. Get a number to place calls.'
+              : 'Calling is not set up. Connect a provider in Settings to place calls.'}
+          </span>
         </p>
-        <Link to="/settings" hash="connectors" className={`${textPill} self-start`}>
-          Open connectors
-        </Link>
+        {getNumber ? (
+          <Link to="/numbers" hash={GET_NUMBER_ANCHOR} className={`${textPill} self-start`}>
+            Get a number
+          </Link>
+        ) : (
+          <Link to="/settings" hash="connectors" className={`${textPill} self-start`}>
+            Open connectors
+          </Link>
+        )}
+      </div>
+    );
+  }
+  if (check.kind === 'paused') {
+    return (
+      <div className={`${card} bg-[color:var(--cell)]`}>
+        <p className={`${body} flex items-start gap-2`}>
+          <PhoneOff size={16} strokeWidth={1.75} aria-hidden="true" className="mt-px shrink-0" />
+          <span>{VOICE_PAUSED_COPY}</span>
+        </p>
       </div>
     );
   }
@@ -84,7 +132,14 @@ export function DialStateBanner({
       </div>
     );
   }
-  const { decision, spend, reserveMicros, contact, rate } = check.preflight;
+  const { decision, spend, reserveMicros, includedMinutes, contact, rate } = check.preflight;
+  // An edition's call guard: not now (calling hours, the daily cap), or a reason to choose. An API
+  // deployed before this Desk sends no `guard`: treat it as none.
+  const guard: CallGuard | null = check.preflight.guard ?? null;
+  const blocked = decision?.outcome === 'blocked';
+  const asks = !blocked && guard?.code === 'us_call_confirmation_required' ? guard : null;
+  const refuses =
+    !blocked && guard !== null && guard.code !== 'us_call_confirmation_required' ? guard : null;
   // A per-destination price, when the edition prices calls that way (extensions.ts).
   const DialRateNote = deskSlot('DialRateNote');
   return (
@@ -117,7 +172,11 @@ export function DialStateBanner({
           </div>
         </div>
       ) : null}
-      {decision?.outcome === 'needs_review' ? (
+      {refuses ? <GuardRefusal guard={refuses} onReset={onReset} /> : null}
+      {asks ? (
+        <GuardConfirmation guard={asks} attestation={attestation} onChange={onAttestationChange} />
+      ) : null}
+      {decision?.outcome === 'needs_review' && guard === null ? (
         <div className={card} style={reviewStyle}>
           <span className={title}>
             <ShieldAlert size={17} strokeWidth={1.75} aria-hidden="true" />
@@ -138,16 +197,24 @@ export function DialStateBanner({
           />
         </div>
       ) : null}
-      {decision?.outcome === 'allowed' ? (
+      {decision?.outcome === 'allowed' && guard === null ? (
         <div className="flex flex-wrap justify-center gap-[6px]">
           <span className={chip}>
             <ShieldCheck size={12} strokeWidth={1.75} aria-hidden="true" />
             Consent on file
           </span>
-          <span className={chip}>
-            <Receipt size={12} strokeWidth={1.75} aria-hidden="true" />
-            {`Holds ${formatMicros(reserveMicros)} while the call runs`}
-          </span>
+          {includedMinutes > 0 ? (
+            <span className={chip}>
+              <Timer size={12} strokeWidth={1.75} aria-hidden="true" />
+              Uses included minutes first
+            </span>
+          ) : null}
+          {reserveMicros > 0 ? (
+            <span className={chip}>
+              <Receipt size={12} strokeWidth={1.75} aria-hidden="true" />
+              {`Holds ${formatMicros(reserveMicros)} while the call runs`}
+            </span>
+          ) : null}
         </div>
       ) : null}
       {rate && DialRateNote && decision?.outcome !== 'blocked' ? (
@@ -174,5 +241,65 @@ function SpendNote({ outcome, reason }: CallPreflight['spend']) {
       <CircleGauge size={15} strokeWidth={1.75} aria-hidden="true" />
       {message}
     </p>
+  );
+}
+
+/** Not now: outside calling hours, or the number's daily limit. Says when, in our own words. */
+function GuardRefusal({ guard, onReset }: { guard: CallGuard; onReset: () => void }) {
+  const copy = guardCopy(guard);
+  return (
+    <div
+      role="alert"
+      className={`${card} border border-[color:var(--blocked-border)] [background:var(--blocked-stripe)]`}
+    >
+      <span className={title}>
+        <Clock size={17} strokeWidth={1.75} aria-hidden="true" />
+        {copy.title}
+      </span>
+      <span className={body}>{copy.body} Nothing was dialed or charged.</span>
+      <button type="button" onClick={onReset} className={`${textPill} self-start`}>
+        Choose another number
+      </button>
+    </div>
+  );
+}
+
+/** A US call without call consent: the caller picks the reason that is saved with the call. */
+function GuardConfirmation({
+  guard,
+  attestation,
+  onChange,
+}: {
+  guard: CallGuard;
+  attestation: CallAttestation | null;
+  onChange: (attestation: CallAttestation) => void;
+}) {
+  const copy = guardCopy(guard);
+  return (
+    <fieldset className={card} style={reviewStyle}>
+      <legend className="sr-only">{copy.title}</legend>
+      <span className={title} aria-hidden="true">
+        <ShieldAlert size={17} strokeWidth={1.75} aria-hidden="true" />
+        {copy.title}
+      </span>
+      <span className={body}>{copy.body}</span>
+      {guard.attestations.map((value) => (
+        <label
+          key={value}
+          className="flex cursor-pointer items-center gap-3 font-medium text-[14px] leading-snug"
+        >
+          <input
+            type="radio"
+            name="dial-attestation"
+            value={value}
+            required
+            checked={attestation === value}
+            onChange={() => onChange(value)}
+            className="size-[18px] shrink-0 cursor-pointer accent-[color:var(--accent)] focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2"
+          />
+          {ATTESTATION_LABELS[value]}
+        </label>
+      ))}
+    </fieldset>
   );
 }

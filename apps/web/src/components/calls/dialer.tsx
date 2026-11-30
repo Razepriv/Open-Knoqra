@@ -1,15 +1,20 @@
 import { EMERGENCY_CALL_MESSAGE, isEmergencyNumber } from '@knoqra/core';
 import { Avatar, Panel } from '@knoqra/ui';
-import { Link } from '@tanstack/react-router';
 import { Delete, Phone, X } from 'lucide-react';
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import { callErrorMessage, usePreflight } from '../../lib/calls';
+import {
+  type CallAttestation,
+  callErrorMessage,
+  usePreflight,
+  VOICE_PAUSED_COPY,
+} from '../../lib/calls';
 import { formatPhone, gradientFor, useContacts } from '../../lib/contacts';
 import { dialTarget, isLiveState } from '../../lib/dial';
 import { focusRing, iconPill } from '../../lib/ui-classes';
 import { useDebouncedValue } from '../../lib/use-debounced-value';
 import { VoiceError } from '../../lib/voice';
 import { useVoiceStatus } from '../../lib/voice-connection';
+import { SetupStepLink } from '../setup/setup-step-link';
 import { sessionErrorCopy, useCallSession } from './call-session';
 import { type DialCheck, DialStateBanner } from './dial-state-banner';
 import { Keypad } from './keypad';
@@ -50,6 +55,11 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   const checkKey = `${contactId ?? ''}|${target ?? ''}`;
   const [confirmedFor, setConfirmedFor] = useState<string | null>(null);
   const confirmed = confirmedFor === checkKey;
+  const [attestationFor, setAttestationFor] = useState<{
+    key: string;
+    value: CallAttestation;
+  } | null>(null);
+  const attestation = attestationFor?.key === checkKey ? attestationFor.value : null;
 
   const preflight = usePreflight(contactId ? { contactId } : target ? { to: target } : {});
   const hasInput = Boolean(contactId || target);
@@ -67,7 +77,9 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   }, [contactId, preflightTo]);
 
   const voiceStatus = useVoiceStatus();
+  const paused = voiceStatus.data?.paused === true;
   const check = dialCheck({
+    paused,
     notSetUp: voiceStatus.data?.provider === 'none',
     statusPending: voiceStatus.isPending,
     hasInput,
@@ -77,12 +89,19 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
 
   const inCall = session.current !== null && isLiveState(session.current.state);
   const decision = check.kind === 'ready' ? check.preflight.decision : null;
+  // An API deployed before this Desk sends no `guard`: treat it as none.
+  const guard = check.kind === 'ready' ? (check.preflight.guard ?? null) : null;
+  // A call guard refuses for now (calling hours, the daily cap) or asks for a reason; a chosen
+  // reason is also the "I'm authorized" confirmation.
+  const guardAllows =
+    guard === null || (guard.code === 'us_call_confirmation_required' && attestation !== null);
   const canCall =
     !emergency &&
     check.kind === 'ready' &&
     decision !== null &&
     decision.outcome !== 'blocked' &&
-    (decision.outcome !== 'needs_review' || confirmed) &&
+    (decision.outcome !== 'needs_review' || confirmed || attestation !== null) &&
+    guardAllows &&
     check.preflight.spend.outcome !== 'stop' &&
     !session.dialing &&
     !inCall;
@@ -94,6 +113,7 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   const reset = () => {
     edit('');
     setConfirmedFor(null);
+    setAttestationFor(null);
     field.current?.focus();
   };
   const choose = (id: string, phoneE164: string) => {
@@ -105,10 +125,12 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!canCall) return;
+    const reviewConfirmed = confirmed || attestation !== null;
+    const reason = attestation === null ? {} : { attestation };
     void session.dial(
       contactId
-        ? { contactId, reviewConfirmed: confirmed }
-        : { to: target ?? undefined, reviewConfirmed: confirmed },
+        ? { contactId, reviewConfirmed, ...reason }
+        : { to: target ?? undefined, reviewConfirmed, ...reason },
     );
   };
 
@@ -195,6 +217,8 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
             check={check}
             confirmed={confirmed}
             onConfirmedChange={(on) => setConfirmedFor(on ? checkKey : null)}
+            attestation={attestation}
+            onAttestationChange={(value) => setAttestationFor({ key: checkKey, value })}
             onReset={reset}
           />
           {inCall ? (
@@ -209,17 +233,18 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
             className="flex items-start gap-3 rounded-[18px] bg-[color:var(--cell)] px-4 py-3"
           >
             <p className="flex-1 text-[13px] text-[color:var(--danger-text)] leading-snug">
-              {sessionErrorCopy(sessionError)}
-              {'code' in sessionError && sessionError.code === 'voice_not_configured' ? (
+              {paused && 'code' in sessionError && sessionError.code === 'voice_not_configured'
+                ? VOICE_PAUSED_COPY
+                : sessionErrorCopy(sessionError)}
+              {!paused && 'code' in sessionError && sessionError.code === 'voice_not_configured' ? (
                 <>
                   {' '}
-                  <Link
-                    to="/setup"
-                    search={{ step: 'connect' }}
+                  <SetupStepLink
+                    step="connect"
                     className="text-[color:var(--text)] underline underline-offset-4"
                   >
                     Set up calling
-                  </Link>
+                  </SetupStepLink>
                 </>
               ) : null}
             </p>
@@ -240,22 +265,26 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
 
 /**
  * Where the pre-call check stands. Status `none` means no provider can place calls, so the dialer
- * asks to set calling up instead. While the status loads, the check skeleton shows. A status that
- * fails to load does not block: the server refuses the call itself.
+ * asks to set calling up instead, or, when the status says `paused`, says calling is paused. While
+ * the status loads, the check skeleton shows. A status that fails to load does not block: the
+ * server refuses the call itself.
  */
 function dialCheck({
+  paused,
   notSetUp,
   statusPending,
   hasInput,
   preflight,
   matches,
 }: {
+  paused: boolean;
   notSetUp: boolean;
   statusPending: boolean;
   hasInput: boolean;
   preflight: ReturnType<typeof usePreflight>;
   matches: boolean;
 }): DialCheck {
+  if (paused) return { kind: 'paused' };
   if (notSetUp) return { kind: 'setup' };
   // Until the status is known, the shaped skeleton holds the place: no hint that then jumps.
   if (statusPending) return { kind: 'checking' };

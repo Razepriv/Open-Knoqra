@@ -1,76 +1,45 @@
 import { env } from 'cloudflare:workers';
-import { call, ledgerEntry, withTenant } from '@knoqra/db';
+import { auditEvent, call, ledgerEntry, withTenant } from '@knoqra/db';
+import {
+  type AuthorizedWhatsAppReaction,
+  FakeProvider,
+  type MessagingProvider,
+} from '@knoqra/providers';
+import { and, eq } from 'drizzle-orm';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
-import { app } from '../src/app';
 import type { Env } from '../src/env';
 import { addressGroup, clientIp } from '../src/lib/rate-limit';
-import { api, BASE, get, post, signUp, signUpTeammate, uniqueEmail, withAppDb } from './helpers';
+import {
+  api,
+  BASE,
+  get,
+  post,
+  signUp,
+  signUpTeammate,
+  TEST_TELNYX_API_KEY,
+  uniqueEmail,
+  withAdminDb,
+  withAppDb,
+} from './helpers';
+import {
+  consentedThread,
+  data,
+  inboundWhatsApp,
+  type MessagingOrg,
+  sandboxOrg,
+} from './messaging-helpers';
+import {
+  brokenLimiter,
+  type Envelope,
+  envWith,
+  expectLimited,
+  fakeLimiter,
+  send,
+} from './rate-limit-helpers';
 
-/*
- * The durable limits are Workers Rate Limiting bindings. The test pool has none (wrangler.jsonc
- * declares them only in the staging and production blocks), so each test passes fake bindings
- * through `app.request(path, init, env, executionCtx)`. A fake counts per key in a Map it closes
- * over: sharing one fake across env objects stands in for two isolates hitting one namespace.
- */
-
-type Envelope<T> = { data: T | null; error: { code: string; message: string } | null };
 type User = { cookie: string; orgId: string; userId: string };
-type RateLimitBindings = Partial<
-  Pick<Env, 'RL_AUTH' | 'RL_DIAL' | 'RL_VOICE_TOKEN' | 'RL_MESSAGE_SEND'>
->;
 
-const LIMITED_MESSAGE = 'Too many requests. Wait a minute and try again.';
 const PHONE = '+12025550131';
-
-interface FakeLimiter {
-  binding: RateLimit;
-  keys: string[];
-}
-
-function fakeLimiter(limit: number): FakeLimiter {
-  const counts = new Map<string, number>();
-  const keys: string[] = [];
-  return {
-    keys,
-    binding: {
-      limit: async ({ key }) => {
-        keys.push(key);
-        const n = (counts.get(key) ?? 0) + 1;
-        counts.set(key, n);
-        return { success: n <= limit };
-      },
-    },
-  };
-}
-
-const brokenLimiter: RateLimit = {
-  limit: async () => {
-    throw new Error('rate limiter unavailable');
-  },
-};
-
-function envWith(bindings: RateLimitBindings): Env {
-  return { ...env, ...bindings } as unknown as Env;
-}
-
-interface Sent {
-  response: Response;
-  /** waitUntil calls the request made: requestDb registers one to close its connection. */
-  backgroundTasks: number;
-}
-
-async function send(path: string, init: RequestInit, targetEnv: Env): Promise<Sent> {
-  const pending: Promise<unknown>[] = [];
-  const executionCtx = {
-    waitUntil: (p: Promise<unknown>) => {
-      pending.push(p);
-    },
-    passThroughOnException: () => undefined,
-  } as unknown as ExecutionContext;
-  const response = await app.request(path, init, targetEnv, executionCtx);
-  await Promise.allSettled(pending);
-  return { response, backgroundTasks: pending.length };
-}
 
 function authInit(ip: string | undefined, body: unknown, extra: Record<string, string> = {}) {
   return {
@@ -94,13 +63,6 @@ function userInit(cookie: string, body: unknown = {}) {
 }
 
 const wrongSignIn = { email: 'nobody-rate-limit@example.test', password: 'not-the-password-12' };
-
-async function expectLimited(response: Response): Promise<void> {
-  expect(response.status).toBe(429);
-  expect(response.headers.get('retry-after')).toBe('60');
-  const body = (await response.json()) as Envelope<unknown>;
-  expect(body).toEqual({ data: null, error: { code: 'rate_limited', message: LIMITED_MESSAGE } });
-}
 
 async function newUser(label: string): Promise<User> {
   const cookie = await signUp(uniqueEmail(label));
@@ -261,6 +223,7 @@ describe('auth rate limit', () => {
     ['/api/auth/sign-up/email', 'sign-up/email'],
     ['/api/auth/request-password-reset', 'request-password-reset'],
     ['/api/auth/reset-password', 'reset-password'],
+    ['/api/auth/send-verification-email', 'send-verification-email'],
     ['/api/auth/two-factor/verify-totp', 'two-factor/verify-totp'],
     ['/api/auth/two-factor/verify-backup-code', 'two-factor/verify-backup-code'],
     ['/api/auth/two-factor/verify-otp', 'two-factor/verify-otp'],
@@ -438,6 +401,18 @@ describe('voice token rate limit', () => {
   });
 });
 
+function reactionPath(messageId: string): string {
+  return `/api/v1/messages/${messageId}/reaction`;
+}
+
+function reactionInit(org: MessagingOrg, emoji: string) {
+  return {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json', cookie: org.cookie },
+    body: JSON.stringify({ emoji }),
+  } satisfies RequestInit;
+}
+
 describe('message send rate limit', () => {
   it('limits the 31st send in one organization, teammates included, and not other organizations', async () => {
     const u = await newUser('rl-send');
@@ -458,6 +433,73 @@ describe('message send rate limit', () => {
     expect(allowed.response.status).not.toBe(429);
   });
 
+  it('takes nothing from the send limit for a reaction that is refused', async () => {
+    const org = await sandboxOrg('rl-react-refused');
+    const inbound = await inboundWhatsApp(org, await consentedThread(org, 'whatsapp'));
+    // The workspace's sends are used up: a refused reaction still gets its own answer.
+    const limiter = fakeLimiter(0);
+    const target = envWith({ RL_MESSAGE_SEND: limiter.binding });
+    const unknown = await send(
+      reactionPath(`mg_${'0'.repeat(32)}`),
+      reactionInit(org, '👍'),
+      target,
+    );
+    expect(unknown.response.status).toBe(404);
+    const text = await send(reactionPath(inbound.id), reactionInit(org, 'ok'), target);
+    expect(text.response.status).toBe(422);
+    // The sandbox provider cannot send reactions, so sending is not available.
+    const paused = await send(reactionPath(inbound.id), reactionInit(org, '👍'), target);
+    expect(paused.response.status).toBe(422);
+    expect(limiter.keys).toEqual([]);
+  });
+
+  it('takes one from the send limit for each reaction sent, and refuses one once sends are used up', async () => {
+    const org = await sandboxOrg('rl-react-sent');
+    const inbound = await inboundWhatsApp(org, await consentedThread(org, 'whatsapp'));
+    const sent: AuthorizedWhatsAppReaction[] = [];
+    // A provider that can send reactions, for this test only.
+    const fakeProvider = FakeProvider.prototype as MessagingProvider;
+    fakeProvider.sendWhatsAppReaction = async (input) => {
+      sent.push(input);
+      return {
+        providerMessageId: `fake_msg_${crypto.randomUUID().replaceAll('-', '')}`,
+        state: 'queued',
+      };
+    };
+    try {
+      const limiter = fakeLimiter(2);
+      const target = envWith({ RL_MESSAGE_SEND: limiter.binding });
+      const path = reactionPath(inbound.id);
+      expect((await send(path, reactionInit(org, '👍'), target)).response.status).toBe(200);
+      // The same reaction again sends nothing, so it takes nothing.
+      expect((await send(path, reactionInit(org, '👍'), target)).response.status).toBe(200);
+      expect(limiter.keys).toEqual([`send:${org.orgId}`]);
+      // Reactions and sends share the count: this send takes the last one.
+      const sendPath = `/api/v1/conversations/cv_${'0'.repeat(32)}/messages`;
+      expect((await send(sendPath, userInit(org.cookie, {}), target)).response.status).not.toBe(
+        429,
+      );
+
+      await expectLimited((await send(path, reactionInit(org, '❤️'), target)).response);
+      await expectLimited((await send(sendPath, userInit(org.cookie, {}), target)).response);
+      // The refused reaction reached nobody and changed nothing.
+      expect(sent.map((r) => r.emoji)).toEqual(['👍']);
+      const message = await data<{ reactions: unknown[] }>(
+        await get(`/api/v1/messages/${inbound.id}`, org.cookie),
+      );
+      expect(message.reactions).toEqual([{ emoji: '👍', direction: 'outbound', status: 'sent' }]);
+      const audits = await withAdminDb((db) =>
+        db
+          .select()
+          .from(auditEvent)
+          .where(and(eq(auditEvent.entityId, inbound.id), eq(auditEvent.action, 'reaction.send'))),
+      );
+      expect(audits).toHaveLength(1);
+    } finally {
+      Reflect.deleteProperty(fakeProvider, 'sendWhatsAppReaction');
+    }
+  });
+
   it('does not limit reading messages', async () => {
     const u = await newUser('rl-send-read');
     const limiter = fakeLimiter(0);
@@ -466,5 +508,291 @@ describe('message send rate limit', () => {
     const { response } = await send(path, { headers: { cookie: u.cookie } }, target);
     expect(response.status).not.toBe(429);
     expect(limiter.keys).toEqual([]);
+  });
+});
+
+describe('attachment upload rate limit', () => {
+  const path = `/api/v1/conversations/cv_${'0'.repeat(32)}/attachments`;
+  const uploadInit = (cookie: string) =>
+    ({
+      method: 'POST',
+      headers: { cookie, 'content-type': 'image/png', 'content-length': '4' },
+      body: new Uint8Array([1, 2, 3, 4]),
+    }) satisfies RequestInit;
+
+  it('limits the 11th upload for one user', async () => {
+    const u = await newUser('rl-upload-user');
+    const limiter = fakeLimiter(10);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    for (let i = 0; i < 10; i += 1) {
+      const { response } = await send(path, uploadInit(u.cookie), target);
+      expect(response.status).not.toBe(429);
+    }
+    await expectLimited((await send(path, uploadInit(u.cookie), target)).response);
+    expect(new Set(limiter.keys)).toEqual(new Set([`upload:user:${u.userId}`]));
+  });
+
+  it('limits the 31st upload in one organization, teammates included, and not other organizations', async () => {
+    const u = await newUser('rl-upload-org');
+    const mate = await signUpTeammate(u.orgId);
+    const limiter = fakeLimiter(30);
+    const target = envWith({ RL_MESSAGE_SEND: limiter.binding });
+    for (let i = 0; i < 30; i += 1) {
+      const cookie = i % 2 === 0 ? u.cookie : mate.cookie;
+      const { response } = await send(path, uploadInit(cookie), target);
+      expect(response.status).not.toBe(429);
+    }
+    await expectLimited((await send(path, uploadInit(mate.cookie), target)).response);
+    expect(new Set(limiter.keys)).toEqual(new Set([`upload:org:${u.orgId}`]));
+
+    const other = await newUser('rl-upload-other');
+    const allowed = await send(path, uploadInit(other.cookie), target);
+    expect(allowed.response.status).not.toBe(429);
+  });
+});
+
+describe('numbers sync rate limit', () => {
+  const SYNC = '/api/v1/numbers/sync';
+  const REFRESH = '/api/v1/messaging/channels/refresh';
+
+  it('limits the 11th sync or channel refresh in one workspace, and not other workspaces', async () => {
+    const u = await newUser('rl-sync');
+    const limiter = fakeLimiter(10);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    for (let i = 0; i < 10; i += 1) {
+      // Both routes read the provider's number list: they share one count.
+      const { response } = await send(i % 2 === 0 ? SYNC : REFRESH, userInit(u.cookie), target);
+      expect(response.status).not.toBe(429);
+    }
+    await expectLimited((await send(SYNC, userInit(u.cookie), target)).response);
+    await expectLimited((await send(REFRESH, userInit(u.cookie), target)).response);
+    expect(new Set(limiter.keys)).toEqual(new Set([`numbers-sync:${u.orgId}`]));
+
+    const other = await newUser('rl-sync-other');
+    const allowed = await send(SYNC, userInit(other.cookie), target);
+    expect(allowed.response.status).not.toBe(429);
+  });
+
+  it('does not limit reading the numbers or the channels', async () => {
+    const u = await newUser('rl-sync-read');
+    const limiter = fakeLimiter(0);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    for (const path of ['/api/v1/numbers', '/api/v1/messaging/channels']) {
+      const { response } = await send(path, { headers: { cookie: u.cookie } }, target);
+      expect(response.status).toBe(200);
+    }
+    expect(limiter.keys).toEqual([]);
+  });
+});
+
+describe('connection save rate limit', () => {
+  const CONNECTOR = '/api/v1/connectors/telnyx';
+  const VOICE = '/api/v1/voice/connection';
+  const putInit = (cookie: string, body: unknown = {}) =>
+    ({
+      method: 'PUT',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify(body),
+    }) satisfies RequestInit;
+  const telnyxBody = {
+    apiKey: TEST_TELNYX_API_KEY,
+    connectionId: 'test-connection',
+    callerIdE164: '+12025550132',
+  };
+
+  it('limits the 11th Telnyx connection save in one workspace, and not other workspaces', async () => {
+    const u = await newUser('rl-connect');
+    const mate = await signUpTeammate(u.orgId);
+    const limiter = fakeLimiter(10);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    for (let i = 0; i < 10; i += 1) {
+      // Both routes check a caller-supplied key with Telnyx: they share one count per workspace,
+      // and an invalid body still counts, since the limit runs before the handler.
+      const cookie = i % 3 === 0 ? mate.cookie : u.cookie;
+      const { response } = await send(i % 2 === 0 ? CONNECTOR : VOICE, putInit(cookie), target);
+      expect(response.status).not.toBe(429);
+    }
+    // A limited save never reaches Telnyx.
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('no network'));
+    await expectLimited((await send(CONNECTOR, putInit(u.cookie, telnyxBody), target)).response);
+    await expectLimited((await send(VOICE, putInit(mate.cookie, telnyxBody), target)).response);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(new Set(limiter.keys)).toEqual(new Set([`connection-save:${u.orgId}`]));
+
+    const other = await newUser('rl-connect-other');
+    const allowed = await send(CONNECTOR, putInit(other.cookie), target);
+    expect(allowed.response.status).not.toBe(429);
+  });
+
+  it('does not limit reading or removing the connection', async () => {
+    const u = await newUser('rl-connect-read');
+    const limiter = fakeLimiter(0);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    for (const path of ['/api/v1/connectors', VOICE]) {
+      const { response } = await send(path, { headers: { cookie: u.cookie } }, target);
+      expect(response.status).toBe(200);
+    }
+    const removed = await send(VOICE, { method: 'DELETE', headers: { cookie: u.cookie } }, target);
+    expect(removed.response.status).toBe(204);
+    expect(limiter.keys).toEqual([]);
+  });
+});
+
+describe('number search, purchase and assign rate limits', () => {
+  const SEARCH = '/api/v1/numbers/available?areaCode=202';
+  const QUOTE = '/api/v1/numbers/quotes';
+  const PURCHASE = '/api/v1/numbers/purchase';
+  const assignPath = () => `/api/v1/numbers/pn_${crypto.randomUUID().replaceAll('-', '')}`;
+  const assignInit = (cookie: string) =>
+    ({
+      method: 'PATCH',
+      headers: { 'content-type': 'application/json', cookie },
+      body: JSON.stringify({ assignedUse: 'calls' }),
+    }) satisfies RequestInit;
+  const assignAudits = (orgId: string) =>
+    withAdminDb((db) =>
+      db
+        .select()
+        .from(auditEvent)
+        .where(and(eq(auditEvent.organizationId, orgId), eq(auditEvent.action, 'numbers.assign'))),
+    );
+
+  it('limits the 21st search or quote in one workspace, and not other workspaces', async () => {
+    const u = await newUser('rl-number-search');
+    const limiter = fakeLimiter(20);
+    const target = envWith({ RL_VOICE_TOKEN: limiter.binding });
+    for (let i = 0; i < 20; i += 1) {
+      // Both ask the provider about numbers: they share one count. Without a provider each answers
+      // 409, and still counts, since the limit runs before the handler.
+      const { response } =
+        i % 2 === 0
+          ? await send(SEARCH, { headers: { cookie: u.cookie } }, target)
+          : await send(QUOTE, userInit(u.cookie, { e164: '+12025550199' }), target);
+      expect(response.status).not.toBe(429);
+    }
+    await expectLimited((await send(SEARCH, { headers: { cookie: u.cookie } }, target)).response);
+    await expectLimited(
+      (await send(QUOTE, userInit(u.cookie, { e164: '+12025550199' }), target)).response,
+    );
+    expect(new Set(limiter.keys)).toEqual(new Set([`numbers-search:${u.orgId}`]));
+
+    const other = await newUser('rl-number-search-other');
+    const allowed = await send(SEARCH, { headers: { cookie: other.cookie } }, target);
+    expect(allowed.response.status).not.toBe(429);
+  });
+
+  it('limits the 11th purchase in one workspace, and not other workspaces', async () => {
+    const u = await newUser('rl-number-purchase');
+    const limiter = fakeLimiter(10);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    for (let i = 0; i < 10; i += 1) {
+      const { response } = await send(PURCHASE, userInit(u.cookie, {}), target);
+      expect(response.status).not.toBe(429);
+    }
+    await expectLimited((await send(PURCHASE, userInit(u.cookie, {}), target)).response);
+    expect(new Set(limiter.keys)).toEqual(new Set([`number-purchase:${u.orgId}`]));
+
+    const other = await newUser('rl-number-purchase-other');
+    const allowed = await send(PURCHASE, userInit(other.cookie, {}), target);
+    expect(allowed.response.status).not.toBe(429);
+  });
+
+  it('limits the 31st assignment in one workspace, teammates included, before the handler', async () => {
+    const u = await newUser('rl-number-assign');
+    const mate = await signUpTeammate(u.orgId);
+    const limiter = fakeLimiter(30);
+    const target = envWith({ RL_MESSAGE_SEND: limiter.binding });
+    for (let i = 0; i < 30; i += 1) {
+      // No such number (the owner) or no right to assign (the teammate): each writes an audit row.
+      const cookie = i % 3 === 0 ? mate.cookie : u.cookie;
+      const { response } = await send(assignPath(), assignInit(cookie), target);
+      expect(response.status).not.toBe(429);
+    }
+    expect(await assignAudits(u.orgId)).toHaveLength(30);
+    await expectLimited((await send(assignPath(), assignInit(u.cookie), target)).response);
+    await expectLimited((await send(assignPath(), assignInit(mate.cookie), target)).response);
+    // A limited assignment does no work: no audit row.
+    expect(await assignAudits(u.orgId)).toHaveLength(30);
+    expect(new Set(limiter.keys)).toEqual(new Set([`numbers-assign:${u.orgId}`]));
+
+    const other = await newUser('rl-number-assign-other');
+    const allowed = await send(assignPath(), assignInit(other.cookie), target);
+    expect(allowed.response.status).toBe(404);
+  });
+});
+
+describe('usage rate limits', () => {
+  const REFRESH = '/api/v1/usage/balance/refresh';
+  const LEDGER = '/api/v1/usage/ledger?limit=200';
+
+  it('limits the 11th balance refresh in one workspace, and not other workspaces', async () => {
+    const u = await newUser('rl-balance');
+    const limiter = fakeLimiter(10);
+    const target = envWith({ RL_DIAL: limiter.binding });
+    const refreshAudits = () =>
+      withAdminDb((db) =>
+        db
+          .select()
+          .from(auditEvent)
+          .where(
+            and(
+              eq(auditEvent.organizationId, u.orgId),
+              eq(auditEvent.action, 'usage.balance.refresh'),
+            ),
+          ),
+      );
+    for (let i = 0; i < 10; i += 1) {
+      const { response } = await send(REFRESH, userInit(u.cookie), target);
+      expect(response.status).toBe(200);
+    }
+    expect(await refreshAudits()).toHaveLength(10);
+    await expectLimited((await send(REFRESH, userInit(u.cookie), target)).response);
+    // A limited refresh does no work: it polls nothing and writes no audit row.
+    expect(await refreshAudits()).toHaveLength(10);
+    expect(new Set(limiter.keys)).toEqual(new Set([`balance-refresh:${u.orgId}`]));
+
+    const other = await newUser('rl-balance-other');
+    const allowed = await send(REFRESH, userInit(other.cookie), target);
+    expect(allowed.response.status).toBe(200);
+  });
+
+  it('limits the 31st ledger page in one workspace, teammates included, and not other workspaces', async () => {
+    const u = await newUser('rl-ledger');
+    const mate = await signUpTeammate(u.orgId);
+    const limiter = fakeLimiter(30);
+    const target = envWith({ RL_MESSAGE_SEND: limiter.binding });
+    for (let i = 0; i < 30; i += 1) {
+      // The Usage table's pages and the CSV export's (200 rows each) share one count.
+      const cookie = i % 2 === 0 ? u.cookie : mate.cookie;
+      const { response } = await send(LEDGER, { headers: { cookie } }, target);
+      expect(response.status).toBe(200);
+    }
+    await expectLimited((await send(LEDGER, { headers: { cookie: u.cookie } }, target)).response);
+    expect(new Set(limiter.keys)).toEqual(new Set([`usage-ledger:${u.orgId}`]));
+
+    const other = await newUser('rl-ledger-other');
+    const allowed = await send(LEDGER, { headers: { cookie: other.cookie } }, target);
+    expect(allowed.response.status).toBe(200);
+  });
+
+  it('does not limit the numbers list, the orders, the balance or the summary', async () => {
+    const u = await newUser('rl-usage-read');
+    const limiters = [fakeLimiter(0), fakeLimiter(0), fakeLimiter(0)] as const;
+    const [dial, token, sends] = limiters;
+    const target = envWith({
+      RL_DIAL: dial.binding,
+      RL_VOICE_TOKEN: token.binding,
+      RL_MESSAGE_SEND: sends.binding,
+    });
+    for (const path of [
+      '/api/v1/numbers',
+      '/api/v1/numbers/orders',
+      '/api/v1/usage/balance',
+      '/api/v1/usage/summary?from=2026-11-01&to=2026-11-30',
+    ]) {
+      const { response } = await send(path, { headers: { cookie: u.cookie } }, target);
+      expect(response.status, path).toBe(200);
+    }
+    for (const limiter of limiters) expect(limiter.keys).toEqual([]);
   });
 });

@@ -1,5 +1,5 @@
 import type { components } from '@knoqra/api-client';
-import { EMERGENCY_CALL_MESSAGE } from '@knoqra/core';
+import { CALL_GUARD_CODES, EMERGENCY_CALL_MESSAGE } from '@knoqra/core';
 import {
   keepPreviousData,
   useInfiniteQuery,
@@ -16,6 +16,8 @@ export type CallOutcome = components['schemas']['CallOutcome']['outcome'];
 export type CreatedCall = components['schemas']['CreatedCall'];
 export type AnsweredCall = components['schemas']['AnsweredCall'];
 export type CallPreflight = components['schemas']['CallPreflight'];
+export type CallGuard = components['schemas']['CallGuard'];
+export type CallAttestation = CallGuard['attestations'][number];
 export type Voicemail = components['schemas']['Voicemail'];
 export type CallDirectionFilter = 'all' | 'outbound' | 'inbound';
 
@@ -26,8 +28,9 @@ export const callKey = (id: string) => ['calls', id] as const;
 export const callsListKey = (direction: CallDirectionFilter) =>
   [...callsListRoot, direction] as const;
 export const voicemailsKey = ['voicemails'] as const;
+export const preflightRoot = ['calls', 'preflight'] as const;
 export const preflightKey = (to: string | undefined, contactId: string | undefined) =>
-  ['calls', 'preflight', to, contactId] as const;
+  [...preflightRoot, to, contactId] as const;
 
 const PREFLIGHT_DEBOUNCE_MS = 250;
 /** Call states that end a call (mirrors TERMINAL_CALL_STATES in @knoqra/core). */
@@ -157,9 +160,20 @@ const ERROR_COPY: Record<string, string> = {
   rate_limited: 'Too many call attempts. Wait a minute and try again.',
   rate_unavailable:
     "KNOQRA can't call this destination yet. Call rates lists the countries you can call.",
+  outside_calling_window:
+    "It's outside calling hours for this number: 8 a.m. to 8 p.m. their time. Try again later.",
+  daily_call_cap: 'This number has had 3 call attempts in the last 24 hours. Try again later.',
+  us_call_confirmation_required: 'Choose why you may call this US number, then call again.',
 };
 
 const FALLBACK_COPY = 'Something went wrong. Try again in a moment.';
+
+/**
+ * The workspace's stored connection may not be used right now (voice status `paused`): calling
+ * comes back without anything to set up, so no setup link goes with it.
+ */
+export const VOICE_PAUSED_COPY =
+  'Calling is paused for this workspace right now. There is nothing to set up.';
 
 /** Our own wording for an API or voice error code, so no code or server text reaches the screen. */
 export function callErrorCopy(code: string | undefined, reason?: string): string {
@@ -168,6 +182,70 @@ export function callErrorCopy(code: string | undefined, reason?: string): string
     code === 'call_blocked' ? BLOCKED_COPY : code === 'spend_blocked' ? SPEND_COPY : undefined;
   const specific = reason === undefined ? undefined : byReason?.[reason];
   return specific ?? ERROR_COPY[code] ?? FALLBACK_COPY;
+}
+
+/** The reasons a caller can give for a US call the server asks about, as the dialer says them. */
+export const ATTESTATION_LABELS: Record<CallAttestation, string> = {
+  recipient_requested: 'The person asked me to call',
+  business_line: 'This is a business line',
+};
+
+const GUARD_CODES = new Set<string>(CALL_GUARD_CODES);
+
+/** Whether a failed dial was a call guard's refusal (calling hours, the daily cap, a reason). */
+export function isGuardRefusal(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && GUARD_CODES.has(code);
+}
+
+interface TimeOptions {
+  locale?: string;
+  timeZone?: string;
+}
+
+/** When a refused call may be placed, in the viewer's own time: `Sat 1:00 PM`. */
+export function retryTimeCopy(iso: string, options: TimeOptions = {}): string {
+  return new Intl.DateTimeFormat(options.locale, {
+    weekday: 'short',
+    hour: 'numeric',
+    minute: '2-digit',
+    ...(options.timeZone ? { timeZone: options.timeZone } : {}),
+  })
+    .format(new Date(iso))
+    .replace(/\s/g, ' ');
+}
+
+/** Our own words for a call guard's answer, built from its details, never from its message. */
+export function guardCopy(
+  guard: CallGuard,
+  options: TimeOptions = {},
+): { title: string; body: string } {
+  const retry = guard.retryAt === null ? null : retryTimeCopy(guard.retryAt, options);
+  switch (guard.code) {
+    case 'outside_calling_window': {
+      const start = guard.windowStart ?? '8:00 a.m.';
+      const end = guard.windowEnd ?? '8:00 p.m.';
+      const time = guard.recipientLocalTime;
+      const said =
+        guard.recipientTimeZone === null
+          ? `We can't tell this number's time zone, so US calls to it are allowed from ${start} to ${end} Eastern.${time === null ? '' : ` It's ${time} Eastern now.`}`
+          : `${time === null ? '' : `It's ${time} for this person. `}US calls are allowed from ${start} to ${end} their time.`;
+      return {
+        title: 'Outside calling hours',
+        body: `${said}${retry === null ? '' : ` You can call from ${retry} your time.`}`,
+      };
+    }
+    case 'daily_call_cap':
+      return {
+        title: 'Call limit reached for this number',
+        body: `This number has had 3 call attempts in the last 24 hours from your workspace, counting ones that did not connect.${retry === null ? '' : ` You can call again from ${retry} your time.`}`,
+      };
+    case 'us_call_confirmation_required':
+      return {
+        title: 'Confirm why you may call',
+        body: 'This is a US number with no call consent on file. Choose why you may call it. Your answer is saved with the call.',
+      };
+  }
 }
 
 /** The note under the dialer for a spend decision, or null when there is nothing to say. */
@@ -326,6 +404,8 @@ export interface StartCallInput {
   to?: string;
   contactId?: string;
   reviewConfirmed?: boolean;
+  /** The caller's reason for a US call without call consent, when the dial check asked for one. */
+  attestation?: CallAttestation;
   /** Reuse the same key to retry one dial attempt safely; a fresh one is made when omitted. */
   idempotencyKey?: string;
 }
@@ -364,6 +444,7 @@ export function useStartCall() {
             ...(input.reviewConfirmed === undefined
               ? {}
               : { reviewConfirmed: input.reviewConfirmed }),
+            ...(input.attestation === undefined ? {} : { attestation: input.attestation }),
             idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
           },
         }),

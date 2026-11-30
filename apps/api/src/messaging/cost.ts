@@ -2,6 +2,7 @@ import { type MessagingChannel, messageCostMicros, type SpendDecision } from '@k
 import { ledgerEntry, type Tx } from '@knoqra/db';
 import { and, eq } from 'drizzle-orm';
 import type { Env } from '../env';
+import { type IncludedUsage, includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import { grantsStarterCredit } from '../lib/voice-provider';
 import { ensureWallet, reserve, settleReservation } from '../services/ledger';
@@ -22,6 +23,8 @@ export interface MessageReserveInput {
   messageId: string;
   /** The sender the message goes out on: decides the development starter credit. */
   provider: 'fake' | 'telnyx';
+  /** The recipient's number: an edition's included texts may depend on it. */
+  toE164: string;
 }
 
 export type MessageReserveResult =
@@ -37,20 +40,34 @@ export interface MessageCostHook {
 }
 
 /**
- * Outside production, a workspace sending on the fake sender gets the same starter credit as one
- * on the fake voice provider; a Telnyx sender never does (the Telnyx voice rule).
+ * A workspace sending on the fake sender gets the same starter credit as one on the fake voice
+ * provider, where the deployment runs it; a Telnyx sender never does (the Telnyx voice rule).
  */
-export function messageStarterCredit(env: Pick<Env, 'APP_ENV'>, provider: 'fake' | 'telnyx') {
+export function messageStarterCredit(
+  env: Pick<Env, 'APP_ENV' | 'FAKE_WEBHOOK_SECRET' | 'KNOQRA_EDITION'>,
+  provider: 'fake' | 'telnyx',
+) {
   return grantsStarterCredit(env, provider === 'fake' ? { kind: 'fake' } : { kind: 'none' });
 }
 
-/** Holds the channel's flat rate on M2's ledger, keyed by the message id. */
-export function ledgerMessageCost(env: Pick<Env, 'APP_ENV'>): MessageCostHook {
+/**
+ * Holds one of the edition's included texts when there is one (none in the core), else the
+ * channel's flat rate on M2's ledger, keyed by the message id.
+ */
+export function ledgerMessageCost(env: Pick<Env, 'APP_ENV' | 'EXTENSIONS'>): MessageCostHook {
+  const included = includedUsageOf(env);
   return {
     async beforeSend(tx, input) {
       await ensureWallet(tx, input.orgId, {
         starterCredit: messageStarterCredit(env, input.provider),
       });
+      const covered = await included.holdMessage(tx, {
+        orgId: input.orgId,
+        messageId: input.messageId,
+        channel: input.channel,
+        toE164: input.toE164,
+      });
+      if (covered) return { ok: true, decision: { outcome: 'ok', reason: 'ok' } };
       const reserved = await reserve(tx, {
         orgId: input.orgId,
         amountMicros: messageCostMicros(input.channel),
@@ -101,17 +118,54 @@ export interface SettleMessageInput {
  * Every other status, an inbound message (free in Phase 1) and a message without a hold (sent
  * before message costs) change nothing. The ledger settles a hold at most once, so a
  * read after a capture, or a failure after one, returns the first settlement and posts nothing.
+ * A message sent on an included text (an edition's) has no wallet hold: its included hold is
+ * closed by the same rules instead.
  */
-export async function settleMessageCost(tx: Tx, input: SettleMessageInput): Promise<void> {
+export async function settleMessageCost(
+  tx: Tx,
+  input: SettleMessageInput,
+  included: IncludedUsage,
+): Promise<void> {
   if (input.direction !== 'outbound') return;
   const capture =
     input.status === 'delivered' ||
     input.status === 'read' ||
     (input.status === 'sent' && input.final === true);
   if (!capture && input.status !== 'failed') return;
+  await closeMessageHolds(
+    tx,
+    { orgId: input.orgId, messageId: input.messageId, capture: capture ? input.channel : null },
+    included,
+  );
+}
+
+export interface CloseMessageHoldsInput {
+  orgId: string;
+  messageId: string;
+  /** Captures at this channel's rate; null releases. */
+  capture: MessagingChannel | null;
+}
+
+/**
+ * Closes whatever holds the message has: its included hold (an edition's) and its wallet hold.
+ * Each close is keyed by the message, so closing again, by either path, posts nothing new. Used
+ * by the status rules above and by the sweep of holds that never got a closing receipt
+ * (messaging/hold-sweep.ts).
+ */
+export async function closeMessageHolds(
+  tx: Tx,
+  input: CloseMessageHoldsInput,
+  included: IncludedUsage,
+): Promise<void> {
+  const capture = input.capture !== null;
+  await included.settleMessage(tx, {
+    orgId: input.orgId,
+    messageId: input.messageId,
+    capture,
+  });
   const hold = await reservationOf(tx, input.orgId, input.messageId);
   if (!hold) return;
-  const costMicros = capture ? messageCostMicros(input.channel) : 0;
+  const costMicros = input.capture === null ? 0 : messageCostMicros(input.capture);
   const entry = await settleReservation(tx, {
     orgId: input.orgId,
     reservationId: hold.id,
@@ -122,10 +176,11 @@ export async function settleMessageCost(tx: Tx, input: SettleMessageInput): Prom
     refType: 'message',
     refId: input.messageId,
   });
-  // nextStatus never moves a delivered or read message to failed (or back). The one legal case is a
-  // failure after a final `sent` captured: the capture stands (Telnyx billed it), and the warning
-  // flags a provider that reported past its final event. Any other close of the other kind means
-  // a bug. Say so, with ids and kinds only, as the call settle does.
+  // nextStatus never moves a delivered or read message to failed (or back). The legal cases are a
+  // failure after a capture by a final `sent` or by the sweep of a message the provider took: the
+  // capture stands (Telnyx billed it), and the warning flags a provider that reported past what
+  // was taken as final. Any other close of the other kind means a bug. Say so, with ids and kinds
+  // only, as the call settle does.
   const expectedKind = capture ? 'capture' : 'release';
   if (entry.kind !== expectedKind || (capture && entry.balanceDeltaMicros !== -costMicros)) {
     logger.warn('ledger.settle_mismatch', {

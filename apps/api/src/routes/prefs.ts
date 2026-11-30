@@ -1,6 +1,6 @@
 import { createRoute, OpenAPIHono } from '@hono/zod-openapi';
 import { userPrefs, withTenant } from '@knoqra/db';
-import { announceNewsletterChange } from '../email/newsletter';
+import { announceNewsletterChange, holdNewsletterOptIn } from '../email/newsletter';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, ok, okEnvelope } from '../lib/envelope';
 import { loadPrefs, Prefs, UpdatePrefs } from '../lib/prefs';
@@ -55,6 +55,7 @@ export const prefs = new OpenAPIHono<AppEnv>()
 
     // The key is always the session user: nothing in the request can name another user.
     const now = new Date();
+    const { user } = c.var.session;
     // The newsletter choice keeps its own timestamp: the consent record.
     const stamped =
       changes.newsletter === undefined ? changes : { ...changes, newsletterUpdatedAt: now };
@@ -68,10 +69,20 @@ export const prefs = new OpenAPIHono<AppEnv>()
           set: { ...stamped, updatedAt: now },
         });
       await insertUserAudit(tx, tenant, 'user.prefs.update', fields);
+      // An opt-in on an address nobody has confirmed is held back until it is confirmed
+      // (auth/email-confirmed.ts passes it on then): the list would mail that address the name
+      // typed at sign-up. An opt-out always goes through.
+      if (changes.newsletter === true && !before.newsletter && !user.emailVerified) {
+        await holdNewsletterOptIn(tx, tenant.userId, now);
+      }
       return { saved: await loadPrefs(tx, tenant.userId), newsletterBefore: before.newsletter };
     });
-    if (changes.newsletter !== undefined && changes.newsletter !== newsletterBefore) {
-      const { user } = c.var.session;
+    const listMayHear = !changes.newsletter || user.emailVerified;
+    if (
+      changes.newsletter !== undefined &&
+      changes.newsletter !== newsletterBefore &&
+      listMayHear
+    ) {
       c.executionCtx.waitUntil(
         announceNewsletterChange(c.env, {
           userId: tenant.userId,

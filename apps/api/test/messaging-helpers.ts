@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers';
-import { type Tx, withTenant } from '@knoqra/db';
+import { conversation, type Tx, withTenant } from '@knoqra/db';
 import {
   FakeProvider,
   fakeMessageEvent,
@@ -7,8 +7,10 @@ import {
   type ProviderEventType,
   toFakeWebhookBody,
 } from '@knoqra/providers';
+import { eq } from 'drizzle-orm';
 import { expect, vi } from 'vitest';
 import type { Env } from '../src/env';
+import { insertMessage } from '../src/messaging/store';
 import { handleProviderEvents } from '../src/queue/consumer';
 import { ingestWebhook } from '../src/routes/webhooks';
 import { api, get, post, signUp, uniqueEmail, withAppDb } from './helpers';
@@ -94,6 +96,34 @@ export async function consentedThread(
     await post('/api/v1/conversations', org.cookie, { contactId: contact.id, channel }),
   );
   return { contactId: contact.id, conversationId: conv.id, phone };
+}
+
+/** An inbound WhatsApp message with a wamid, which opens the window and can be replied to. */
+export async function inboundWhatsApp(
+  org: MessagingOrg,
+  t: MessagingThread,
+  body = 'Is it fixed?',
+) {
+  const wamid = `wamid.${crypto.randomUUID().replaceAll('-', '')}`;
+  const row = await tenantTx(org, async (tx) => {
+    const [conv] = await tx
+      .select()
+      .from(conversation)
+      .where(eq(conversation.id, t.conversationId));
+    if (!conv) throw new Error('no conversation');
+    return insertMessage(tx, {
+      orgId: org.orgId,
+      conversation: conv,
+      direction: 'inbound',
+      body,
+      status: 'received',
+      provider: 'fake',
+      providerMessageId: `pm_${crypto.randomUUID().replaceAll('-', '')}`,
+      occurredAt: new Date(),
+      channelMessageId: wamid,
+    });
+  });
+  return { id: row.id, wamid };
 }
 
 export const tenantTx = <T>(org: MessagingOrg, fn: (tx: Tx) => Promise<T>) =>

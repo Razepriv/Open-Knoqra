@@ -9,6 +9,7 @@ import type { Env } from '../env';
 import { CALL_ID_PATTERN } from '../lib/call-json';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { fakeProviderEnabled } from '../lib/fake-provider';
 import { safeText } from '../lib/schemas';
 import { loadVoiceChoice } from '../lib/voice-provider';
 import { ingestWebhook } from './webhooks';
@@ -103,9 +104,8 @@ const inboundRoute = createRoute({
   },
 });
 
-/** The dev driver exists only outside production and with the fake webhook secret configured. */
-const driverAvailable = (env: Env): boolean =>
-  env.APP_ENV !== 'production' && Boolean(env.FAKE_WEBHOOK_SECRET);
+/** The dev driver exists only where the deployment runs the fake provider (lib/fake-provider.ts). */
+const driverAvailable = (env: Env): boolean => fakeProviderEnabled(env);
 
 /**
  * Runs before route validation, so a production deployment answers every `/api/v1/dev/*` request

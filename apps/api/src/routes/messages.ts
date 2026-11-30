@@ -4,6 +4,7 @@ import { asc, eq } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { limitedResponse, limitTaker, RULES } from '../lib/rate-limit';
 import { safeText } from '../lib/schemas';
 import { auditMessagingAlone } from '../messaging/audit';
 import { type MessageDetailJson, MessageDetailSchema, MessageSchema } from '../messaging/json';
@@ -84,6 +85,7 @@ const reactionRoute = createRoute({
     404: errorResponse('No such message in the active organization'),
     409: errorResponse('No active organization'),
     422: errorResponse('Not a reactable message, too old, or sending is not allowed now'),
+    429: errorResponse('Too many requests'),
   },
 });
 
@@ -147,10 +149,17 @@ export const messages = new OpenAPIHono<AppEnv>()
     const { id } = c.req.valid('param');
     const { emoji } = c.req.valid('json');
     const result = await setReaction(
-      { db, env: c.env, tenant, background: (task) => c.executionCtx.waitUntil(task) },
+      {
+        db,
+        env: c.env,
+        tenant,
+        background: (task) => c.executionCtx.waitUntil(task),
+        takeSendLimit: limitTaker(c, RULES.message_send),
+      },
       id,
       emoji.trim(),
     );
+    if (result.kind === 'limited') return limitedResponse(c);
     if (result.kind === 'error') return fail(c, result.status, result.code, result.message);
     return ok(c, result.message, 200);
   })

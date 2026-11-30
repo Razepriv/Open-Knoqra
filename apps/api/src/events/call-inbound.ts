@@ -7,17 +7,23 @@ import {
   member,
   providerNumberRoute,
   type Tx,
+  withTenant,
 } from '@knoqra/db';
 import type { NormalizedCallEvent } from '@knoqra/providers';
 import { and, asc, eq, isNull, sql } from 'drizzle-orm';
+import { ownsActiveNumber } from '../connectors/store';
 import type { Env } from '../env';
+import { logger } from '../lib/logger';
 
 /** The constraint a concurrent first create of the same inbound call loses on. */
 export const CALL_ROUTE_PROVIDER_ID_UNIQUE = 'call_route_provider_provider_call_id_unique';
 
 /**
  * The organization a new inbound call belongs to: the fake provider's org hint (outside production
- * only) wins; otherwise the dialed number's provider_number_route.
+ * only) wins; otherwise the dialed number's provider_number_route. A Telnyx route counts only while
+ * the number is still an active number of that workspace's last sync: a route claimed without that
+ * proof, or kept after the number left (to another customer on the shared account, say), never
+ * hands a call to a workspace that does not own the number. Such a call is parked.
  */
 export async function inboundOrg(
   db: Database,
@@ -33,7 +39,16 @@ export async function inboundOrg(
       and(eq(providerNumberRoute.provider, event.provider), eq(providerNumberRoute.e164, event.to)),
     )
     .limit(1);
-  return numberRoute?.orgId ?? null;
+  if (!numberRoute) return null;
+  if (event.provider !== 'telnyx') return numberRoute.orgId;
+  const owned = await withTenant(db, numberRoute.orgId, (tx) =>
+    ownsActiveNumber(tx, 'telnyx', event.to),
+  );
+  if (!owned) {
+    logger.warn('call.inbound_route_not_owned', { provider: event.provider });
+    return null;
+  }
+  return numberRoute.orgId;
 }
 
 function randomHex(bytes: number): string {

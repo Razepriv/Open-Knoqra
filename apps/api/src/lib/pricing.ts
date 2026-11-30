@@ -1,5 +1,6 @@
 import { VOICE_RATE_MICROS_PER_MINUTE } from '@knoqra/core';
 import type { Env } from '../env';
+import { type IncludedUsage, includedUsageOf, NO_INCLUDED_USAGE } from './included-usage';
 
 /** The destination a per-destination price was read for. */
 export interface QuotedDestination {
@@ -52,9 +53,14 @@ export function pricingOf(env: Pick<Env, 'EXTENSIONS'>): CallPricing {
 /** How a call is billed beyond its price per minute. */
 export interface CallBilling {
   platformFeeMicrosPerMinute: number;
+  /** Minutes drawn before the wallet (an edition's included minutes); the core has none. */
+  included: IncludedUsage;
 }
 
-export const NO_PLATFORM_FEE: CallBilling = { platformFeeMicrosPerMinute: 0 };
+export const NO_PLATFORM_FEE: CallBilling = {
+  platformFeeMicrosPerMinute: 0,
+  included: NO_INCLUDED_USAGE,
+};
 
 /** The fee per billed call minute, in micros (0: none). */
 export function platformFeeRate(env: Env): number {
@@ -62,7 +68,7 @@ export function platformFeeRate(env: Env): number {
 }
 
 export function callBillingOf(env: Env): CallBilling {
-  return { platformFeeMicrosPerMinute: platformFeeRate(env) };
+  return { platformFeeMicrosPerMinute: platformFeeRate(env), included: includedUsageOf(env) };
 }
 
 /** The price of calling `toE164` from the caller id `fromE164`, or null when it is not offered. */

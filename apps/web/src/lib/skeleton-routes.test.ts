@@ -8,6 +8,7 @@ describe('authSkeletonFor', () => {
     expect(authSkeletonFor('/forgot-password')).toBe('forgot-password');
     expect(authSkeletonFor('/reset-password')).toBe('reset-password');
     expect(authSkeletonFor('/two-factor')).toBe('two-factor');
+    expect(authSkeletonFor('/confirm-email')).toBe('confirm-email');
   });
 
   it('is null for signed-in pages and look-alikes', () => {

@@ -1,9 +1,45 @@
-# Cache policy for the Desk's static assets (Workers Static Assets).
-# Hashed files under /assets/ never change once built, so they are immutable and cached for a year.
-# The HTML shell and SPA routes must revalidate so a new deploy is picked up at once.
-# /api/* never reaches assets: the Worker answers it, and it sends no-store itself.
+# Response headers for the Desk's static assets (Workers Static Assets). /api/* never reaches
+# assets: the Worker sends it to the API, which sets its own headers (no-store, its own CSP).
+#
+# Cache policy. Hashed files under /assets/ never change once built, so they are immutable and
+# cached for a year. The HTML shell and SPA routes must revalidate so a new deploy is picked up at
+# once.
+#
+# Security headers, on every path:
+# - HSTS for a year, the same value as the marketing site and the API.
+# - Referrer-Policy no-referrer, the same as the meta tag in index.html: reset links carry a
+#   one-time token in the address.
+# - Permissions-Policy: the microphone for calls and the camera for the identity check's selfie,
+#   both on this origin only. `payment` is left at the browser default, so a payment window the
+#   Desk opens keeps working.
+# - Content-Security-Policy, enforced: the full policy. Scripts only from this origin and by hash,
+#   no framing, no plugins, no <base> tricks, forms post only here, and every other load and request
+#   limited to the origins below. The placeholder in script-src becomes the SHA-256 of each inline
+#   script in dist/index.html, and an edition's own sources are added, by
+#   scripts/security-headers.mjs after `vite build`. An edition may keep a directive it cannot yet
+#   prove safe in a Content-Security-Policy-Report-Only line of its own (the same script). Deploy
+#   only a build made with `pnpm --filter @knoqra/web build`.
+# - The realtime socket (wss:// on this host) is covered by 'self'. Where a browser does not match
+#   'self' to wss:, the socket is refused: the Desk works without live updates, and the Inbox polls.
+# - Pages the Desk sends people to (the license issuer, a partner's page, a new tab) are top-level
+#   navigations, which the policy does not restrict.
+#
+# Origins in the policy, and why:
+# - wss://rtc.telnyx.com and https://rtc.telnyx.com: Telnyx WebRTC signaling, and the SDK posting its
+#   call reports. Its STUN and TURN servers are not covered by CSP.
+# - cdn.plivo.com (audio worklet, ring tones), Plivo signaling and call stats.
+# - *.sentry.io and *.posthog.com: error reports and analytics, when VITE_SENTRY_DSN or
+#   VITE_POSTHOG_KEY is set. A self-hosted Sentry or PostHog needs its host added here.
+# - blob: and data:: voice notes, identity documents and photos made in the browser, small inlined
+#   assets and QR codes.
 /*
   Cache-Control: no-cache
+  Strict-Transport-Security: max-age=31536000
+  X-Content-Type-Options: nosniff
+  X-Frame-Options: DENY
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(self), microphone=(self), geolocation=(), usb=(), browsing-topics=()
+  Content-Security-Policy: default-src 'self'; script-src 'self' INLINE_SCRIPT_HASHES https://cdn.plivo.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; media-src 'self' blob: data: https://cdn.plivo.com; connect-src 'self' wss://rtc.telnyx.com https://rtc.telnyx.com wss://client.plivo.com wss://client-fb.plivo.com wss://insights.plivo.com https://stats.plivo.com https://nimbus.plivo.com https://*.sentry.io https://*.posthog.com; worker-src 'self' blob:; manifest-src 'self'; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'
 /assets/*
   ! Cache-Control
   Cache-Control: public, max-age=31536000, immutable

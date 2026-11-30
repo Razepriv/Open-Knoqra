@@ -10,7 +10,7 @@ import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { callBillingOf } from '../lib/pricing';
 import { publish } from '../lib/realtime';
 import { safeText } from '../lib/schemas';
-import { grantsStarterCredit, loadVoiceChoice } from '../lib/voice-provider';
+import { grantsStarterCredit, loadConnection, selectVoiceProvider } from '../lib/voice-provider';
 import { editionOf } from '../license/edition';
 import {
   credit,
@@ -201,7 +201,8 @@ export function manualCreditAllowed(env: Pick<Env, 'KNOQRA_EDITION' | 'APP_ENV'>
 
 /** Creates the wallet on first use (with the development starter credit when it applies). */
 export async function openWallet(tx: Tx, env: Env, orgId: string) {
-  const choice = await loadVoiceChoice(tx, env);
+  // Only the fake provider grants credit: no edition needs to judge the connection here.
+  const choice = selectVoiceProvider(env, await loadConnection(tx));
   return ensureWallet(tx, orgId, { starterCredit: grantsStarterCredit(env, choice) });
 }
 

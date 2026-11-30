@@ -1,10 +1,15 @@
 import { createDb, type Database, withTenant } from '@knoqra/db';
 import { connectionString, type Env } from '../env';
+import { purgeUnattributedRawEvents } from '../events/raw-event';
 import { runStaleCallSweep } from '../events/stale-calls';
+import { logger } from '../lib/logger';
 import { publish } from '../lib/realtime';
 import { sweepOrgDispatch } from '../messaging/dispatch-sweep';
+import { sweepOrgDrafts } from '../messaging/drafts';
+import { sweepOrgMessageHolds } from '../messaging/hold-sweep';
 import { hasTelnyxCredential } from '../messaging/senders';
 import { advanceSmsRegistration } from '../messaging/sms-registration';
+import { whatsappTemplateSyncOrg } from '../messaging/whatsapp-templates';
 import { pollOrgBalance } from '../services/balance-poll';
 import { completeOrgPendingOrders, syncNumbersAndOrders } from '../services/number-purchase';
 import { reconcileOrgDay } from '../services/reconcile';
@@ -17,7 +22,11 @@ export interface CronJob {
   cron: string;
   /** The health check reads the job as late once this many minutes pass without a run. */
   maxIntervalMinutes: number;
-  run(env: Env, ctx: ExecutionContext): Promise<void>;
+  /**
+   * `scheduledAt` is when the invocation was scheduled (the trigger's `scheduledTime`), the same
+   * for every job on the expression however long the jobs before this one took.
+   */
+  run(env: Env, ctx: ExecutionContext, scheduledAt: Date): Promise<void>;
 }
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
@@ -164,6 +173,99 @@ export const messagingStatusJob: CronJob = {
   run: (env) => runMessagingStatus(env),
 };
 
+export async function runWhatsAppTemplateSync(env: Env): Promise<void> {
+  if (env.PROVIDER !== 'telnyx') return;
+  const handle = createDb(connectionString(env));
+  try {
+    await forEachOrganization(handle.db, async (orgId) => {
+      await whatsappTemplateSyncOrg(handle.db, env, orgId);
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Reads Meta's verdict on WhatsApp templates (messaging/whatsapp-templates.ts): every 5 minutes for
+ * a workspace with a template in review, hourly for a paused one, daily for the rest.
+ */
+export const whatsappTemplateSyncJob: CronJob = {
+  name: 'whatsapp-template-sync',
+  cron: '*/5 * * * *',
+  maxIntervalMinutes: 15,
+  run: (env) => runWhatsAppTemplateSync(env),
+};
+
+/** Removes unsent uploads older than 24 hours from object storage and the database (messaging/drafts.ts). */
+export async function runDraftSweep(env: Env): Promise<void> {
+  if (!env.MEDIA) return;
+  const handle = createDb(connectionString(env));
+  try {
+    await forEachOrganization(handle.db, async (orgId) => {
+      await sweepOrgDrafts(handle.db, env, orgId);
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Unsent files are kept 24 hours; every 30 minutes removes them within half an hour after that. */
+export const mediaDraftSweepJob: CronJob = {
+  name: 'media-draft-sweep',
+  cron: '*/30 * * * *',
+  maxIntervalMinutes: 90,
+  run: (env) => runDraftSweep(env),
+};
+
+/**
+ * Closes message holds that never got a closing status (messaging/hold-sweep.ts). `opts` exists
+ * for tests; production omits it.
+ */
+export async function runMessageHoldSweep(env: Env, opts?: { now?: Date }): Promise<void> {
+  const handle = createDb(connectionString(env));
+  try {
+    await forEachOrganization(handle.db, async (orgId) => {
+      await sweepOrgMessageHolds(handle.db, env, orgId, opts?.now);
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Holds are closed a week after they were placed (a WhatsApp message the provider took, after 31
+ * days); every 30 minutes keeps that close to on time.
+ */
+export const messageHoldSweepJob: CronJob = {
+  name: 'message-hold-sweep',
+  cron: '*/30 * * * *',
+  maxIntervalMinutes: 90,
+  run: (env) => runMessageHoldSweep(env),
+};
+
+/**
+ * Deletes raw provider events that reached no workspace once they are 7 days old
+ * (events/raw-event.ts). `opts` exists for tests; production omits it.
+ */
+export async function runRawEventPurge(env: Env, opts?: { now?: Date }): Promise<void> {
+  const handle = createDb(connectionString(env));
+  try {
+    const purged = await purgeUnattributedRawEvents(handle.db, opts?.now);
+    // A count only: never ids or bodies.
+    if (purged > 0) logger.info('raw_events.purged', { count: purged });
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Raw events no workspace took are kept 7 days; once a day removes those past that. */
+export const rawEventPurgeJob: CronJob = {
+  name: 'raw-event-purge',
+  cron: '15 3 * * *',
+  maxIntervalMinutes: 1500,
+  run: (env) => runRawEventPurge(env),
+};
+
 /**
  * Scheduled jobs. Several may share a cron expression: each runs (and is recorded) in turn. A
  * stream that adds an expression adds it to `triggers.crons` in wrangler.jsonc (every env block).
@@ -174,4 +276,8 @@ export const CRON_JOBS: readonly CronJob[] = [
   reconcileJob,
   messageDispatchSweepJob,
   messagingStatusJob,
+  whatsappTemplateSyncJob,
+  mediaDraftSweepJob,
+  messageHoldSweepJob,
+  rawEventPurgeJob,
 ];

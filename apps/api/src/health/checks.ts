@@ -3,6 +3,7 @@ import { and, count, inArray, isNull, min, sql } from 'drizzle-orm';
 import { realProvidersOn } from '../connectors/registry';
 import type { CronJob } from '../cron/jobs';
 import type { Env } from '../env';
+import { fakeProviderEnabled } from '../lib/fake-provider';
 import { logger } from '../lib/logger';
 import { type ConfigIssue, readObservabilityConfig } from '../observability/config';
 import type { CheckData, CheckOutcome, HealthCheck, HealthContext } from './types';
@@ -203,8 +204,8 @@ export const providerCheck: HealthCheck = {
   label: 'Provider',
   critical: false,
   async run({ env }) {
-    // Mirrors webhooks.ts: the fake provider is live outside production when its secret is set.
-    const data = { fakeProvider: Boolean(env.FAKE_WEBHOOK_SECRET) && env.APP_ENV !== 'production' };
+    // Mirrors webhooks.ts: whether this deployment runs the fake provider (lib/fake-provider.ts).
+    const data = { fakeProvider: fakeProviderEnabled(env) };
     if (telnyxConfigured(env)) return { status: 'ok', detail: 'Connected', data };
     return { status: 'off', detail: 'Not connected', data };
   },

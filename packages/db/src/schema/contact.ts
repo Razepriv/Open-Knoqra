@@ -56,6 +56,11 @@ export const contact = pgTable(
     uniqueIndex('contact_organization_id_phone_e164_unique')
       .on(table.organizationId, table.phoneE164)
       .where(sql`merged_into_id is null`),
+    // Merged contacts that still hold a number as history: a call to that number reads consent
+    // from their merge targets (apps/api/src/services/calls.ts).
+    index('contact_merged_phone_idx')
+      .on(table.organizationId, table.phoneE164)
+      .where(sql`merged_into_id is not null`),
     // '' is what app.org_id reverts to after a tenant transaction; it must never be a tenant.
     check('contact_organization_id_not_empty', sql`${table.organizationId} <> ''`),
     // The partial predicates repeat the list route's archivedCondition so the planner can prove

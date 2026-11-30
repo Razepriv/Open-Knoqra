@@ -38,8 +38,8 @@ export interface WelcomeFacts {
 }
 
 /**
- * Reads what the welcome email shows about the new workspace. Runs during the sign-up request:
- * the request's database handle is closed once the response is sent.
+ * Reads what the welcome email shows about the new workspace. Runs during the request that
+ * confirms the email address: the request's database handle is closed once the response is sent.
  */
 export async function welcomeFacts(
   env: Env,

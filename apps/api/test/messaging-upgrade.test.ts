@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers';
-import { conversation, message, messageAttachment, messageReaction } from '@knoqra/db';
+import { conversation, ledgerEntry, message, messageAttachment, messageReaction } from '@knoqra/db';
 import type {
   AuthorizedWhatsAppReaction,
   AuthorizedWhatsAppRequest,
@@ -9,14 +9,14 @@ import { and, eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import { setReaction } from '../src/messaging/reactions';
 import { dispatchMessage, sendMessage } from '../src/messaging/send';
-import { insertMessage } from '../src/messaging/store';
 import { get, withAppDb } from './helpers';
 import {
   consentedThread,
   data,
   deliverFakeEvent,
+  inboundWhatsApp,
   type MessagingOrg,
-  type MessagingThread,
+  put,
   sandboxOrg,
   tenantOf,
   tenantTx,
@@ -50,30 +50,6 @@ function recordingProvider() {
     },
   };
   return { provider, sends, reactions };
-}
-
-/** An inbound WhatsApp message with a wamid, which opens the window and can be replied to. */
-async function inboundWhatsApp(org: MessagingOrg, t: MessagingThread, body = 'Is it fixed?') {
-  const wamid = `wamid.${crypto.randomUUID().replaceAll('-', '')}`;
-  const row = await tenantTx(org, async (tx) => {
-    const [conv] = await tx
-      .select()
-      .from(conversation)
-      .where(eq(conversation.id, t.conversationId));
-    if (!conv) throw new Error('no conversation');
-    return insertMessage(tx, {
-      orgId: org.orgId,
-      conversation: conv,
-      direction: 'inbound',
-      body,
-      status: 'received',
-      provider: 'fake',
-      providerMessageId: `pm_${crypto.randomUUID().replaceAll('-', '')}`,
-      occurredAt: new Date(),
-      channelMessageId: wamid,
-    });
-  });
-  return { id: row.id, wamid };
 }
 
 let org: MessagingOrg;
@@ -243,6 +219,65 @@ describe('reactions', () => {
     );
     if (result.kind !== 'ok') throw new Error(`unexpected ${result.kind}`);
     expect(result.message.reactions).toMatchObject([{ emoji: '❤️', status: 'failed' }]);
+  });
+
+  it('sends nothing again while the same reaction is already sent, and retries a failed one', async () => {
+    const t = await consentedThread(org, 'whatsapp');
+    const inbound = await inboundWhatsApp(org, t);
+    const { provider, reactions } = recordingProvider();
+    const react = (emoji: string, p: MessagingProvider = provider) =>
+      withAppDb((db) =>
+        setReaction({ db, env, tenant: tenantOf(org), provider: p }, inbound.id, emoji),
+      );
+    for (let i = 0; i < 3; i += 1) {
+      const again = await react('👍');
+      if (again.kind !== 'ok') throw new Error(`unexpected ${again.kind}`);
+      expect(again.message.reactions).toEqual([
+        { emoji: '👍', direction: 'outbound', status: 'sent' },
+      ]);
+    }
+    expect(reactions.map((r) => r.emoji)).toEqual(['👍']);
+
+    const failing: MessagingProvider = {
+      ...provider,
+      sendWhatsAppReaction: async () => {
+        throw new Error('upstream 500');
+      },
+    };
+    const failed = await react('❤️', failing);
+    if (failed.kind !== 'ok') throw new Error(`unexpected ${failed.kind}`);
+    expect(failed.message.reactions).toMatchObject([{ emoji: '❤️', status: 'failed' }]);
+    // A failed reaction never reached the contact, so the same emoji is sent again.
+    const retried = await react('❤️');
+    if (retried.kind !== 'ok') throw new Error(`unexpected ${retried.kind}`);
+    expect(retried.message.reactions).toMatchObject([{ emoji: '❤️', status: 'sent' }]);
+    expect(reactions.map((r) => r.emoji)).toEqual(['👍', '❤️']);
+  });
+
+  it('is not charged, and is refused once the contact opts out', async () => {
+    const t = await consentedThread(org, 'whatsapp');
+    const inbound = await inboundWhatsApp(org, t);
+    const { provider, reactions } = recordingProvider();
+    const ledgerRows = () =>
+      tenantTx(org, (tx) => tx.select({ id: ledgerEntry.id }).from(ledgerEntry));
+    const before = await ledgerRows();
+    const sent = await withAppDb((db) =>
+      setReaction({ db, env, tenant: tenantOf(org), provider }, inbound.id, '👍'),
+    );
+    expect(sent.kind).toBe('ok');
+    // Owner's decision: a reaction is not charged to the wallet.
+    expect(await ledgerRows()).toEqual(before);
+
+    const optedOut = await put(`/api/v1/contacts/${t.contactId}/permissions/whatsapp`, org.cookie, {
+      status: 'opted_out',
+      evidence: 'Asked to stop',
+    });
+    expect(optedOut.status).toBe(200);
+    const refused = await withAppDb((db) =>
+      setReaction({ db, env, tenant: tenantOf(org), provider }, inbound.id, '❤️'),
+    );
+    expect(refused).toMatchObject({ kind: 'error', status: 422, code: 'send_blocked' });
+    expect(reactions).toHaveLength(1);
   });
 
   it('refuses text, outbound targets and a closed window', async () => {

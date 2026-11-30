@@ -1,8 +1,15 @@
-import { type PhoneNumberRow, phoneNumber, providerCredential, type Tx } from '@knoqra/db';
+import {
+  type PhoneNumberRow,
+  phoneNumber,
+  providerCredential,
+  providerNumberRoute,
+  type Tx,
+} from '@knoqra/db';
 import type { NumbersProvider, ProviderNumber } from '@knoqra/providers';
 import { and, eq, inArray, ne, sql } from 'drizzle-orm';
-import { claimNumber } from '../connectors/store';
+import { claimNumber, dropRoutes, NumberConflictError } from '../connectors/store';
 import type { Tenant } from '../lib/context';
+import { logger } from '../lib/logger';
 import { refreshTelnyxSenders } from '../messaging/senders';
 
 export type AssignedUse = PhoneNumberRow['assignedUse'];
@@ -35,6 +42,7 @@ function columnsOf(n: ProviderNumber, now: Date) {
           whatsappStatus: n.whatsapp,
           whatsappDisplayName: n.whatsappDetail?.displayName ?? null,
           whatsappQualityRating: n.whatsappDetail?.qualityRating ?? null,
+          whatsappWabaId: n.whatsappDetail?.wabaId ?? null,
         };
   return {
     e164: n.e164,
@@ -60,6 +68,11 @@ function insertColumnsOf(n: ProviderNumber, now: Date) {
 /**
  * Reads the provider's numbers and upserts them on (org, provider, provider_number_id). A number
  * the provider no longer lists becomes `inactive` and `unassigned`; it is never deleted.
+ *
+ * `listedAt` is when the provider's list was read. Callers read it outside the transaction, so
+ * another sync (a purchase's, say) may have committed a newer list since: a row that sync saw
+ * (`lastSyncedAt` after `listedAt`) is not judged by this older list, so a stale list never takes
+ * away a number just bought, its inbound route or its caller id.
  */
 export async function syncNumbers(
   tx: Tx,
@@ -67,8 +80,10 @@ export async function syncNumbers(
   provider: NumberProviderKind,
   numbers: NumbersProvider,
   now: Date,
+  opts: { listedAt?: Date } = {},
 ): Promise<SyncResult> {
   await lockNumbers(tx, orgId);
+  const listedAt = opts.listedAt ?? new Date();
   const listed = await numbers.listNumbers();
   const existing = await tx.select().from(phoneNumber);
   const byProviderId = new Map(
@@ -82,6 +97,9 @@ export async function syncNumbers(
     const current = byProviderId.get(n.providerNumberId) ?? byE164.get(n.e164);
     if (current) {
       seen.add(current.id);
+      // A newer list already wrote this row: an older one never overwrites it (it would bring back
+      // a number released since, or an old status).
+      if (current.lastSyncedAt !== null && current.lastSyncedAt > listedAt) continue;
       await tx
         .update(phoneNumber)
         .set({ ...columnsOf(n, now), provider, providerNumberId: n.providerNumberId })
@@ -102,9 +120,11 @@ export async function syncNumbers(
     }
   }
 
-  const gone = existing.filter(
-    (r) => r.provider === provider && !seen.has(r.id) && r.status !== 'inactive',
+  // Rows this list may judge: this provider's, and not seen by a newer list than this one.
+  const judged = existing.filter(
+    (r) => r.provider === provider && !(r.lastSyncedAt !== null && r.lastSyncedAt > listedAt),
   );
+  const gone = judged.filter((r) => !seen.has(r.id) && r.status !== 'inactive');
   if (gone.length > 0) {
     await tx
       .update(phoneNumber)
@@ -117,6 +137,16 @@ export async function syncNumbers(
       );
     result.deactivated = gone.length;
   }
+  // Every number the provider no longer lists has left the workspace, now or at an earlier sync:
+  // its inbound route and its use as the caller id go with it, so a workspace that gets the number
+  // next receives its calls. A number still listed keeps them, whatever its status.
+  await dropRoutes(
+    tx,
+    orgId,
+    provider,
+    judged.filter((r) => !seen.has(r.id)).map((r) => r.e164),
+  );
+  await restoreRoutes(tx, orgId, provider, listed, byProviderId, byE164);
   // Live senders follow the synced numbers (ruling AQ); a fake sync has no telnyx numbers.
   if (provider === 'telnyx') {
     await refreshTelnyxSenders(tx, {
@@ -127,15 +157,52 @@ export async function syncNumbers(
   return result;
 }
 
+/**
+ * Gives back the inbound route of every active number the workspace uses (any use but
+ * `unassigned`) that has none: the sync just proved the workspace holds it. Before the routes
+ * fix, claiming one number deleted the workspace's other routes, so a number could be in use
+ * with no route and its calls parked. A route another workspace holds is left alone.
+ */
+async function restoreRoutes(
+  tx: Tx,
+  orgId: string,
+  provider: NumberProviderKind,
+  listed: readonly ProviderNumber[],
+  byProviderId: ReadonlyMap<string, PhoneNumberRow>,
+  byE164: ReadonlyMap<string, PhoneNumberRow>,
+): Promise<void> {
+  if (provider === 'fake') return;
+  const inUse = listed
+    .filter((n) => n.status === 'active')
+    .filter((n) => {
+      const row = byProviderId.get(n.providerNumberId) ?? byE164.get(n.e164);
+      return row !== undefined && row.assignedUse !== 'unassigned';
+    })
+    .map((n) => n.e164);
+  if (inUse.length === 0) return;
+  // The route table has no RLS: the insert names this organization, and never replaces a route.
+  const restored = await tx
+    .insert(providerNumberRoute)
+    .values(inUse.map((e164) => ({ provider, e164, organizationId: orgId })))
+    .onConflictDoNothing()
+    .returning({ e164: providerNumberRoute.e164 });
+  if (restored.length > 0) {
+    // A count only: never the numbers.
+    logger.info('numbers.routes_restored', { orgId, provider, count: restored.length });
+  }
+}
+
 export type AssignResult =
   | { kind: 'ok'; row: PhoneNumberRow }
   | { kind: 'not_found' }
   | { kind: 'invalid_state' };
 
 /**
- * Sets how a number is used. A calls use is exclusive: any other number holding one loses it. A
- * provider number given a calls use becomes the caller id and claims its inbound route; the claim
- * throws NumberConflictError (rolling the transaction back) when another workspace owns it.
+ * Sets how a number is used. A calls use is exclusive: any other number holding one loses it, but
+ * keeps its inbound route (its calls still reach the workspace). A provider number given a calls
+ * use becomes the caller id and claims its inbound route; the claim throws NumberConflictError
+ * (rolling the transaction back) when another workspace owns it. A messages use claims the route
+ * too when no other workspace holds it, so every number the workspace uses receives its calls.
  */
 export async function assignNumber(
   tx: Tx,
@@ -163,6 +230,13 @@ export async function assignNumber(
         .update(providerCredential)
         .set({ callerIdE164: row.e164 })
         .where(eq(providerCredential.provider, row.provider));
+    }
+  } else if (use === 'messages' && row.provider !== 'fake') {
+    try {
+      await claimNumber(tx, tenant.orgId, row.e164, row.provider);
+    } catch (error) {
+      // Another workspace takes this number's calls: the messages use does not need them.
+      if (!(error instanceof NumberConflictError)) throw error;
     }
   }
   const [updated] = await tx

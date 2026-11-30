@@ -508,6 +508,8 @@ export async function syncNumbersAndOrders(
   actor: Tenant | null,
   opts: { fetch?: typeof fetch } = {},
 ): Promise<number> {
+  // Before access opens: a managed workspace's access fixes the numbers it may list.
+  const listedAt = new Date();
   const access = await withTenant(db, orgId, (tx) =>
     openProviderAccess(tx, env, orgId, opts.fetch ? { fetch: opts.fetch } : {}),
   );
@@ -516,7 +518,7 @@ export async function syncNumbersAndOrders(
   const prefetched: NumbersProvider = { listNumbers: async () => listed };
   const now = new Date();
   const done = await withTenant(db, orgId, async (tx) => {
-    await syncNumbers(tx, orgId, access.kind, prefetched, now);
+    await syncNumbers(tx, orgId, access.kind, prefetched, now, { listedAt });
     const completed = await completePendingOrders(tx, orgId, actor);
     const summary =
       completed > 0

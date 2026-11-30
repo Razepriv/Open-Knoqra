@@ -26,6 +26,10 @@ describe('CRON_JOBS', () => {
       { name: 'ledger-reconcile', cron: '15 3 * * *', maxIntervalMinutes: 1500 },
       { name: 'message-dispatch-sweep', cron: '*/5 * * * *', maxIntervalMinutes: 5 },
       { name: 'messaging-status', cron: '*/30 * * * *', maxIntervalMinutes: 90 },
+      { name: 'whatsapp-template-sync', cron: '*/5 * * * *', maxIntervalMinutes: 15 },
+      { name: 'media-draft-sweep', cron: '*/30 * * * *', maxIntervalMinutes: 90 },
+      { name: 'message-hold-sweep', cron: '*/30 * * * *', maxIntervalMinutes: 90 },
+      { name: 'raw-event-purge', cron: '15 3 * * *', maxIntervalMinutes: 1500 },
     ]);
   });
 

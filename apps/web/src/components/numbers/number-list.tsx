@@ -1,5 +1,4 @@
 import { Button, Panel } from '@knoqra/ui';
-import { Link } from '@tanstack/react-router';
 import { RefreshCw, ShoppingBag } from 'lucide-react';
 import { useState } from 'react';
 import { ApiError } from '../../lib/api';
@@ -11,9 +10,11 @@ import {
   useAssignNumber,
   useSyncNumbers,
 } from '../../lib/numbers';
+import { editionProvidesNumbers } from '../../lib/setup';
 import { focusRing } from '../../lib/ui-classes';
 import { FormAlert } from '../form-alert';
 import { ScrollRegion } from '../scroll-region';
+import { SetupStepLink } from '../setup/setup-step-link';
 import { sectionHeading } from '../usage/usage-layout';
 import { NumberSearch } from './number-search';
 import { NUMBER_HEADERS as HEADERS } from './numbers-skeletons';
@@ -55,14 +56,15 @@ function SyncError({ error }: { error: unknown }) {
   if (error instanceof ApiError && error.code === 'voice_not_configured') {
     return (
       <p role="alert" className="text-[14px] text-[color:var(--danger-text)] leading-snug">
-        Connect your phone provider before syncing numbers.{' '}
-        <Link
-          to="/setup"
-          search={{ step: 'connect' }}
+        {editionProvidesNumbers()
+          ? 'There are no numbers to sync yet.'
+          : 'Connect your phone provider before syncing numbers.'}{' '}
+        <SetupStepLink
+          step="connect"
           className="text-[color:var(--text)] underline underline-offset-4"
         >
           Connect your phone provider
-        </Link>
+        </SetupStepLink>
       </p>
     );
   }
@@ -104,19 +106,22 @@ function AssignedUseCell({
 }
 
 function EmptyNumbers({ canManage, connected }: { canManage: boolean; connected: boolean }) {
+  // An edition that provides numbers sells them in its panel: no provider to connect or sync first.
+  const getNumber = editionProvidesNumbers();
   return (
     <div className="flex flex-col items-start gap-3">
       <p className="max-w-[56ch] text-[14px] text-[color:var(--muted)] leading-relaxed">
-        No numbers yet. Sync them from Telnyx, or connect Telnyx first.
+        {getNumber
+          ? 'No numbers yet.'
+          : 'No numbers yet. Sync them from Telnyx, or connect Telnyx first.'}
       </p>
-      {!connected && canManage ? (
-        <Link
-          to="/setup"
-          search={{ step: 'connect' }}
+      {(getNumber || !connected) && canManage ? (
+        <SetupStepLink
+          step="connect"
           className={`font-medium text-[14px] underline underline-offset-4 ${focusRing}`}
         >
           Connect your phone provider
-        </Link>
+        </SetupStepLink>
       ) : null}
     </div>
   );
@@ -125,13 +130,27 @@ function EmptyNumbers({ canManage, connected }: { canManage: boolean; connected:
 export interface NumberListProps {
   numbers: readonly PhoneNumber[];
   canManage: boolean;
-  /** Whether the credential check passes, which decides the empty state's action. */
+  /**
+   * Whether to offer the actions on the workspace's own provider account (buy and sync), as
+   * `ownProviderActions` decides. Off where the edition provides numbers and there is none.
+   */
+  providerActions?: boolean;
+  /**
+   * Whether the credential check passes, which decides the empty state's action. Unused when the
+   * edition provides numbers: the action is then always the way to get one.
+   */
   connected: boolean;
   /** Only the workspace owner can buy numbers. */
   canBuy?: boolean;
 }
 
-export function NumberList({ numbers, canManage, connected, canBuy = false }: NumberListProps) {
+export function NumberList({
+  numbers,
+  canManage,
+  connected,
+  canBuy = false,
+  providerActions = true,
+}: NumberListProps) {
   const [buying, setBuying] = useState(false);
   const sync = useSyncNumbers();
   const assign = useAssignNumber();
@@ -142,7 +161,13 @@ export function NumberList({ numbers, canManage, connected, canBuy = false }: Nu
           <h2 id="numbers-heading" className={sectionHeading}>
             Numbers
           </h2>
-          {canManage ? (
+          {!canManage ? (
+            <p className="text-[13px] text-[color:var(--muted)]">
+              {providerActions
+                ? 'Ask an owner or admin to sync or assign numbers.'
+                : 'Ask an owner or admin to assign numbers.'}
+            </p>
+          ) : providerActions ? (
             <div className="flex flex-wrap items-center gap-3">
               {canBuy ? (
                 <Button
@@ -170,13 +195,9 @@ export function NumberList({ numbers, canManage, connected, canBuy = false }: Nu
                 {sync.isPending ? 'Syncing…' : 'Sync numbers'}
               </Button>
             </div>
-          ) : (
-            <p className="text-[13px] text-[color:var(--muted)]">
-              Ask an owner or admin to sync or assign numbers.
-            </p>
-          )}
+          ) : null}
         </div>
-        {canBuy && buying ? (
+        {canBuy && buying && providerActions ? (
           <div
             id="buy-number-panel"
             className="flex flex-col gap-4 rounded-[22px] border border-[color:var(--panelBorder)] p-4"

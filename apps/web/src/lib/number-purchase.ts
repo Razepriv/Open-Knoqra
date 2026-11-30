@@ -160,6 +160,8 @@ export function purchaseFailure(error: unknown): PurchaseFailure {
         message: 'Your phone provider did not answer. Try again in a minute.',
         searchAgain: false,
       };
+    case 'rate_limited':
+      return { message: 'Too many tries. Wait a minute and try again.', searchAgain: false };
     default:
       return { message: 'Something went wrong. Try again in a moment.', searchAgain: false };
   }

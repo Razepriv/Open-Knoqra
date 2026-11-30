@@ -367,6 +367,26 @@ describe('purchase', () => {
     });
   });
 
+  it('keeps listing a bought number the provider stops listing, as inactive', async () => {
+    const { cookie } = await newOrg('np-gone');
+    const q = await newQuote(cookie);
+    expect((await buy(cookie, q.id, key())).status).toBe(201);
+    const original = FakeProvider.prototype.listNumbers;
+    vi.spyOn(FakeProvider.prototype, 'listNumbers').mockImplementation(async function (
+      this: FakeProvider,
+    ) {
+      return (await original.call(this)).filter((n) => n.e164 !== '+12025550150');
+    });
+    expect((await request('/api/v1/numbers/sync', cookie, 'POST', {})).status).toBe(200);
+    const numbers = (await (await get('/api/v1/numbers', cookie)).json()) as Envelope<{
+      items: { e164: string; status: string }[];
+    }>;
+    // Bought here: kept in the list as history, unlike a number that was never this workspace's.
+    expect(numbers.data?.items.find((n) => n.e164 === '+12025550150')).toMatchObject({
+      status: 'inactive',
+    });
+  });
+
   it('replays the same key (200, one reserve) and refuses the quote under a new key', async () => {
     const { cookie, orgId } = await newOrg('np-replay');
     const q = await newQuote(cookie);

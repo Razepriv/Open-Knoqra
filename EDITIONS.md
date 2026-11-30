@@ -42,8 +42,8 @@ The open-source core is complete on its own, and KNOQRA Cloud is the core plus e
 
 | Where | Extension point | What an extension can add |
 | --- | --- | --- |
-| API | `ApiExtension` in [`apps/api/src/extensions.ts`](apps/api/src/extensions.ts), passed to `createApp` and `createWorker` | Webhook routes, session-free pages, session routes under `/api/v1/*`, and the call pricing policy (`apps/api/src/lib/pricing.ts`) |
-| Desk | `DeskExtension` in [`apps/web/src/extensions.ts`](apps/web/src/extensions.ts) | Pages under the signed-in shell, Settings sections, wallet funding buttons, a destination price line in the dialer, extra lines on the Usage page |
+| API | `ApiExtension` in [`apps/api/src/extensions.ts`](apps/api/src/extensions.ts), passed to `createApp` and `createWorker` | Webhook routes, session-free pages, session routes under `/api/v1/*`, the call pricing policy (`apps/api/src/lib/pricing.ts`), included usage drawn before the wallet (`apps/api/src/lib/included-usage.ts`), a check on every outbound call (`apps/api/src/lib/outbound-call-guard.ts`), and whether a workspace's connection is one the edition manages, whose key and balance are never shown to it (`apps/api/src/lib/credential-source.ts`) |
+| Desk | `DeskExtension` in [`apps/web/src/extensions.ts`](apps/web/src/extensions.ts) | Pages under the signed-in shell, Settings sections, wallet funding buttons, a destination price line in the dialer, extra lines on the Usage page, a panel on the Numbers page with its loading outline, and a flag saying the edition provides numbers itself (the setup wizard's connect and number steps then hand over to that panel) |
 | Database | A second migration sequence with its own tracking table ([`packages/db/src/migrate.ts`](packages/db/src/migrate.ts)) | Its own tables, never columns on core tables |
 | API client | A second OpenAPI document beside `packages/api-client/openapi.json` | Typed access to the extension's routes |
 

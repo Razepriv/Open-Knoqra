@@ -23,7 +23,9 @@ import { type ErrorCode, errorResponse, fail, ok, okEnvelope } from '../lib/enve
 import { logger } from '../lib/logger';
 import { canManage } from '../lib/roles';
 import { isValidMasterKey } from '../lib/secret-envelope';
+import { connectionRefused } from '../lib/voice-provider';
 import { auditMessagingAlone, insertMessagingAudit } from '../messaging/audit';
+import { takeOverRoute } from '../messaging/routing';
 import {
   listSenders,
   openTelnyxKey,
@@ -290,10 +292,12 @@ type Resolved =
 
 /**
  * The saved credential and the normalized address to register (the body's, else the caller id). The
- * address must be an active number of M4's last sync that can send on the channel (ruling AQ).
+ * address must be an active number of M4's last sync that can send on the channel (ruling AQ). A
+ * credential an edition refuses (ApiExtension.connectionRefused) counts as none.
  */
 async function resolveSender(
   tx: Tx,
+  env: Env,
   channel: MessagingChannel,
   body: z.infer<typeof SenderBody>,
 ): Promise<Resolved> {
@@ -308,7 +312,9 @@ async function resolveSender(
     .from(providerCredential)
     .where(eq(providerCredential.provider, 'telnyx'))
     .limit(1);
-  if (!credential) return { kind: 'refused', reason: 'no_credential' };
+  if (!credential || (await connectionRefused(tx, env, credential))) {
+    return { kind: 'refused', reason: 'no_credential' };
+  }
   const raw = body.address ?? credential.callerIdE164;
   if (!raw) return { kind: 'refused', reason: 'address_required' };
   const phone = normalizePhone(raw);
@@ -397,7 +403,9 @@ async function resetSandboxApprovals(tx: Tx, tenant: Tenant): Promise<void> {
  * this workspace. An unchanged address only updates the registration status, which is always the
  * synced number's (ruling AQ). M4's number lock serializes this with a sync, so a sync cannot
  * deactivate the number between this read and the write. Replacing a sandbox WhatsApp sender
- * resets its sandbox template approvals (ruling AT).
+ * resets its sandbox template approvals (ruling AT). A route another workspace still holds the
+ * number for refuses the write (address_in_use); one whose workspace no longer holds it is taken
+ * over (messaging/routing.ts).
  */
 async function writeTelnyxSender(
   tx: Tx,
@@ -460,6 +468,9 @@ async function writeTelnyxSender(
     connectionId = row.id;
   }
 
+  // A route left behind by a workspace that no longer holds the number (its sync cannot run, a
+  // revoked key say) goes to this workspace, which holds it and whose key Telnyx just confirmed.
+  await takeOverRoute(tx, tenant.orgId, 'telnyx', channel, address);
   await tx
     .insert(channelRoute)
     .values({ organizationId: tenant.orgId, provider: 'telnyx', channel, address, connectionId })
@@ -558,7 +569,9 @@ export function messagingSendersRoutes(deps: MessagingSendersDeps = {}) {
       }
       if (c.env.PROVIDER !== 'telnyx') return refuse('live_unavailable');
 
-      const resolved = await withTenant(db, tenant.orgId, (tx) => resolveSender(tx, channel, body));
+      const resolved = await withTenant(db, tenant.orgId, (tx) =>
+        resolveSender(tx, c.env, channel, body),
+      );
       if (resolved.kind === 'refused') return refuse(resolved.reason);
       const { address, credential } = resolved;
       // Before any write: the number must be in the organization's own Telnyx account.

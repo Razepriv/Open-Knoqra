@@ -5,12 +5,22 @@ import {
   isTerminal,
   VOICE_RATE_MICROS_PER_MINUTE,
 } from '@knoqra/core';
-import { type CallRow, call, callEvent, callRoute, type Tx, voicemail } from '@knoqra/db';
+import {
+  auditEvent,
+  type CallRow,
+  call,
+  callEvent,
+  callRoute,
+  type Tx,
+  voicemail,
+} from '@knoqra/db';
 import type { NormalizedCallEvent } from '@knoqra/providers';
 import { and, eq, isNull } from 'drizzle-orm';
 import { type CallJson, callJsonById } from '../lib/call-json';
+import { includedCallOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
 import { type CallBilling, NO_PLATFORM_FEE } from '../lib/pricing';
+import { holdFirstBlock } from '../services/call-hold';
 import {
   chargePlatformFee,
   ensureWallet,
@@ -176,7 +186,7 @@ export async function applyToLockedCall(
     .onConflictDoNothing({ target: [callEvent.callId, callEvent.rawEventId] })
     .returning({ id: callEvent.id });
   if (!logged) {
-    await markProcessed(tx, rawEventId);
+    await markProcessed(tx, rawEventId, row.organizationId);
     return { kind: 'replay' };
   }
   if (answeredAt !== null) {
@@ -213,7 +223,15 @@ async function applyChanges(
   billing: CallBilling,
 ): Promise<Applied> {
   const ended = changed && isTerminal(next);
-  const ending = ended ? endingOf(base, event, occurredAt) : null;
+  const providerAnswer: ProviderAnswer =
+    changed && next === 'connected' && row.direction === 'inbound' && !holdsMinutes(row)
+      ? await holdProviderAnswer(tx, row, billing)
+      : {};
+  // A call that holds minutes (on the wallet, or included ones) is settled when it ends, and so is
+  // every answered call: an inbound call answered at the provider can end holding nothing (its
+  // billed hangup came before its answer, or the wallet refused its first block).
+  const settled = ended && (holdsMinutes(row) || base.answeredAt !== null);
+  const ending = ended ? await endingOf(tx, base, event, occurredAt, settled, billing) : null;
   if (changed) {
     await tx
       .update(call)
@@ -221,19 +239,19 @@ async function applyChanges(
         state: next,
         ...(base.answeredAt !== row.answeredAt ? { answeredAt: base.answeredAt } : {}),
         ...(next === 'connected' ? { answeredAt: occurredAt } : {}),
-        ...(ending ?? {}),
+        ...providerAnswer,
+        ...(ending === null ? {} : ending.columns),
       })
       .where(eq(call.id, row.id));
   }
-  const settled = ending !== null && row.reservationId !== null;
-  if (settled) {
-    await settle(tx, row, row.reservationId as string, ending.costMicros);
+  if (settled && ending !== null) {
+    await settle(tx, row, ending.columns.costMicros);
     // The terminal transition happens once per call (under the row lock), and the fee's key
-    // makes a second charge impossible anyway.
+    // makes a second charge impossible anyway. Included minutes carry no fee.
     await chargePlatformFee(tx, {
       orgId: row.organizationId,
       callId: row.id,
-      billableSeconds: ending.billableSeconds,
+      billableSeconds: ending.walletMinutes * 60,
       ratePerMinute: billing.platformFeeMicrosPerMinute,
     });
   }
@@ -243,7 +261,7 @@ async function applyChanges(
       direction: row.direction,
       state: next,
       answered: base.answeredAt !== null,
-      billableSeconds: ending.billableSeconds,
+      billableSeconds: ending.columns.billableSeconds,
     });
     await insertCallTimeline(tx, row, row.contactId, title, occurredAt);
   }
@@ -251,17 +269,22 @@ async function applyChanges(
     isVoicemail && event.voicemail
       ? await insertVoicemail(tx, row, event.voicemail, occurredAt)
       : null;
-  await markProcessed(tx, rawEventId);
+  await markProcessed(tx, rawEventId, row.organizationId);
 
   const callJson = await callJsonById(tx, row.id);
-  const wallet = settled
-    ? await walletSummary(
-        tx,
-        await ensureWallet(tx, row.organizationId, { starterCredit: false }),
-        new Date(),
-        billing,
-      )
-    : null;
+  // The wallet changes when the call settles, and when a provider answer holds its first block on
+  // it. No Desk asked for that hold (the answer API's caller refreshes its own wallet), so the
+  // summary goes out over realtime after commit, or every Desk shows a stale available balance.
+  const heldOnWallet = providerAnswer.reservationId != null;
+  const wallet =
+    settled || heldOnWallet
+      ? await walletSummary(
+          tx,
+          await ensureWallet(tx, row.organizationId, { starterCredit: false }),
+          new Date(),
+          billing,
+        )
+      : null;
   return {
     kind: 'applied',
     callId: row.id,
@@ -276,49 +299,127 @@ async function applyChanges(
   };
 }
 
+/** Whether the call holds minutes: on the wallet, or included ones. */
+const holdsMinutes = (row: Pick<CallRow, 'reservationId' | 'paidMinutes'>): boolean =>
+  row.reservationId !== null || row.paidMinutes !== null;
+
+type ProviderAnswer = Partial<
+  Pick<CallRow, 'reservationId' | 'paidMinutes' | 'cutoffReason' | 'cutoffAt'>
+>;
+
 /**
- * The call's end: billed per started minute at the price fixed when it was authorized (the flat
- * voice rate for calls without one), and the provider's estimated cost for reconciliation.
+ * An inbound call that connects holding nothing was answered at the provider without the answer
+ * API (the telephony SDK can answer a ringing call by itself). Its first block is held here, under
+ * the call row lock, by the answer API's rules: the included minutes first, then the wallet at the
+ * flat voice rate. When the wallet refuses, nothing is held and the call is marked for a cut-off
+ * now: the meter tries once more, else hangs it up (events/call-meter.ts). Either way an audit row
+ * with no actor records the answer.
  */
-function endingOf(base: CallRow, event: NormalizedCallEvent, endedAt: Date) {
-  const billableSeconds = billableSecondsOf(base.answeredAt, endedAt, event.billableSeconds);
-  const providerRate = base.providerCostMicrosPerMinute;
+async function holdProviderAnswer(
+  tx: Tx,
+  row: CallRow,
+  billing: CallBilling,
+): Promise<ProviderAnswer> {
+  await ensureWallet(tx, row.organizationId, { starterCredit: false });
+  const held = await holdFirstBlock(tx, billing, {
+    included: includedCallOf(row),
+    priceMicrosPerMinute: VOICE_RATE_MICROS_PER_MINUTE,
+    actorUserId: null,
+  });
+  await tx.insert(auditEvent).values({
+    organizationId: row.organizationId,
+    actorUserId: null,
+    entityType: 'call',
+    entityId: row.id,
+    action: 'call.answer',
+    outcome: held.kind === 'held' ? 'allowed' : 'denied',
+    // Ids, enums and counts only: never a phone number.
+    metadata: {
+      via: 'provider',
+      spend: held.decision.reason,
+      ...(held.kind === 'held' ? { includedMinutes: held.includedMinutes } : {}),
+    },
+  });
+  if (held.kind === 'held') {
+    return { reservationId: held.reservationId, paidMinutes: held.paidMinutes };
+  }
+  logger.warn('call.provider_answer_refused', { callId: row.id, reason: held.decision.reason });
   return {
-    endedAt,
-    hangupCause: event.signal.type === 'hangup' ? event.signal.cause : null,
-    billableSeconds,
-    costMicros: callCostMicros(
-      billableSeconds,
-      base.priceMicrosPerMinute ?? VOICE_RATE_MICROS_PER_MINUTE,
-    ),
-    providerCostMicros:
-      providerRate === null ? null : callCostMicros(billableSeconds, providerRate),
+    cutoffReason: held.decision.reason === 'stop_cap' ? 'stop_cap' : 'insufficient_funds',
+    cutoffAt: new Date(),
   };
 }
 
 /**
- * Settles the call's holds once: the first with the whole cost (callSettleKey), any added mid-call
- * released. If the reservation was already closed another way, the ledger returns that close
- * unchanged; the mismatch is logged (ids and kinds only) and processing continues.
+ * The call's end: billed per started minute. When the call is settled, the included minutes (an
+ * edition's, none in the core) cover its first billed minutes, up to what it held of them, and the
+ * rest is charged to the wallet at the price fixed when it was authorized (the flat voice rate for
+ * calls without one). An answered call that holds nothing takes its included minutes now, so they
+ * still go first. The provider's estimated cost covers every billed minute, for reconciliation.
  */
-async function settle(
+async function endingOf(
   tx: Tx,
-  row: CallRow,
-  reservationId: string,
-  costMicros: number,
-): Promise<void> {
+  base: CallRow,
+  event: NormalizedCallEvent,
+  endedAt: Date,
+  settled: boolean,
+  billing: CallBilling,
+) {
+  const billableSeconds = billableSecondsOf(base.answeredAt, endedAt, event.billableSeconds);
+  const billedMinutes = Math.ceil(billableSeconds / 60);
+  if (settled && billedMinutes > 0 && !holdsMinutes(base)) {
+    await billing.included.holdCallMinutes(tx, includedCallOf(base), {
+      minutes: billedMinutes,
+      fromPaidMinutes: 0,
+    });
+  }
+  const includedMinutes = settled
+    ? await billing.included.settleCallMinutes(tx, {
+        orgId: base.organizationId,
+        callId: base.id,
+        billedMinutes,
+      })
+    : 0;
+  const walletMinutes = billedMinutes - includedMinutes;
+  if (!Number.isSafeInteger(walletMinutes) || walletMinutes < 0) {
+    throw new Error('included minutes exceed the billed minutes');
+  }
+  const providerRate = base.providerCostMicrosPerMinute;
+  return {
+    walletMinutes,
+    columns: {
+      endedAt,
+      hangupCause: event.signal.type === 'hangup' ? event.signal.cause : null,
+      billableSeconds,
+      costMicros: callCostMicros(
+        walletMinutes * 60,
+        base.priceMicrosPerMinute ?? VOICE_RATE_MICROS_PER_MINUTE,
+      ),
+      providerCostMicros:
+        providerRate === null ? null : callCostMicros(billableSeconds, providerRate),
+    },
+  };
+}
+
+/**
+ * Settles the call's wallet holds once: the first with the whole wallet cost (callSettleKey), the
+ * others released. If the reservation was already closed another way, the ledger returns that
+ * close unchanged; the mismatch is logged (ids and kinds only) and processing continues.
+ */
+async function settle(tx: Tx, row: CallRow, costMicros: number): Promise<void> {
   const entry = await settleCallHolds(tx, {
     orgId: row.organizationId,
     callId: row.id,
-    reservationId,
+    reservationId: row.reservationId,
     costMicros,
   });
+  if (entry === null) return;
   const expectedKind = costMicros === 0 ? 'release' : 'capture';
   const sameAmount = expectedKind === 'release' || entry.balanceDeltaMicros === -costMicros;
   if (entry.kind !== expectedKind || !sameAmount) {
     logger.warn('ledger.settle_mismatch', {
       callId: row.id,
-      reservationId,
+      reservationId: entry.reservationId,
       entryId: entry.id,
       expectedKind,
       actualKind: entry.kind,

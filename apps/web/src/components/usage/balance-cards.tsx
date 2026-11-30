@@ -2,7 +2,7 @@ import { Button, Panel, Reveal, StatusDot } from '@knoqra/ui';
 import { CircleGauge, RefreshCw } from 'lucide-react';
 import { useMe } from '../../lib/api';
 import { formatMicros } from '../../lib/money';
-import { useSetup } from '../../lib/setup';
+import { editionProvidesNumbers, ownProviderActions, useSetup } from '../../lib/setup';
 import { textPill } from '../../lib/ui-classes';
 import {
   type ProviderSnapshot,
@@ -168,9 +168,19 @@ function SpendBanner({ spend }: { spend: SpendDecision }) {
   );
 }
 
-/** Row 1: the wallet, the provider's balance, and the banner when spending is limited. */
+/**
+ * Row 1: the wallet, the provider's balance, and the banner when spending is limited. Where the
+ * edition provides numbers, the provider card shows only for the workspace's own provider account
+ * (`ownProviderActions`): without one there is nothing of its own to connect or read a balance from.
+ */
 export function BalanceCards() {
   const balance = useUsageBalance();
+  const providesNumbers = editionProvidesNumbers();
+  const setup = useSetup({ enabled: providesNumbers });
+  // A setup that fails to load leaves the card out: the edition's workspaces mostly have none.
+  const showProvider =
+    !providesNumbers || (setup.data !== undefined && ownProviderActions(setup.data));
+  const loading = balance.isPending || (providesNumbers && setup.isPending);
   if (balance.isError && !balance.data) {
     return (
       <Panel className="p-5 sm:p-6">
@@ -184,14 +194,18 @@ export function BalanceCards() {
     );
   }
   return (
-    <Reveal loading={balance.isPending}>
-      {balance.data ? (
+    <Reveal loading={loading}>
+      {balance.data && !loading ? (
         <div className="flex flex-col gap-3">
           <SpendBanner spend={balance.data.spend} />
-          <div className="grid grid-cols-1 gap-4 lg:grid-cols-[3fr_2fr]">
+          {showProvider ? (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[3fr_2fr]">
+              <WalletCard wallet={balance.data.wallet} />
+              <ProviderCard provider={balance.data.provider} />
+            </div>
+          ) : (
             <WalletCard wallet={balance.data.wallet} />
-            <ProviderCard provider={balance.data.provider} />
-          </div>
+          )}
         </div>
       ) : (
         <BalanceCardsSkeleton />

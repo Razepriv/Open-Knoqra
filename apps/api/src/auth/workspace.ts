@@ -111,6 +111,15 @@ export async function firstMembershipOrgId(db: Database, userId: string): Promis
   return row?.organizationId ?? null;
 }
 
+/** Every organization the user belongs to. */
+export async function membershipOrgIds(db: Database, userId: string): Promise<string[]> {
+  const rows = await db
+    .select({ organizationId: member.organizationId })
+    .from(member)
+    .where(eq(member.userId, userId));
+  return rows.map((r) => r.organizationId);
+}
+
 /** The user's role in `orgId`, or null when the user is not a member. */
 export async function membershipRole(
   db: Database,

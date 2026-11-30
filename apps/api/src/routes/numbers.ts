@@ -1,17 +1,19 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
 import { TEN_DLC_STATES, WHATSAPP_STATES } from '@knoqra/core';
-import { type PhoneNumberRow, phoneNumber, withTenant } from '@knoqra/db';
+import { numberOrder, type PhoneNumberRow, phoneNumber, withTenant } from '@knoqra/db';
 import type { NumbersProvider } from '@knoqra/providers';
-import { asc, sql } from 'drizzle-orm';
+import { asc, ne, or, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import { NumberConflictError } from '../connectors/store';
 import type { AppEnv, Tenant } from '../lib/context';
+import { isManagedConnection } from '../lib/credential-source';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { logger } from '../lib/logger';
 import { callBillingOf } from '../lib/pricing';
 import { openProviderAccess } from '../lib/provider-access';
 import { publish } from '../lib/realtime';
 import { auditUsageAlone, insertUsageAudit } from '../lib/usage-audit';
+import { loadConnection } from '../lib/voice-provider';
 import { walletSummary } from '../services/ledger';
 import { completePendingOrders } from '../services/number-purchase';
 import { assignNumber, syncNumbers } from '../services/numbers';
@@ -82,6 +84,7 @@ const syncRoute = createRoute({
     401: errorResponse('No valid session'),
     403: errorResponse('Only owners and admins can sync numbers'),
     409: errorResponse('No voice provider is set up, or no active organization'),
+    429: errorResponse('Too many requests'),
     502: errorResponse('The provider did not answer'),
   },
 });
@@ -123,11 +126,22 @@ export function toNumberJson(row: PhoneNumberRow): NumberJson {
   };
 }
 
-/** Active first, then by e164. */
+/**
+ * Active first, then by e164. An inactive number stays listed only when this workspace bought it
+ * here (as history). One the provider stopped listing for it, never bought here (taken off the
+ * account, or attached to another connection), is no number of this workspace: the row is kept,
+ * not listed.
+ */
 const orderedNumbers = (tx: Parameters<Parameters<typeof withTenant>[2]>[0]) =>
   tx
     .select()
     .from(phoneNumber)
+    .where(
+      or(
+        ne(phoneNumber.status, 'inactive'),
+        sql`exists (select 1 from ${numberOrder} where ${numberOrder.organizationId} = ${phoneNumber.organizationId} and ${numberOrder.e164} = ${phoneNumber.e164})`,
+      ),
+    )
     .orderBy(sql`(${phoneNumber.status} = 'active') desc`, asc(phoneNumber.e164));
 
 function refuseForbidden(
@@ -153,9 +167,12 @@ export const numbers = new OpenAPIHono<AppEnv>()
   .openapi(syncRoute, async (c) => {
     const { db, tenant } = c.var;
     if (!canManage(tenant.role)) return refuseForbidden(c, db, tenant, 'numbers.sync');
-    const access = await withTenant(db, tenant.orgId, (tx) =>
-      openProviderAccess(tx, c.env, tenant.orgId),
-    );
+    // Before access opens: a managed workspace's access fixes the numbers it may list.
+    const listedAt = new Date();
+    const { access, managed } = await withTenant(db, tenant.orgId, async (tx) => ({
+      access: await openProviderAccess(tx, c.env, tenant.orgId),
+      managed: await isManagedConnection(tx, c.env, await loadConnection(tx)),
+    }));
     if (access.kind === 'none') {
       return fail(
         c,
@@ -174,13 +191,16 @@ export const numbers = new OpenAPIHono<AppEnv>()
         orgId: tenant.orgId,
         errorName: error instanceof Error ? error.name : 'unknown',
       });
-      const name = access.kind === 'plivo' ? 'Plivo' : 'Telnyx';
+      // A managed connection's carrier is the edition's to name, never the workspace's.
+      const name = managed ? 'The phone provider' : access.kind === 'plivo' ? 'Plivo' : 'Telnyx';
       return fail(c, 502, 'provider_unavailable', `${name} did not answer. Try again in a minute.`);
     }
     const prefetched: NumbersProvider = { listNumbers: async () => listed };
     const result = await withTenant(db, tenant.orgId, async (tx) => {
       const now = new Date();
-      const counts = await syncNumbers(tx, tenant.orgId, access.kind, prefetched, now);
+      const counts = await syncNumbers(tx, tenant.orgId, access.kind, prefetched, now, {
+        listedAt,
+      });
       const completed = await completePendingOrders(tx, tenant.orgId, tenant);
       await insertUsageAudit(tx, tenant, {
         action: 'numbers.sync',

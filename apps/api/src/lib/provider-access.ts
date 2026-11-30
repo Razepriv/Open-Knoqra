@@ -18,7 +18,7 @@ import {
 import type { Env } from '../env';
 import { logger } from './logger';
 import { isValidMasterKey, SecretEnvelopeError } from './secret-envelope';
-import { loadVoiceChoice } from './voice-provider';
+import { loadConnection, selectVoiceProvider } from './voice-provider';
 
 export type ProviderAccess =
   | {
@@ -143,7 +143,8 @@ async function openCoreAccess(
   orgId: string,
   opts: { fetch?: typeof fetch; fakeBalanceMicros?: number },
 ): Promise<ProviderAccess> {
-  const choice = await loadVoiceChoice(tx, env);
+  // The stored connection as it is: each extension's providerAccess decides what it may reach.
+  const choice = selectVoiceProvider(env, await loadConnection(tx));
   if (choice.kind === 'none') return { kind: 'none' };
   if (choice.kind === 'fake') {
     const provider = new FakeProvider({

@@ -645,3 +645,105 @@ describe('TelnyxMessagingProvider.ownsNumber', () => {
     expect(calls).toEqual([]);
   });
 });
+
+describe('TelnyxMessagingProvider.listWhatsAppTemplates', () => {
+  const WABA = '895224350283834';
+  /** A template row shaped like Telnyx's live answer (checked 2026-11-30). */
+  const row = (over: Record<string, unknown> = {}) => ({
+    id: '01a1eebd-fd65-7f3d-b392-02c9e02c97a0',
+    record_type: 'whatsapp_message_template',
+    template_id: '1143574491586906',
+    name: 'order_ready',
+    category: 'UTILITY',
+    language: 'en_US',
+    status: 'APPROVED',
+    rejection_reason: 'NONE',
+    quality_rating: 'UNKNOWN',
+    parameter_format: 'POSITIONAL',
+    components: [{ type: 'BODY', text: 'Your order {{1}} is ready.' }],
+    whatsapp_business_account: { id: WABA },
+    ...over,
+  });
+
+  it('filters by Meta WABA id, pages 250 at a time and keeps the account fields', async () => {
+    const { calls, fetchImpl } = stubFetch(
+      json(200, { data: [row()], meta: { page_number: 1, total_pages: 1 } }),
+    );
+    const listing = await provider(fetchImpl).listWhatsAppTemplates(WABA);
+    expect(calls).toHaveLength(1);
+    const url = new URL(calls[0]?.url ?? '');
+    expect(url.pathname).toBe('/v2/whatsapp/message_templates');
+    expect(url.searchParams.get('filter[waba_id]')).toBe(WABA);
+    expect(url.searchParams.get('page[size]')).toBe('250');
+    expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
+    expect(listing).toEqual({
+      complete: true,
+      templates: [
+        {
+          providerTemplateId: '01a1eebd-fd65-7f3d-b392-02c9e02c97a0',
+          metaTemplateId: '1143574491586906',
+          wabaId: WABA,
+          name: 'order_ready',
+          language: 'en_US',
+          category: 'utility',
+          status: 'APPROVED',
+          rejectionReason: null,
+          quality: 'UNKNOWN',
+          parameterFormat: 'POSITIONAL',
+          components: [{ type: 'BODY', text: 'Your order {{1}} is ready.' }],
+        },
+      ],
+    });
+  });
+
+  it("drops another account's templates even when the filter is ignored", async () => {
+    const { fetchImpl } = stubFetch(
+      json(200, {
+        data: [
+          row(),
+          row({ id: 'other', whatsapp_business_account: { id: '111' } }),
+          row({ id: 'none', whatsapp_business_account: null }),
+        ],
+        meta: { page_number: 1, total_pages: 1 },
+      }),
+    );
+    const listing = await provider(fetchImpl).listWhatsAppTemplates(WABA);
+    expect(listing.templates.map((t) => t.providerTemplateId)).toEqual([
+      '01a1eebd-fd65-7f3d-b392-02c9e02c97a0',
+    ]);
+    expect(listing.complete).toBe(true);
+  });
+
+  it('marks the listing incomplete when a row cannot be read', async () => {
+    const { fetchImpl } = stubFetch(
+      json(200, { data: [row(), { id: 'x' }], meta: { page_number: 1, total_pages: 1 } }),
+    );
+    const listing = await provider(fetchImpl).listWhatsAppTemplates(WABA);
+    expect(listing.templates).toHaveLength(1);
+    expect(listing.complete).toBe(false);
+  });
+
+  it('reads on while pages remain, and past a full page without a page count', async () => {
+    const full = Array.from({ length: 250 }, (_, i) => row({ id: `t${i}` }));
+    let page = 0;
+    const { calls, fetchImpl } = stubFetch(() => {
+      page += 1;
+      const body =
+        page === 1 ? { data: full } : { data: [row({ id: 'last' })], meta: { total_pages: 2 } };
+      return json(200, body)();
+    });
+    const listing = await provider(fetchImpl).listWhatsAppTemplates(WABA);
+    expect(calls.map((c) => new URL(c.url).searchParams.get('page[number]'))).toEqual(['1', '2']);
+    expect(listing.templates).toHaveLength(251);
+    expect(listing.complete).toBe(true);
+  });
+
+  it('throws status and code only on a refusal', async () => {
+    const { fetchImpl } = stubFetch(json(401, { errors: [{ code: '10009', detail: 'secret' }] }));
+    const error = await provider(fetchImpl)
+      .listWhatsAppTemplates(WABA)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelnyxMessagingError);
+    expect(error).toMatchObject({ status: 401, code: '10009' });
+  });
+});

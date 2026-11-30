@@ -3,6 +3,7 @@ import { evaluateSetupChecks, SETUP_STEPS, type SetupStep } from '@knoqra/core';
 import { call, setupProgress, type Tx, withTenant } from '@knoqra/db';
 import { and, eq } from 'drizzle-orm';
 import type { AppEnv, Tenant } from '../lib/context';
+import { credentialSourceOf } from '../lib/credential-source';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import {
   type SetupJson,
@@ -11,6 +12,7 @@ import {
   UpdateSetupSchema,
 } from '../lib/m4-schemas';
 import { insertUsageAudit } from '../lib/usage-audit';
+import { loadConnection } from '../lib/voice-provider';
 import { gatherSetupFacts } from '../services/setup-facts';
 
 const CALL_ID_PATTERN = /^cl_[0-9a-f]{32}$/;
@@ -51,6 +53,8 @@ type Env = AppEnv['Bindings'];
 
 async function buildSetup(tx: Tx, env: Env, tenant: Tenant): Promise<SetupJson> {
   const facts = await gatherSetupFacts(tx, env);
+  // A managed connection (provisioned with the edition's numbers) still counts as connected.
+  const credentialSource = await credentialSourceOf(tx, env, await loadConnection(tx));
   const [row] = await tx
     .select()
     .from(setupProgress)
@@ -69,6 +73,7 @@ async function buildSetup(tx: Tx, env: Env, tenant: Tenant): Promise<SetupJson> 
     dismissedAt: row?.dismissedAt?.toISOString() ?? null,
     completedAt: row?.completedAt?.toISOString() ?? null,
     checks: evaluateSetupChecks(facts),
+    credentialSource,
   };
 }
 

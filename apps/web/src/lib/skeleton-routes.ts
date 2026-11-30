@@ -5,7 +5,8 @@ export type AuthSkeletonId =
   | 'sign-up'
   | 'forgot-password'
   | 'reset-password'
-  | 'two-factor';
+  | 'two-factor'
+  | 'confirm-email';
 
 export type AppSkeletonId =
   | 'today'
@@ -28,6 +29,7 @@ const AUTH_IDS: readonly AuthSkeletonId[] = [
   'forgot-password',
   'reset-password',
   'two-factor',
+  'confirm-email',
 ];
 
 const trimmed = (pathname: string): string => pathname.replace(/\/+$/, '') || '/';

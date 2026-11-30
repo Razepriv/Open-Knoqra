@@ -94,8 +94,13 @@ export function createInProcessApi(target: PerfTarget): InProcessApi {
   return {
     request,
     flush,
+    // The API refuses a sign-up without the terms consent (its sign-up hook in auth.ts).
     signUp: (name, email, password) =>
-      authenticate('/api/auth/sign-up/email', { name, email, password }, 'sign-up'),
+      authenticate(
+        '/api/auth/sign-up/email',
+        { name, email, password, acceptTerms: true },
+        'sign-up',
+      ),
     signIn: (email, password) =>
       authenticate('/api/auth/sign-in/email', { email, password }, 'sign-in'),
   };

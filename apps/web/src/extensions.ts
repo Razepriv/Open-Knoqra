@@ -35,8 +35,26 @@ export interface DeskExtension {
   DialRateNote?: ComponentType<{ rate: NonNullable<CallPreflight['rate']> }>;
   /** Extra lines under the Spend chart's legend on the Usage page. */
   SpendNotes?: ComponentType<{ summary: UsageSummary }>;
-  /** A panel at the end of the Numbers page, under the number list. */
+  /**
+   * A panel on the Numbers page: at the end, under the number list, or first, right under the
+   * header, when the edition sets `providesNumbers`.
+   */
   NumbersPanel?: ComponentType<{ canManage: boolean }>;
+  /**
+   * The outline of `NumbersPanel` while it loads, drawn first in the Numbers page's loading outline
+   * when the edition sets `providesNumbers`, so the page does not shift as it arrives. A leaf like
+   * every skeleton: it loads no data.
+   */
+  NumbersPanelSkeleton?: ComponentType;
+  /**
+   * The edition provides phone numbers itself (through `NumbersPanel`), so a workspace does not
+   * connect its own phone provider to get one. The Desk then hands the setup wizard's connect and
+   * number steps to the Numbers page: the panel comes first there, the credential check is left
+   * out, and every link to those two steps, and `/setup` opened on either, goes to Numbers instead.
+   * The audio and test call steps stay in the wizard. Read through `editionProvidesNumbers()`
+   * (lib/setup-steps.ts).
+   */
+  providesNumbers?: boolean;
   /** A notice under the top bar on every signed-in page; renders nothing when there is none. */
   ShellBanner?: ComponentType;
   /**

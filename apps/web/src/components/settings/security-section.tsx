@@ -85,6 +85,16 @@ export function SecuritySection() {
         return { error: result.error };
       });
     }
+    if (error?.code === 'EMAIL_NOT_VERIFIED') {
+      // Two-factor waits for a confirmed address: mail a fresh link to the account's own address.
+      const address = session.data?.user.email;
+      const failed = address
+        ? await asErrorLike(() => authClient.sendVerificationEmail({ email: address }))
+        : { status: 0 };
+      setBusy(false);
+      setFormError(failed ? copy.confirmEmailFirst : copy.confirmEmailSent);
+      return;
+    }
     setBusy(false);
     if (!error) return;
     const message = securityErrorMessage(error);

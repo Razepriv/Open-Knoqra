@@ -1,7 +1,7 @@
 import { expect, type Page, test } from '@playwright/test';
+import { connectOwnTelnyx, PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 import { PIPELINE, placeBilledCall } from './usage-helpers';
-import { saveWithFreeCallerId } from './voice-helpers';
 
 // Runs on the fake provider: numbers come from the fake account (0100 to 0102) and calls go through
 // the real pipeline, so state changes get the longer PIPELINE timeout.
@@ -20,37 +20,52 @@ test.afterEach(async ({ page }) => {
   await page.request.delete('/api/v1/voice/connection');
 });
 
-async function connectTelnyx(page: Page): Promise<void> {
-  await page.getByLabel('API key').fill('KEY0123456789ABCDEFtestonly');
-  await page.getByLabel('Credential connection id').fill('conn-test');
-  await saveWithFreeCallerId(page, page, page.getByText('••••only'));
-}
-
 test('a new workspace sees what to fix, then the checks and tiles follow its setup', async ({
   page,
 }) => {
   await signUp(page);
   await page.goto('/numbers');
   await expect(page.getByRole('heading', { level: 1, name: 'Numbers' })).toBeVisible();
-  await expect(page.getByRole('link', { name: 'Continue setup' })).toBeVisible();
-
-  const credential = row(page, 'Telnyx credential');
-  await expect(credential).toContainText('Fail');
   await expect(row(page, 'Number assigned')).toContainText('Fail');
   await expect(row(page, 'Webhook reachable')).toContainText('Pending');
   await expect(row(page, 'Microphone')).toContainText('Pass');
-  await expect(page.getByText(/\d of 6 checks pass/)).toBeVisible();
-  await expect(
-    page.getByText('No numbers yet. Sync them from Telnyx, or connect Telnyx first.'),
-  ).toBeVisible();
 
-  // Fix leads to the connect step, where the same form as the wizard saves the connection.
-  await credential.getByRole('link', { name: 'Fix' }).click();
-  await expect(page).toHaveURL(/\/setup\?step=connect/);
-  await connectTelnyx(page);
+  if (PROVIDES_NUMBERS) {
+    // The edition sells numbers on this page: nothing leads into the wizard's connect step, there
+    // is no credential check, and nothing acts on a provider account the workspace does not have.
+    await expect(page.getByRole('link', { name: 'Test audio' })).toBeVisible();
+    await expect(page.getByRole('link', { name: 'Continue setup' })).toHaveCount(0);
+    await expect(row(page, 'Phone provider credential')).toHaveCount(0);
+    await expect(page.getByText(/\d of 5 checks pass/)).toBeVisible();
+    await expect(page.getByText('No numbers yet.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Sync numbers' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Buy a number' })).toHaveCount(0);
+    await expect(row(page, 'Number assigned').getByRole('link', { name: 'Fix' })).toHaveAttribute(
+      'href',
+      '/numbers#get-a-number',
+    );
 
-  await page.goto('/numbers');
-  await expect(row(page, 'Telnyx credential')).toContainText('Pass', PIPELINE);
+    // A workspace can still bring its own provider account, in Settings; its actions come back.
+    await connectOwnTelnyx(page);
+    await page.goto('/numbers');
+    await expect(page.getByRole('button', { name: 'Sync numbers' })).toBeVisible(PIPELINE);
+  } else {
+    await expect(page.getByRole('link', { name: 'Continue setup' })).toBeVisible();
+    const credential = row(page, 'Phone provider credential');
+    await expect(credential).toContainText('Fail');
+    await expect(page.getByText(/\d of 6 checks pass/)).toBeVisible();
+    await expect(
+      page.getByText('No numbers yet. Sync them from Telnyx, or connect Telnyx first.'),
+    ).toBeVisible();
+
+    // Fix leads to the connect step, where the same form as the wizard saves the connection.
+    await credential.getByRole('link', { name: 'Fix' }).click();
+    await expect(page).toHaveURL(/\/setup\?step=connect/);
+    await connectOwnTelnyx(page);
+
+    await page.goto('/numbers');
+    await expect(row(page, 'Phone provider credential')).toContainText('Pass', PIPELINE);
+  }
 
   await page.getByRole('button', { name: 'Sync numbers' }).click();
   const table = page.getByRole('table');

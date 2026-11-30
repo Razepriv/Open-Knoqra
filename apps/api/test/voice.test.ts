@@ -13,7 +13,16 @@ import {
   selectVoiceProvider,
   VoiceUpstreamError,
 } from '../src/lib/voice-provider';
-import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
+import {
+  api,
+  get,
+  post,
+  seedSyncedNumber,
+  signUp,
+  uniqueEmail,
+  withAdminDb,
+  withAppDb,
+} from './helpers';
 
 const executionCtx = {
   waitUntil: () => undefined,
@@ -92,6 +101,11 @@ beforeAll(async () => {
   cookieB = await signUp(uniqueEmail('voice-b'));
   orgA = await orgOf(cookieA);
   orgB = await orgOf(cookieB);
+  // A sync brought these in: the numbers each workspace owns. Both are connected to one account,
+  // so B also lists A's first number.
+  await seedSyncedNumber(orgA, NUMBERS[0] as string);
+  await seedSyncedNumber(orgA, NUMBERS[1] as string);
+  await seedSyncedNumber(orgB, NUMBERS[0] as string);
 });
 
 describe('voice connection', () => {
@@ -185,29 +199,44 @@ describe('voice connection', () => {
     expect(await routesOf(orgB)).toEqual([]);
   });
 
-  it('in production stores the caller id but routes no inbound calls until the number is verified', async () => {
-    const { app } = await import('../src/app');
-    const { env } = await import('cloudflare:workers');
-    const cookie = await signUp(uniqueEmail('voice-prod'));
+  it('stores a caller id no sync proved it owns, but routes no inbound calls to it', async () => {
+    // Anyone can sign up and type any number here: in every environment (the live API runs as
+    // staging), a typed number must never take a number's inbound calls.
+    for (const appEnv of ['staging', 'production', 'test']) {
+      const { app } = await import('../src/app');
+      const { env } = await import('cloudflare:workers');
+      const cookie = await signUp(uniqueEmail(`voice-unproved-${appEnv}`));
+      const orgId = await orgOf(cookie);
+      const r = await app.request(
+        '/api/v1/voice/connection',
+        {
+          method: 'PUT',
+          headers: { 'content-type': 'application/json', cookie },
+          body: JSON.stringify(connectBody(NUMBERS[6] as string)),
+        },
+        { ...env, APP_ENV: appEnv } as unknown as Env,
+        executionCtx,
+      );
+      expect(r.status).toBe(200);
+      expect((await credentialRow(orgId))?.callerIdE164).toBe(NUMBERS[6]);
+      expect(await routesOf(orgId)).toEqual([]);
+    }
+  });
+
+  it('never takes another workspace’s route with a number it does not own', async () => {
+    // A holds NUMBERS[0]'s route; C has never synced it.
+    const cookie = await signUp(uniqueEmail('voice-claim'));
     const orgId = await orgOf(cookie);
-    const r = await app.request(
-      '/api/v1/voice/connection',
-      {
-        method: 'PUT',
-        headers: { 'content-type': 'application/json', cookie },
-        body: JSON.stringify(connectBody(NUMBERS[6] as string)),
-      },
-      { ...env, APP_ENV: 'production' } as unknown as Env,
-      executionCtx,
-    );
+    const r = await send('PUT', cookie, connectBody(NUMBERS[0] as string));
     expect(r.status).toBe(200);
-    expect((await credentialRow(orgId))?.callerIdE164).toBe(NUMBERS[6]);
     expect(await routesOf(orgId)).toEqual([]);
+    expect(await routesOf(orgA)).toEqual([NUMBERS[0]]);
   });
 
   it('makes concurrent first saves in one workspace idempotent', async () => {
     const cookie = await signUp(uniqueEmail('voice-race'));
     const orgId = await orgOf(cookie);
+    await seedSyncedNumber(orgId, NUMBERS[7] as string);
     const results = await Promise.all([
       send('PUT', cookie, connectBody(NUMBERS[7] as string)),
       send('PUT', cookie, connectBody(NUMBERS[7] as string)),
@@ -220,7 +249,7 @@ describe('voice connection', () => {
     expect(await routesOf(orgId)).toEqual([NUMBERS[7]]);
   });
 
-  it('keeps the telephony credential when only the caller id changes, and moves the route', async () => {
+  it('keeps the telephony credential when only the caller id changes, and routes the new one', async () => {
     await withAdminDb((db) =>
       db
         .update(providerCredential)
@@ -230,7 +259,8 @@ describe('voice connection', () => {
     const r = await send('PUT', cookieA, connectBody(NUMBERS[1] as string));
     expect(r.status).toBe(200);
     expect((await credentialRow(orgA))?.telephonyCredentialId).toBe('tc_existing');
-    expect(await routesOf(orgA)).toEqual([NUMBERS[1]]);
+    // Both numbers are still the workspace's own, so both keep their inbound calls.
+    expect((await routesOf(orgA)).sort()).toEqual([NUMBERS[0], NUMBERS[1]]);
   });
 
   it('clears the telephony credential when the connection id changes', async () => {
@@ -310,7 +340,9 @@ describe('voice connection', () => {
   it('deletes the connection and its number route', async () => {
     const cookie = await signUp(uniqueEmail('voice-del'));
     const orgId = await orgOf(cookie);
+    await seedSyncedNumber(orgId, NUMBERS[4] as string);
     expect((await send('PUT', cookie, connectBody(NUMBERS[4] as string))).status).toBe(200);
+    expect(await routesOf(orgId)).toEqual([NUMBERS[4]]);
     expect((await send('DELETE', cookie)).status).toBe(204);
     expect(
       ((await (await get('/api/v1/voice/connection', cookie)).json()) as Envelope<Connection>).data,
@@ -332,7 +364,12 @@ describe('voice connection', () => {
   });
 });
 
-type Status = { provider: 'fake' | 'telnyx' | 'none'; connected: boolean; last4: string | null };
+type Status = {
+  provider: 'fake' | 'telnyx' | 'none';
+  connected: boolean;
+  last4: string | null;
+  paused: boolean;
+};
 
 async function statusWith(cookie: string, envOverrides: Partial<Env>): Promise<Response> {
   const { app } = await import('../src/app');
@@ -363,6 +400,7 @@ describe('voice status', () => {
       provider: 'fake',
       connected: false,
       last4: null,
+      paused: false,
     });
 
     expect((await send('PUT', cookie, connectBody(number))).status).toBe(200);
@@ -374,12 +412,13 @@ describe('voice status', () => {
       provider: 'fake',
       connected: true,
       last4: 'cdef',
+      paused: false,
     });
 
     expect((await send('DELETE', cookie)).status).toBe(204);
     expect(
       ((await (await get('/api/v1/voice/status', cookie)).json()) as Envelope<Status>).data,
-    ).toEqual({ provider: 'fake', connected: false, last4: null });
+    ).toEqual({ provider: 'fake', connected: false, last4: null, paused: false });
   });
 
   it('is telnyx when Telnyx is selected and the workspace is connected', async () => {
@@ -394,6 +433,7 @@ describe('voice status', () => {
       provider: 'telnyx',
       connected: true,
       last4: 'cdef',
+      paused: false,
     });
     await send('DELETE', cookie);
   });
@@ -407,6 +447,7 @@ describe('voice status', () => {
       provider: 'none',
       connected: false,
       last4: null,
+      paused: false,
     });
   });
 
@@ -424,8 +465,8 @@ describe('voice status', () => {
     ).toBe(200);
     const a = (await (await get('/api/v1/voice/status', cookieA)).json()) as Envelope<Status>;
     const b = (await (await get('/api/v1/voice/status', cookieB)).json()) as Envelope<Status>;
-    expect(a.data).toEqual({ provider: 'fake', connected: true, last4: 'iso4' });
-    expect(b.data).toEqual({ provider: 'fake', connected: false, last4: null });
+    expect(a.data).toEqual({ provider: 'fake', connected: true, last4: 'iso4', paused: false });
+    expect(b.data).toEqual({ provider: 'fake', connected: false, last4: null, paused: false });
   });
 
   it('is readable by a member', async () => {

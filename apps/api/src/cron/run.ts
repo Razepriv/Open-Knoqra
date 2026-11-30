@@ -37,6 +37,7 @@ async function runRecorded(
   job: CronJob,
   env: Env,
   ctx: ExecutionContext,
+  scheduledAt: Date,
 ): Promise<void> {
   const startedAt = new Date();
   await saveRun(db, job.name, {
@@ -47,7 +48,7 @@ async function runRecorded(
   });
   let failure: { error: unknown } | null = null;
   try {
-    await job.run(env, ctx);
+    await job.run(env, ctx, scheduledAt);
   } catch (error) {
     failure = { error };
   }
@@ -63,6 +64,13 @@ async function runRecorded(
     logger.warn('cron.record_failed', { name: job.name, error }),
   );
   throw failure.error;
+}
+
+/** When the invocation was scheduled; the time it started if the trigger gave no usable time. */
+function scheduledAtOf(controller: ScheduledController): Date {
+  return Number.isFinite(controller.scheduledTime)
+    ? new Date(controller.scheduledTime)
+    : new Date();
 }
 
 /** The core's jobs, then those of the extensions the Worker was built with. */
@@ -89,6 +97,7 @@ export async function handleScheduled(
     logger.warn('cron.unknown', { cron: controller.cron });
     return;
   }
+  const scheduledAt = scheduledAtOf(controller);
   let handle: DbHandle | null = null;
   let firstError: { error: unknown } | null = null;
   try {
@@ -97,7 +106,7 @@ export async function handleScheduled(
     for (const job of matching) {
       const started = Date.now();
       try {
-        await runRecorded(handle.db, job, env, ctx);
+        await runRecorded(handle.db, job, env, ctx, scheduledAt);
         logger.info('cron.completed', { name: job.name, durationMs: Date.now() - started });
       } catch (error) {
         // One job's failure must not skip the others on the same expression.
