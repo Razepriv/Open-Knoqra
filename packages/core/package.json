@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "libphonenumber-js": "^1.13.17"
+    "libphonenumber-js": "^1.13.18"
   },
   "devDependencies": {
     "@knoqra/config": "workspace:*",
