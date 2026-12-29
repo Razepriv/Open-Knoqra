@@ -11,6 +11,7 @@ import {
   confirmEmailEmail,
   passwordResetEmail,
   postsDigestEmail,
+  twoFactorChangedEmail,
   welcomeEmail,
 } from '../src/email/templates';
 import {
@@ -112,6 +113,22 @@ describe('blog feed', () => {
     await latestPosts('https://example.test/rss.xml', { fetch: f, now: 61 * 60_000 });
     expect(f).toHaveBeenCalledTimes(2);
   });
+
+  it('gives each caller its own number of posts from the one remembered read', async () => {
+    const f = vi.fn(async () => new Response(FEED, { status: 200 }));
+    const url = 'https://example.test/rss.xml';
+    expect((await latestPosts(url, { fetch: f, now: 0, limit: 1 })).posts).toHaveLength(1);
+    expect((await latestPosts(url, { fetch: f, now: 1 })).posts).toHaveLength(3);
+    const all = await latestPosts(url, { fetch: f, now: 2, limit: 50 });
+    expect(all.posts.map((p) => p.title)).toEqual([
+      'Calls & texts: a "guide"',
+      'Cdata title',
+      'Older post',
+      'Oldest',
+    ]);
+    expect(all.home).toBe('https://example.test/blog/');
+    expect(f).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('welcome email', () => {
@@ -180,6 +197,52 @@ describe('welcome email', () => {
   });
 });
 
+describe('welcome email steps from the edition', () => {
+  const own = {
+    primary: null,
+    steps: [
+      {
+        title: 'First thing',
+        body: 'Do the first thing.',
+        action: { label: 'Open the site', href: 'https://example.test/start/' },
+      },
+      {
+        title: 'Second thing',
+        body: 'Then the second.',
+        action: { label: 'Open Calls', href: '/calls' },
+      },
+    ],
+  };
+
+  it("replaces the Desk's button and steps, resolving Desk paths and keeping full links", () => {
+    const { html, text } = welcome({ steps: own });
+    expect(text).toContain('1. First thing');
+    expect(text).toContain('2. Second thing');
+    expect(html).toContain('Get going in two steps');
+    expect(html).toContain('https://example.test/start/');
+    expect(html).toContain('https://app.example.test/calls');
+    expect(html).not.toContain('Open your Desk');
+    expect(text).not.toContain('Set up your number');
+    // The account details, the blog and the attribution stay.
+    expect(text).toContain('Account email: ana@example.test');
+    expect(html).toContain('Calls &amp; texts: a &quot;guide&quot;');
+    expect(html).toContain(POWERED_BY);
+  });
+
+  it("puts the edition's own button above its steps", () => {
+    const { text } = welcome({
+      steps: { ...own, primary: { label: 'Open the start page', href: '/start' } },
+    });
+    expect(text).toContain('Open the start page: https://app.example.test/start');
+    expect(text.indexOf('Open the start page')).toBeLessThan(text.indexOf('1. First thing'));
+  });
+
+  it("sends the Desk's own when the edition gives none", () => {
+    expect(welcome({ steps: null })).toEqual(welcome());
+    expect(welcome().text).toContain('1. Set up your number');
+  });
+});
+
 describe('password reset email', () => {
   it('carries the link in both versions and no unsubscribe', () => {
     const url = 'https://app.example.test/reset-password#token=TOKEN';
@@ -193,6 +256,28 @@ describe('password reset email', () => {
     expect(html).toContain(POWERED_BY);
     expect(html).not.toContain('Unsubscribe');
     expect(headers).toBeUndefined();
+  });
+});
+
+describe('account security notices', () => {
+  it('tells the account a passkey was added, where to remove it, with no sign-in link', () => {
+    const mail = twoFactorChangedEmail(CTX, {
+      email: 'ana@example.test',
+      change: 'passkey_added',
+    });
+    expect(mail.subject).toBe('A passkey was added on your KNOQRA account');
+    expect(mail.text).toContain('A passkey was just added to ana@example.test.');
+    expect(mail.text).toContain('Remove the passkey in Settings, Passkeys');
+    expect(mail.html).toContain('https://app.example.test/settings#passkeys');
+    expect(mail.text).toContain('because a passkey was added to the KNOQRA account');
+    expect(mail.html).not.toMatch(/token=|magic|verify-email/i);
+  });
+
+  it('keeps the two-factor wording for the other changes', () => {
+    const mail = twoFactorChangedEmail(CTX, { email: 'ana@example.test', change: 'disabled' });
+    expect(mail.subject).toBe('Two-factor sign-in was turned off on your KNOQRA account');
+    expect(mail.html).toContain('https://app.example.test/settings#security');
+    expect(mail.text).toContain('because two-factor sign-in changed');
   });
 });
 

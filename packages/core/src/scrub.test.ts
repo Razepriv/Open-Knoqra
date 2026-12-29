@@ -185,3 +185,30 @@ describe('scrubEvent', () => {
     expect(input).toEqual(snapshot);
   });
 });
+
+describe('invitation links', () => {
+  const token = 'Zk3vQ9tY1mWb8Hn2Rf5Lc7Xd0Ja4Pe6Us-Gi_oTqAyE';
+
+  it('redacts the invitation token in a URL, a message and a breadcrumb', () => {
+    const out = scrubEvent({
+      message: `failed at /invite/${token}`,
+      request: { url: `https://app.example.test/invite/${token}` },
+      breadcrumbs: [{ message: 'navigation', data: { to: `/invite/${token}` } }],
+    });
+    expect(JSON.stringify(out)).not.toContain(token);
+    expect(out.request?.url).toBe('https://app.example.test/invite/[token]');
+  });
+
+  it('redacts it as a query value and in URL-encoded form', () => {
+    const out = scrubEvent({
+      message: `sign-up?invite=${token}&x=1`,
+      breadcrumbs: [
+        {
+          message: 'navigation',
+          data: { from: `/sign-in?next=%2Finvite%2F${token}`, to: `/sign-up?invite=${token}` },
+        },
+      ],
+    });
+    expect(JSON.stringify(out)).not.toContain(token);
+  });
+});

@@ -1,9 +1,28 @@
 import { Button, Panel } from '@knoqra/ui';
+import { Link } from '@tanstack/react-router';
 import { useSetSandbox } from '../../lib/inbox';
+import { GET_NUMBER_ANCHOR, GET_NUMBER_LABEL, usePhoneLine } from '../../lib/setup';
+import { textPill } from '../../lib/ui-classes';
 
-/** Shown in place of the list when the workspace has no sender yet. */
+/**
+ * Shown in place of the list when the workspace has no sender yet. Where the edition provides
+ * numbers and the workspace has none, SMS and WhatsApp cannot be enabled until it gets one.
+ */
 export function NoSenders({ sandboxAvailable }: { sandboxAvailable: boolean }) {
   const setSandbox = useSetSandbox();
+  const { line } = usePhoneLine();
+  if (!sandboxAvailable && line === 'get_number') {
+    return (
+      <div className="flex flex-col items-start gap-3 p-2">
+        <p className="max-w-[40ch] text-[15px] leading-relaxed">
+          To send SMS and WhatsApp from the Inbox, get a KNOQRA number first.
+        </p>
+        <Link to="/numbers" hash={GET_NUMBER_ANCHOR} className={textPill}>
+          {GET_NUMBER_LABEL}
+        </Link>
+      </div>
+    );
+  }
   if (!sandboxAvailable) {
     return (
       <p className="p-2 text-[15px] leading-relaxed">
@@ -37,10 +56,21 @@ export function NoSenders({ sandboxAvailable }: { sandboxAvailable: boolean }) {
   );
 }
 
-export function NoThreads({ q, filtered }: { q: string; filtered: boolean }) {
+export function NoThreads({
+  q,
+  filtered,
+  messages = false,
+}: {
+  q: string;
+  filtered: boolean;
+  /** The search read message text too (three characters or more). */
+  messages?: boolean;
+}) {
   if (q) {
     return (
-      <p className="p-2 text-[14px] text-[color:var(--muted)]">{`No conversations match "${q}".`}</p>
+      <p className="p-2 text-[14px] text-[color:var(--muted)]">
+        {messages ? `No conversations or messages match "${q}".` : `No conversations match "${q}".`}
+      </p>
     );
   }
   if (filtered) {

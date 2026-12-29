@@ -2,6 +2,7 @@ import { Button, Panel, Reveal, StatusDot } from '@knoqra/ui';
 import { CircleGauge, RefreshCw } from 'lucide-react';
 import { useMe } from '../../lib/api';
 import { formatMicros } from '../../lib/money';
+import { isOwnerOrAdmin } from '../../lib/roles';
 import { editionProvidesNumbers, ownProviderActions, useSetup } from '../../lib/setup';
 import { textPill } from '../../lib/ui-classes';
 import {
@@ -18,7 +19,6 @@ import { useNow } from '../../lib/use-now';
 import { BalanceCardsSkeleton } from './usage-layout';
 import { BlockError, cellSurface, eyebrow, Slot, sectionHeading } from './usage-states';
 
-const MANAGER_ROLES = new Set(['owner', 'admin']);
 const CONNECT_TELNYX_PATH = '/setup?step=connect';
 const MINUTE_MS = 60_000;
 
@@ -116,7 +116,7 @@ function ProviderCard({ provider }: { provider: ProviderSnapshot }) {
   const me = useMe();
   const refresh = useRefreshBalance();
   const now = useNow(MINUTE_MS);
-  const canRefresh = me.data ? MANAGER_ROLES.has(me.data.organization.role) : false;
+  const canRefresh = me.data ? isOwnerOrAdmin(me.data.organization.role) : false;
   return (
     <Panel aria-label="Provider balance" className="flex flex-col gap-4 p-5 sm:p-6">
       <h2 className={sectionHeading}>Provider balance</h2>

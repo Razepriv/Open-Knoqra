@@ -8,8 +8,9 @@ import {
   useCreateContact,
 } from '../../lib/contacts';
 import { dialTarget } from '../../lib/dial';
-import { useOpenConversation } from '../../lib/inbox';
+import { useOpenConversation, useSenders } from '../../lib/inbox';
 import { CHANNEL_LABEL, type InboxChannel } from '../../lib/inbox-format';
+import { SMS_RECEIVE_ONLY, smsReceiveOnly } from '../../lib/sms-status';
 import { useDebouncedValue } from '../../lib/use-debounced-value';
 import { DialogCancel, DialogShell } from '../dialog-shell';
 import { FormAlert } from '../form-alert';
@@ -59,6 +60,11 @@ function NewThreadForm({ onOpened }: { onOpened: (id: string) => void }) {
   const [channel, setChannel] = useState<InboxChannel>('sms');
   const [error, setError] = useState<string | null>(null);
   const contacts = useContacts({ q });
+  const senders = useSenders();
+  // Every text is held back: SMS stays open to pick (its conversation keeps what arrives), and the
+  // dialog says plainly that nothing can be sent there yet.
+  const smsHeld = smsReceiveOnly(senders.data?.items);
+  const noteId = useId();
   const open = useOpenConversation();
   const create = useCreateContact();
   const groupId = useId();
@@ -172,7 +178,7 @@ function NewThreadForm({ onOpened }: { onOpened: (id: string) => void }) {
           </ul>
         )}
       </Reveal>
-      <fieldset className="flex gap-4 border-0 p-0">
+      <fieldset className="flex flex-wrap gap-x-4 gap-y-2 border-0 p-0">
         <legend className="mb-2 font-medium text-[13px]">Channel</legend>
         {CHANNELS.map((value) => (
           <label key={value} className="flex cursor-pointer items-center gap-2 text-[14px]">
@@ -182,11 +188,20 @@ function NewThreadForm({ onOpened }: { onOpened: (id: string) => void }) {
               value={value}
               checked={channel === value}
               onChange={() => setChannel(value)}
+              aria-describedby={value === 'sms' && smsHeld ? noteId : undefined}
               className="size-4 accent-[color:var(--line)]"
             />
             {CHANNEL_LABEL[value]}
+            {value === 'sms' && smsHeld ? (
+              <span className="text-[12px] text-[color:var(--muted)]">Receive only</span>
+            ) : null}
           </label>
         ))}
+        {smsHeld && channel === 'sms' ? (
+          <p id={noteId} className="w-full text-[13px] text-[color:var(--muted)] leading-snug">
+            {SMS_RECEIVE_ONLY.line}
+          </p>
+        ) : null}
       </fieldset>
       <div className="mt-2 flex justify-end gap-2">
         <DialogCancel />

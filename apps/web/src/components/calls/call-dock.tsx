@@ -7,7 +7,7 @@ import { focusRing, textPill } from '../../lib/ui-classes';
 import { useCallSession } from './call-session';
 import { CallDockSkeleton } from './call-skeletons';
 import { CutOffWarning } from './cut-off-notice';
-import { CallTimer, callName, remoteNumber } from './live-call-panel';
+import { CallTimer, callName, canHangUp, remoteNumber } from './live-call-panel';
 
 const CALLS_PATH = '/calls';
 
@@ -49,36 +49,44 @@ export function CallDock() {
                 className="size-[6px] rounded-full"
                 style={{ background: `var(--dot-${callStateDot(call.state)})` }}
               />
-              <span>{callStateLine(call.state, call.direction)}</span>
+              <span>
+                {session.elsewhere
+                  ? 'On another device or tab'
+                  : callStateLine(call.state, call.direction)}
+              </span>
               <span aria-hidden="true">·</span>
               <CallTimer call={call} className="[font-variant-numeric:tabular-nums]" />
             </span>
           </div>
-          <Pill pressed={muted} aria-label="Mute" onClick={session.mute.toggle}>
-            {muted ? (
-              <MicOff size={15} strokeWidth={1.75} aria-hidden="true" />
-            ) : (
-              <Mic size={15} strokeWidth={1.75} aria-hidden="true" />
-            )}
-            <span aria-hidden="true" className="hidden sm:inline">
-              {muted ? 'Muted' : 'Mute'}
-            </span>
-          </Pill>
+          {session.elsewhere ? null : (
+            <Pill pressed={muted} aria-label="Mute" onClick={session.mute.toggle}>
+              {muted ? (
+                <MicOff size={15} strokeWidth={1.75} aria-hidden="true" />
+              ) : (
+                <Mic size={15} strokeWidth={1.75} aria-hidden="true" />
+              )}
+              <span aria-hidden="true" className="hidden sm:inline">
+                {muted ? 'Muted' : 'Mute'}
+              </span>
+            </Pill>
+          )}
           <Link to={CALLS_PATH} className={textPill}>
             Open
             <ArrowUpRight size={14} strokeWidth={1.75} aria-hidden="true" />
           </Link>
-          <button
-            type="button"
-            aria-label="Hang up"
-            onClick={() => void session.hangup()}
-            className={`inline-flex h-[34px] cursor-pointer items-center gap-2 rounded-full px-3 font-semibold text-[13px] text-[color:var(--on-accent)] leading-none [background:var(--grad-red)] ${focusRing}`}
-          >
-            <PhoneOff size={15} strokeWidth={1.75} aria-hidden="true" />
-            <span aria-hidden="true" className="hidden sm:inline">
-              Hang up
-            </span>
-          </button>
+          {canHangUp(session.elsewhere, call.state) ? (
+            <button
+              type="button"
+              aria-label="Hang up"
+              onClick={() => void session.hangup()}
+              className={`inline-flex h-[34px] cursor-pointer items-center gap-2 rounded-full px-3 font-semibold text-[13px] text-[color:var(--on-accent)] leading-none [background:var(--grad-red)] ${focusRing}`}
+            >
+              <PhoneOff size={15} strokeWidth={1.75} aria-hidden="true" />
+              <span aria-hidden="true" className="hidden sm:inline">
+                Hang up
+              </span>
+            </button>
+          ) : null}
         </div>
       </section>
     </>

@@ -127,8 +127,11 @@ export async function handleScheduled(
 
 /**
  * Runs `fn` for every organization, paging ids by keyset. A failure for one organization is
- * logged (id and error name only) and the walk continues. `opts.afterId` sets the starting
- * keyset cursor; production callers omit it.
+ * logged (id and error name only) and the walk continues. At the end the failures are reported to
+ * Sentry once, as counts and error names. When every organization failed the fault is the
+ * platform's, so the walk throws instead and the job is recorded failed; fewer never do that, so
+ * one broken workspace cannot turn the health check red. `opts.afterId` sets the starting keyset
+ * cursor; production callers omit it.
  */
 export async function forEachOrganization(
   db: Database,
@@ -137,6 +140,8 @@ export async function forEachOrganization(
   opts?: { afterId?: string },
 ): Promise<void> {
   let after: string | null = opts?.afterId ?? null;
+  let total = 0;
+  const failures = new Map<string, number>();
   for (;;) {
     const page: { id: string }[] = await db
       .select({ id: organization.id })
@@ -144,18 +149,25 @@ export async function forEachOrganization(
       .where(after === null ? undefined : gt(organization.id, after))
       .orderBy(asc(organization.id))
       .limit(batchSize);
+    total += page.length;
     for (const { id } of page) {
       try {
         await fn(id);
       } catch (error) {
-        logger.error('cron.org_failed', {
-          orgId: id,
-          errorName: error instanceof Error ? error.name : 'unknown',
-        });
+        const errorName = error instanceof Error ? error.name : 'unknown';
+        failures.set(errorName, (failures.get(errorName) ?? 0) + 1);
+        logger.error('cron.org_failed', { orgId: id, errorName });
       }
     }
     const last = page.at(-1);
-    if (!last || page.length < batchSize) return;
+    if (!last || page.length < batchSize) break;
     after = last.id;
   }
+  if (failures.size === 0) return;
+  const failed = [...failures.values()].reduce((sum, n) => sum + n, 0);
+  const names = [...failures].map(([name, n]) => `${name} x${n}`).join(', ');
+  // Counts and names only: a workspace's error may hold personal data.
+  const error = new Error(`${failed} of ${total} workspaces failed (${names})`);
+  if (failed === total) throw error;
+  reportError(error, { where: 'cron' });
 }

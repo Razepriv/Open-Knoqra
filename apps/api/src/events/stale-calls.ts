@@ -157,7 +157,7 @@ export async function sweepStaleCalls(env: Env, options: SweepOptions = {}): Pro
           if (applied === null) continue;
           result.swept += 1;
           logger.info('call.swept', { orgId, callId, state: applied.call.state });
-          await fanOutApplied(env, orgId, applied);
+          await fanOutApplied(env, orgId, applied, db);
         } catch (error) {
           result.failed += 1;
           logger.error('call.sweep_failed', { orgId, callId, error });

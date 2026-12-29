@@ -1,11 +1,20 @@
 import type { components } from '@knoqra/api-client';
 import {
   canonicalTimeZone,
+  DAILY_GOAL_MAX,
+  DAILY_GOAL_MIN,
   type DayKey,
   normalizeWidgetOrder,
+  TODAY_WIDGETS,
   type TodayWidget,
 } from '@knoqra/core';
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  keepPreviousData,
+  type QueryClient,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { api, throwIfFailed, useMe } from './api';
 import { useEffectiveTimeZone } from './time-zone';
 
@@ -83,32 +92,67 @@ export function useTodayPrefs() {
   });
 }
 
-/** Saves layout and goal changes. The screen changes at once and goes back if the save fails. */
-export function useUpdateTodayPrefs() {
+/**
+ * Per query client, the layout the server is known to hold: the answer to the last save, or, when a
+ * run of saves starts, what was on screen before it. A failed save at the end of a run goes back to
+ * this, never to a snapshot that still holds an earlier save's failed change.
+ */
+const confirmedLayout = new WeakMap<QueryClient, TodayPrefs>();
+
+/**
+ * Saves layout and goal changes. The screen changes at once and goes back if the save fails.
+ *
+ * Saves go one at a time, in the order they were made (a shared mutation scope): two requests in
+ * flight together could land on the server in either order, and the older one landing last would
+ * put the old layout back. Only the last save's answer is written to the screen, and a failed save
+ * leaves the screen alone while a later one is still waiting. When the last save of a run fails,
+ * the screen goes back to the layout the server last confirmed.
+ *
+ * `onFailed` hears of every save that fails, also one that fails while a later save waits: a
+ * callback passed to `mutate` itself would only hear of the latest.
+ */
+export function useUpdateTodayPrefs({ onFailed }: { onFailed?: () => void } = {}) {
   const queryClient = useQueryClient();
+  // Counts the save asking, so more than one means another save is pending: an earlier one in
+  // onMutate, a later one (waiting its turn) in onSuccess and onError.
+  const anotherSavePending = () => queryClient.isMutating({ mutationKey: PREFS_MUTATION_KEY }) > 1;
   return useMutation({
     mutationKey: PREFS_MUTATION_KEY,
+    scope: { id: PREFS_MUTATION_KEY.join('.') },
     mutationFn: async (changes: TodayPrefsChanges) =>
       throwIfFailed(
         await api.PATCH('/api/v1/me/today-prefs', { body: changes }),
         'Could not save your layout.',
       ),
     onMutate: async (changes) => {
-      await queryClient.cancelQueries({ queryKey: todayPrefsKey });
+      // All before the first await, so inside the press itself: a second press right after reads
+      // this change from the cache (`useLatestTodayLayout`), however late the screen re-renders. A
+      // read in flight is cancelled first, so its older answer never lands over the change.
+      const cancelled = queryClient.cancelQueries({ queryKey: todayPrefsKey });
       const previous = queryClient.getQueryData<TodayPrefs>(todayPrefsKey);
+      // The first save of a run: what is on screen now is what the server holds.
+      if (!anotherSavePending()) {
+        if (previous) confirmedLayout.set(queryClient, previous);
+        else confirmedLayout.delete(queryClient);
+      }
       if (previous)
         queryClient.setQueryData<TodayPrefs>(todayPrefsKey, { ...previous, ...changes });
+      await cancelled;
       return { previous };
     },
     onError: (_error, _changes, context) => {
-      if (context?.previous) queryClient.setQueryData(todayPrefsKey, context.previous);
+      onFailed?.();
+      // A later save still waiting holds the newer layout: rolling back would undo it on screen.
+      // Its own answer, or its own failure, settles the screen.
+      if (anotherSavePending()) return;
+      const back = confirmedLayout.get(queryClient) ?? context?.previous;
+      if (back) queryClient.setQueryData(todayPrefsKey, back);
       void queryClient.invalidateQueries({ queryKey: todayPrefsKey });
     },
     onSuccess: (saved) => {
-      // A later change still in flight would be undone for a moment by this older answer.
-      if (queryClient.isMutating({ mutationKey: PREFS_MUTATION_KEY }) <= 1) {
-        queryClient.setQueryData(todayPrefsKey, saved);
-      }
+      confirmedLayout.set(queryClient, saved);
+      // A later change still waiting would be undone for a moment by this older answer.
+      if (!anotherSavePending()) queryClient.setQueryData(todayPrefsKey, saved);
     },
     onSettled: (_saved, _error, changes) => {
       if (changes.dailyGoal !== undefined) {
@@ -116,6 +160,51 @@ export function useUpdateTodayPrefs() {
       }
     },
   });
+}
+
+/** The widgets in their saved order, split into those on screen and those hidden. */
+export interface TodayLayout {
+  order: TodayWidget[];
+  hidden: TodayWidget[];
+  visible: TodayWidget[];
+  stillHidden: TodayWidget[];
+  /** The widgets on screen, then the hidden ones: the order a move or swap is saved in. */
+  fullOrder: TodayWidget[];
+}
+
+/** The layout `prefs` describe; the default order when there are none yet. */
+export function todayLayout(prefs: TodayPrefs | undefined): TodayLayout {
+  const order = prefs?.widgetOrder ?? [...TODAY_WIDGETS];
+  const hidden = prefs?.hiddenWidgets ?? [];
+  const visible = visibleWidgets(order, hidden);
+  const stillHidden = order.filter((widget) => hidden.includes(widget));
+  return { order, hidden, visible, stillHidden, fullOrder: [...visible, ...stillHidden] };
+}
+
+/**
+ * The layout with every change made so far, read from the cache at the moment of a press. The last
+ * render can lag a quick second press, and a change built on it would drop the first one.
+ */
+export function useLatestTodayLayout(): () => TodayLayout {
+  const queryClient = useQueryClient();
+  return () => todayLayout(queryClient.getQueryData<TodayPrefs>(todayPrefsKey));
+}
+
+/**
+ * Steps the daily goal by one, within its limits, from the goal with every earlier step in it (the
+ * cache), not the last render: two quick presses raise it by two. At a limit it saves nothing, and
+ * so it does before the saved layout has loaded: with nothing in the cache a step would not be in
+ * it either, and a quick second press would send the same goal again.
+ */
+export function useStepDailyGoal({ onFailed }: { onFailed: () => void }): (delta: -1 | 1) => void {
+  const queryClient = useQueryClient();
+  const update = useUpdateTodayPrefs({ onFailed });
+  return (delta) => {
+    const current = queryClient.getQueryData<TodayPrefs>(todayPrefsKey)?.dailyGoal;
+    if (current === undefined) return;
+    const next = Math.min(DAILY_GOAL_MAX, Math.max(DAILY_GOAL_MIN, current + delta));
+    if (next !== current) update.mutate({ dailyGoal: next });
+  };
 }
 
 /** `order` with `widget` moved one place earlier (-1) or later (1). A new array; edges stay put. */

@@ -2,8 +2,10 @@ import { useQueryClient } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import { Ban, Clock, FileText, type LucideIcon } from 'lucide-react';
 import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from 'react';
-import { type ConversationDetail, conversationKey } from '../../lib/inbox';
+import { type ConversationDetail, conversationKey, useSenders } from '../../lib/inbox';
 import { composerCopy, composerLink } from '../../lib/inbox-format';
+import { usePhoneLine } from '../../lib/setup';
+import { smsReceiveOnly } from '../../lib/sms-status';
 import { focusRing, textPill } from '../../lib/ui-classes';
 import { FreeReply, type SendFailure, TemplateReply } from './composer-reply';
 import { NoteForm } from './note-form';
@@ -112,7 +114,9 @@ function ReplyPanel(props: {
 }) {
   const { conversation } = props;
   const { composer, channel, contact } = conversation;
-  const copy = composerCopy(channel, composer);
+  const { line } = usePhoneLine();
+  const senders = useSenders();
+  const copy = composerCopy(channel, composer, line, smsReceiveOnly(senders.data?.items));
   switch (composer.mode) {
     case 'free':
       return <FreeReply conversation={conversation} onFailure={props.onFailure} />;
@@ -127,7 +131,7 @@ function ReplyPanel(props: {
         </StateCard>
       );
     case 'paused': {
-      const link = composerLink(composer);
+      const link = composerLink(composer, line);
       return (
         <StateCard tone="paused" icon={Clock} title={copy.title} body={copy.body}>
           {link ? (

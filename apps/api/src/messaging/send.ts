@@ -4,6 +4,8 @@ import {
   type ComposerState,
   type MessagingChannel,
   newId,
+  placeholderValues,
+  registrationHold,
   renderTemplate,
   templatePlaceholders,
 } from '@knoqra/core';
@@ -25,18 +27,24 @@ import {
   TelnyxMessagingError,
   type WhatsAppTemplateRef,
 } from '@knoqra/providers';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, isNull, like, sql } from 'drizzle-orm';
 import { connectionString, type Env } from '../env';
 import { isUniqueViolation } from '../lib/contact-fields';
 import type { Tenant } from '../lib/context';
 import type { ErrorCode } from '../lib/envelope';
 import { includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
+import {
+  MESSAGE_PRICE_CATEGORIES,
+  type MessagePriceCategory,
+  messagePriceMicros,
+  messageRefused,
+} from '../lib/message-pricing';
 import { publish } from '../lib/realtime';
 import { retryOnConflict } from '../lib/retry';
 import { loadMessageExtras } from './attachments';
-import { insertMessagingAudit } from './audit';
-import { composerFor } from './composer';
+import { type AuditActor, insertMessagingAudit } from './audit';
+import { composerFor, smsRegistrationUsOnly } from './composer';
 import { ledgerMessageCost, type MessageCostHook, type MessageCostRefusal } from './cost';
 import { isReplyable, type MessageJson, messageJson } from './json';
 import { PROVIDER_LINK_SECONDS, publicOrigin, signedMediaUrl } from './media-url';
@@ -47,6 +55,15 @@ import {
   type ProviderSendResult,
   recordProviderResult,
 } from './store';
+import {
+  fillBlanks,
+  hasNamedFields,
+  renderMixedBody,
+  type TemplateParts,
+  templateBlanks,
+  templateParts,
+  VALUES_MISMATCH,
+} from './template-fields';
 
 export const CONVERSATION_ID_PATTERN = /^cv_[0-9a-f]{32}$/;
 const TEMPLATE_ID_PATTERN = /^mt_[0-9a-f]{32}$/;
@@ -55,7 +72,8 @@ const CLIENT_MESSAGE_ID_UNIQUE = 'message_organization_id_client_message_id_uniq
 export interface SendDeps {
   db: Database;
   env: Env;
-  tenant: Tenant;
+  /** The person sending; `userId` null only for an automatic keyword reply (`sendKeywordReply`). */
+  tenant: Tenant | AuditActor;
   /** Defaults to the ledger: reserve the channel's rate on M2's wallet. Tests inject stubs. */
   cost?: MessageCostHook;
   /** Defaults to `messagingProviderFor(tx, sender, env)`; tests inject stubs. Null means none. */
@@ -79,6 +97,16 @@ export interface SendInput {
   clientMessageId: string;
   body?: string;
   templateId?: string;
+  /**
+   * The values for a WhatsApp template's numbered, header or URL button blanks, by field key
+   * (`body.1`, `header.1`, `button.0`; the template list's `sendFields`). Template sends only.
+   */
+  templateFields?: Record<string, string>;
+  /**
+   * Template sends only: the price the person was shown. A send whose own price differs is refused
+   * (409 `price_changed`) before anything is held; without it the send is held at its own price.
+   */
+  expectedPriceMicros?: number;
   /** A draft attachment uploaded to this conversation (WhatsApp only). */
   attachmentId?: string;
   /** A message of this conversation to quote (inbound WhatsApp with its channel id). */
@@ -104,7 +132,7 @@ export interface DispatchPayload {
 
 export type SendError = {
   kind: 'error';
-  status: 402 | 404 | 422;
+  status: 402 | 404 | 409 | 422;
   code: ErrorCode;
   message: string;
 };
@@ -162,11 +190,28 @@ const refuse = (
   ...(metadata ? { metadata } : {}),
 });
 
+/** The price shown before sending is no longer the price: check it again. */
+export const PRICE_CHANGED_MESSAGE = 'The price changed. Check the new price.';
+
+/** Why nothing can be sent to a short code or sender ID. */
+export const NOT_TEXTABLE_MESSAGE =
+  "KNOQRA can't text short codes or sender IDs. Messages from this sender still arrive here.";
+
+/** Why nothing can be sent to a number the edition sells no message to (`messageRefused`). */
+export function destinationRefusedMessage(channel: MessagingChannel): string {
+  return channel === 'sms'
+    ? "KNOQRA can't text numbers in this country."
+    : "KNOQRA can't message numbers in this country on this channel.";
+}
+
 const conversationNotFound = (reason: string) =>
   refuse('not_found', reason, 404, 'not_found', 'Conversation not found.');
 
 /** Composer gating; null when a send of this kind may proceed. */
 function gate(state: ComposerState, wantsTemplate: boolean): Refusal | null {
+  if (state.reason === 'sender_id') {
+    return refuse('denied', state.reason, 422, 'not_textable', NOT_TEXTABLE_MESSAGE);
+  }
   if (state.mode === 'blocked') {
     const copy = BLOCKED_COPY[state.reason] ?? 'sending is not allowed.';
     return refuse(
@@ -196,6 +241,14 @@ function gate(state: ComposerState, wantsTemplate: boolean): Refusal | null {
 const templateRefusal = (reason: string, text: string, metadata?: Record<string, unknown>) =>
   refuse('denied', reason, 422, 'validation_error', text, metadata);
 
+/** A named field (`{{company}}`) the contact has no value for. */
+const missingValuesRefusal = (missing: string[], metadata: Record<string, unknown>) =>
+  templateRefusal(
+    'template_missing_values',
+    `This template needs ${missing.map((n) => `{{${n}}}`).join(' and ')}, which this contact doesn't have.`,
+    { ...metadata, missing },
+  );
+
 export const META_FIELDS_REQUIRED =
   'Live WhatsApp templates need the Meta template name and language.';
 
@@ -206,26 +259,25 @@ const HELD_COPY: Partial<Record<string, string>> = {
   disabled: 'Meta turned this template off, so it can no longer be sent.',
 };
 
-/** Meta's numbered blanks (`{{1}}`), which KNOQRA's contact fields don't fill. */
-const NUMBERED_BLANK = /\{\{\s*\d+\s*\}\}/;
-
-/**
- * Whether a live template needs values KNOQRA can't supply yet: numbered blanks in its body (a
- * template read from Meta), or a header or button of Meta's that has a blank.
- */
-export function needsSendFields(body: string, components: unknown): boolean {
-  if (NUMBERED_BLANK.test(body)) return true;
-  if (!Array.isArray(components)) return false;
-  return components.some((component) => {
-    if (typeof component !== 'object' || component === null) return false;
-    const type = String((component as { type?: unknown }).type ?? '').toUpperCase();
-    return type !== 'BODY' && JSON.stringify(component).includes('{{');
-  });
-}
+export { needsSendFields } from './template-fields';
 
 interface ResolvedTemplate {
   body: string;
   whatsappTemplate: WhatsAppTemplateRef | null;
+  /** A WhatsApp template's header, footer and buttons as the recipient gets them, or null. */
+  parts: TemplateParts | null;
+  /** What the message is charged as: the category Meta gives a WhatsApp template, else null. */
+  priceCategory: MessagePriceCategory | null;
+}
+
+/** The category a WhatsApp template is charged as, from the one Meta gave it (null: not read yet). */
+function templatePriceCategory(
+  channel: MessagingChannel,
+  category: string | null,
+): MessagePriceCategory | null {
+  if (channel !== 'whatsapp') return null;
+  const found = MESSAGE_PRICE_CATEGORIES.find((known) => known === category?.toLowerCase());
+  return found && found !== 'service' ? found : null;
 }
 
 /**
@@ -250,7 +302,11 @@ function templateParameters(
  * after its own number, which is not a name: `{{first_name}}` and `{{name}}` count as missing then,
  * rather than greeting "Hi +1202...".
  */
-function templateFields(recipient: { phone: string; displayName: string; company: string | null }) {
+function placeholderFields(recipient: {
+  phone: string;
+  displayName: string;
+  company: string | null;
+}) {
   const named = recipient.displayName.trim() !== recipient.phone;
   return { displayName: named ? recipient.displayName : '', company: recipient.company };
 }
@@ -262,6 +318,7 @@ async function resolveTemplate(
   channel: MessagingChannel,
   recipient: { displayName: string; company: string | null },
   viaTelnyx: boolean,
+  values: Readonly<Record<string, string>> | undefined,
 ): Promise<ResolvedTemplate | Refusal> {
   const notFound = refuse(
     'not_found',
@@ -302,24 +359,74 @@ async function resolveTemplate(
   if (live && (!tpl.whatsappTemplateName || !tpl.whatsappLanguage)) {
     return templateRefusal('template_meta_missing', META_FIELDS_REQUIRED, meta);
   }
-  // A template read from Meta whose blanks are Meta's numbered ones, or one with a header or button
-  // that needs a value, has nothing KNOQRA can fill in yet: refuse it rather than send it wrong.
-  if (live && needsSendFields(tpl.body, tpl.whatsappComponents)) {
+  const blanks =
+    channel === 'whatsapp'
+      ? templateBlanks(tpl.body, tpl.whatsappComponents)
+      : { fields: [], supported: true };
+  // A blank KNOQRA can't fill in (a media header, a copy-code button): refuse it rather than send
+  // it wrong.
+  if (live && !blanks.supported) {
     return templateRefusal(
       'template_needs_fields',
       "This template has blanks KNOQRA can't fill in yet. Use another template for now.",
       meta,
     );
   }
-  const rendered = renderTemplate(tpl.body, recipient);
-  if (!rendered.ok) {
-    const names = rendered.error.missing.map((n) => `{{${n}}}`).join(' and ');
-    return templateRefusal(
-      'template_missing_values',
-      `This template needs ${names}, which this contact doesn't have.`,
-      { ...meta, missing: rendered.error.missing },
-    );
+  // Meta's numbered blanks, a header blank or a URL button blank: the person sending typed the
+  // values, which are checked and filled in here.
+  if (blanks.supported && blanks.fields.length > 0) {
+    const filled = fillBlanks(tpl.body, blanks, values);
+    if (!filled.ok) {
+      const { reason, message, field } = filled.error;
+      return templateRefusal(reason, message, { ...meta, ...(field ? { field } : {}) });
+    }
+    // No numbered blanks in the body: a KNOQRA template linked to a Meta template keeps its named
+    // fields there, which still come from the contact. Both kinds in one body (the template
+    // builder's): the contact fields take the Meta numbers the typed blanks leave.
+    let body = filled.value.body;
+    let parameters = filled.value.bodyParameters;
+    if (parameters.length === 0) {
+      const rendered = renderTemplate(tpl.body, recipient);
+      if (!rendered.ok) return missingValuesRefusal(rendered.error.missing, meta);
+      body = rendered.value;
+      parameters = templateParameters(tpl.body, recipient);
+    } else if (hasNamedFields(tpl.body)) {
+      const mixed = renderMixedBody(
+        tpl.body,
+        filled.value.bodyValues,
+        placeholderValues(recipient),
+      );
+      if (!mixed.ok) return missingValuesRefusal(mixed.missing, meta);
+      body = mixed.body;
+      parameters = mixed.parameters;
+    }
+    const whatsappTemplate =
+      live && tpl.whatsappTemplateName && tpl.whatsappLanguage
+        ? {
+            name: tpl.whatsappTemplateName,
+            language: tpl.whatsappLanguage,
+            parameters,
+            ...(filled.value.headerParameters.length > 0
+              ? { headerParameters: filled.value.headerParameters }
+              : {}),
+            ...(filled.value.buttons.length > 0 ? { buttons: filled.value.buttons } : {}),
+          }
+        : null;
+    const parts =
+      channel === 'whatsapp' ? templateParts(tpl.whatsappComponents, filled.value) : null;
+    return {
+      body,
+      whatsappTemplate,
+      parts,
+      priceCategory: templatePriceCategory(channel, tpl.whatsappCategory),
+    };
   }
+  // Values for a template with no blanks to fill: it changed since it was picked.
+  if (values !== undefined && Object.keys(values).length > 0) {
+    return templateRefusal('template_values_mismatch', VALUES_MISMATCH, meta);
+  }
+  const rendered = renderTemplate(tpl.body, recipient);
+  if (!rendered.ok) return missingValuesRefusal(rendered.error.missing, meta);
   const whatsappTemplate =
     live && tpl.whatsappTemplateName && tpl.whatsappLanguage
       ? {
@@ -328,7 +435,13 @@ async function resolveTemplate(
           parameters: templateParameters(tpl.body, recipient),
         }
       : null;
-  return { body: rendered.value, whatsappTemplate };
+  const parts = channel === 'whatsapp' ? templateParts(tpl.whatsappComponents, null) : null;
+  return {
+    body: rendered.value,
+    whatsappTemplate,
+    parts,
+    priceCategory: templatePriceCategory(channel, tpl.whatsappCategory),
+  };
 }
 
 async function lockConversation(tx: Tx, id: string): Promise<ConversationRow | undefined> {
@@ -369,6 +482,35 @@ export async function loadMessageJson(
   return messageJson(row.message, row.templateName, extras.get(row.message.id));
 }
 
+/**
+ * An automatic answer to a keyword (`sendKeywordReply`): at most one on a conversation within
+ * `withinMs` of `now`, among sends whose clientMessageId starts with `clientIdPrefix`. Checked
+ * under the conversation's lock, so two keywords at once still get one answer.
+ */
+export interface KeywordReply {
+  clientIdPrefix: string;
+  withinMs: number;
+  now: Date;
+}
+
+/** The latest keyword answer on the conversation within the window, if any. */
+async function recentKeywordReply(tx: Tx, env: Env, conversationId: string, limit: KeywordReply) {
+  const [row] = await tx
+    .select({ id: message.id })
+    .from(message)
+    .where(
+      and(
+        eq(message.conversationId, conversationId),
+        eq(message.direction, 'outbound'),
+        like(message.clientMessageId, `${limit.clientIdPrefix}%`),
+        gt(message.createdAt, new Date(limit.now.getTime() - limit.withinMs)),
+      ),
+    )
+    .orderBy(desc(message.createdAt))
+    .limit(1);
+  return row ? loadMessageJson(tx, env, row.id) : undefined;
+}
+
 async function existingByClientId(tx: Tx, env: Env, clientMessageId: string) {
   const [row] = await tx
     .select({ id: message.id })
@@ -386,6 +528,9 @@ interface Gated {
   body: string;
   templateId: string | null;
   whatsappTemplate: WhatsAppTemplateRef | null;
+  templateParts: TemplateParts | null;
+  /** What the message is charged as; WhatsApp free text, inside its window, is a service message. */
+  priceCategory: MessagePriceCategory | null;
   attachment: { id: string; kind: AttachmentKind; fileName: string | null } | null;
   reply: { id: string; channelMessageId: string } | null;
 }
@@ -464,6 +609,7 @@ async function checkSend(
   deps: SendDeps,
   conv: ConversationRow,
   input: SendInput,
+  keywordReply: boolean,
 ): Promise<Gated | Refusal> {
   const wantsTemplate = input.templateId !== undefined;
   const credential = await hasTelnyxCredential(tx);
@@ -475,7 +621,9 @@ async function checkSend(
       ? null
       : await resolveReply(tx, conv, input.replyToMessageId);
   if (reply && 'kind' in reply) return reply;
-  const composers = await composerFor(tx, deps.env, [conv], new Date(), credential);
+  const composers = await composerFor(tx, deps.env, [conv], new Date(), credential, {
+    keywordReply,
+  });
   const state = composers.get(conv.id);
   if (!state) throw new Error('composer state missing');
   const gated = gate(state, wantsTemplate);
@@ -508,14 +656,42 @@ async function checkSend(
     .where(eq(contact.id, conv.contactId))
     .limit(1);
   if (!recipient) return conversationNotFound('contact_missing');
+  // A number the edition sells no message to is refused here, before the registration check
+  // below, so an approved sender never sends it at the flat rate, and a sender whose registration
+  // governs only US numbers does not answer "registration pending" for it. (A sender whose
+  // registration governs every recipient was already paused by the composer state above.)
+  if (messageRefused(deps.env, { channel: conv.channel, toE164: recipient.phone })) {
+    return refuse(
+      'denied',
+      'destination_refused',
+      422,
+      'not_textable',
+      destinationRefusedMessage(conv.channel),
+    );
+  }
+  // The composer read the contact's number in a query of its own: decide the registration again on
+  // the number this send goes to, so a number changed in between never skips it.
+  const held = registrationHold({
+    channel: conv.channel,
+    registrationStatus: sender.registrationStatus,
+    recipientE164: recipient.phone,
+    usRegistrationOnly:
+      conv.channel === 'sms' && sender.registrationStatus !== 'approved'
+        ? await smsRegistrationUsOnly(tx, deps.env)
+        : true,
+  });
+  if (held) {
+    return refuse('denied', held, 422, 'send_paused', `Sending is paused: ${PAUSED_COPY[held]}`);
+  }
 
   if (input.templateId !== undefined) {
     const tpl = await resolveTemplate(
       tx,
       input.templateId,
       conv.channel,
-      templateFields(recipient),
+      placeholderFields(recipient),
       sender.provider === 'telnyx',
+      input.templateFields,
     );
     if ('kind' in tpl) return tpl;
     return {
@@ -526,6 +702,8 @@ async function checkSend(
       body: tpl.body,
       templateId: input.templateId,
       whatsappTemplate: tpl.whatsappTemplate,
+      templateParts: tpl.parts,
+      priceCategory: tpl.priceCategory,
       attachment: null,
       reply: null,
     };
@@ -538,6 +716,8 @@ async function checkSend(
     body: input.body ?? '',
     templateId: null,
     whatsappTemplate: null,
+    templateParts: null,
+    priceCategory: conv.channel === 'whatsapp' ? 'service' : null,
     attachment: attachment as Gated['attachment'],
     reply,
   };
@@ -577,6 +757,7 @@ async function prepare(
   deps: SendDeps,
   conversationId: string,
   input: SendInput,
+  keywordReply: KeywordReply | null,
 ): Promise<Prepared> {
   const { tenant } = deps;
   const conv = await lockConversation(tx, conversationId);
@@ -586,8 +767,28 @@ async function prepare(
   const replay = await existingByClientId(tx, deps.env, input.clientMessageId);
   if (replay) return { kind: 'replayed', message: replay };
 
-  const checked = await checkSend(tx, deps, conv, input);
+  // One keyword answer per window: an earlier one answers this one too.
+  if (keywordReply) {
+    const recent = await recentKeywordReply(tx, deps.env, conv.id, keywordReply);
+    if (recent) return { kind: 'replayed', message: recent };
+  }
+
+  const checked = await checkSend(tx, deps, conv, input, keywordReply !== null);
   if ('kind' in checked) return checked;
+
+  if (input.expectedPriceMicros !== undefined) {
+    const price = messagePriceMicros(deps.env, {
+      channel: conv.channel,
+      category: checked.priceCategory,
+      toE164: checked.to,
+    });
+    if (price !== input.expectedPriceMicros) {
+      return refuse('denied', 'price_changed', 409, 'price_changed', PRICE_CHANGED_MESSAGE, {
+        expectedMicros: input.expectedPriceMicros,
+        priceMicros: price,
+      });
+    }
+  }
 
   const messageId = newId('mg');
   const cost = await (deps.cost ?? ledgerMessageCost(deps.env)).beforeSend(tx, {
@@ -597,6 +798,7 @@ async function prepare(
     messageId,
     provider: checked.sender.provider,
     toE164: checked.to,
+    category: checked.priceCategory,
   });
   if (!cost.ok) {
     return refuse('denied', cost.reason, 402, 'spend_blocked', SPEND_COPY[cost.reason]);
@@ -612,6 +814,7 @@ async function prepare(
     provider: checked.sender.provider,
     clientMessageId: input.clientMessageId,
     templateId: checked.templateId,
+    templateParts: checked.templateParts,
     authorUserId: tenant.userId,
     occurredAt: new Date(),
     replyToMessageId: checked.reply?.id ?? null,
@@ -641,6 +844,7 @@ async function prepare(
         ? { attachmentId: checked.attachment.id, kind: checked.attachment.kind }
         : {}),
       ...(checked.reply ? { replyToMessageId: checked.reply.id } : {}),
+      ...(keywordReply ? { keywordReply: true } : {}),
     },
   });
   const queued = await loadMessageJson(tx, deps.env, messageId);
@@ -796,7 +1000,7 @@ export async function publishMessage(env: Env, orgId: string, json: MessageJson)
   });
 }
 
-function insertRefusalAudit(tx: Tx, tenant: Tenant, entityId: string | null, refusal: Refusal) {
+function insertRefusalAudit(tx: Tx, tenant: AuditActor, entityId: string | null, refusal: Refusal) {
   return insertMessagingAudit(tx, tenant, {
     action: 'message.send',
     entityType: 'conversation',
@@ -811,10 +1015,101 @@ function insertRefusalAudit(tx: Tx, tenant: Tenant, entityId: string | null, ref
  * `clientMessageId`: a repeat (even a concurrent one) answers the existing message and never
  * calls the provider again. The provider call happens outside every database transaction.
  */
+/** A template message as it would be sent now, and what it would hold from the wallet. */
+export interface TemplatePreview {
+  /** The body as the recipient gets it, every field and blank filled in. */
+  body: string;
+  /** A WhatsApp template's header, footer and buttons (with the links they open), or null. */
+  parts: TemplateParts | null;
+  /** What the send holds from the wallet, in micros, unless an included text covers it. */
+  priceMicros: number;
+  /** True on SMS, where a plan's included texts may cover the message instead. */
+  mayBeIncluded: boolean;
+}
+
+export type PreviewResult = { kind: 'preview'; preview: TemplatePreview } | SendError;
+
+/**
+ * The template message a send of these values would store and hand to the provider, through the
+ * very checks a send runs (consent, the WhatsApp window, the sender, the template's approval and
+ * its values), without locking, holding or writing anything. A refusal is the one the send would
+ * give, without its audit row: a preview is a read.
+ */
+export async function previewTemplate(
+  deps: SendDeps,
+  conversationId: string,
+  input: { templateId: string; templateFields?: Record<string, string> },
+): Promise<PreviewResult> {
+  if (!CONVERSATION_ID_PATTERN.test(conversationId)) {
+    return conversationNotFound('malformed_id').error;
+  }
+  return withTenant(deps.db, deps.tenant.orgId, async (tx) => {
+    const [conv] = await tx
+      .select()
+      .from(conversation)
+      .where(eq(conversation.id, conversationId))
+      .limit(1);
+    if (!conv) return conversationNotFound('conversation_not_found').error;
+    const checked = await checkSend(
+      tx,
+      deps,
+      conv,
+      {
+        clientMessageId: 'preview',
+        templateId: input.templateId,
+        ...(input.templateFields ? { templateFields: input.templateFields } : {}),
+      },
+      false,
+    );
+    if ('kind' in checked) return checked.error;
+    return {
+      kind: 'preview',
+      preview: {
+        body: checked.body,
+        parts: checked.templateParts,
+        priceMicros: messagePriceMicros(deps.env, {
+          channel: conv.channel,
+          category: checked.priceCategory,
+          toE164: checked.to,
+        }),
+        mayBeIncluded: conv.channel === 'sms',
+      },
+    } as const;
+  });
+}
+
 export async function sendMessage(
+  deps: SendDeps & { tenant: Tenant },
+  conversationId: string,
+  input: SendInput,
+): Promise<SendResult> {
+  return send(deps, conversationId, input, null);
+}
+
+/**
+ * KNOQRA's automatic answer to a keyword the contact just texted (the HELP reply), as a plain text
+ * on the conversation, sent by no one. The same path as a person's send: idempotent on
+ * `clientMessageId`, charged to the wallet like any text, and refused by every rule a send meets
+ * (consent withdrawn, opted out or Do not contact, the sender, the country, US texting
+ * registration, the wallet). Only a missing consent record does not hold it back: the contact
+ * just texted. At most one per `limit` window on the conversation: inside it, the earlier answer
+ * comes back as `replayed` and nothing is sent. Dispatched before it returns.
+ */
+export async function sendKeywordReply(
+  deps: Omit<SendDeps, 'tenant' | 'background'> & { orgId: string },
+  conversationId: string,
+  input: { clientMessageId: string; body: string },
+  limit: KeywordReply,
+): Promise<SendResult> {
+  const { orgId, ...rest } = deps;
+  return send({ ...rest, tenant: { orgId, userId: null } }, conversationId, input, limit);
+}
+
+async function send(
   deps: SendDeps,
   conversationId: string,
   input: SendInput,
+  keywordReply: KeywordReply | null,
 ): Promise<SendResult> {
   const { db, tenant } = deps;
   const hasTemplate = input.templateId !== undefined;
@@ -824,6 +1119,12 @@ export async function sendMessage(
   }
   if (hasTemplate && input.replyToMessageId !== undefined) {
     throw new TypeError('a template send cannot quote a message');
+  }
+  if (!hasTemplate && input.expectedPriceMicros !== undefined) {
+    throw new TypeError('an expected price needs a template');
+  }
+  if (!hasTemplate && input.templateFields !== undefined) {
+    throw new TypeError('template values need a template');
   }
   if (!CONVERSATION_ID_PATTERN.test(conversationId)) {
     const refusal = conversationNotFound('malformed_id');
@@ -838,7 +1139,7 @@ export async function sendMessage(
     // hold included) rolled back, so it is safe to run once more.
     prepared = await retryOnConflict(() =>
       withTenant(db, tenant.orgId, async (tx) => {
-        const step = await prepare(tx, deps, conversationId, input);
+        const step = await prepare(tx, deps, conversationId, input, keywordReply);
         // A refusal wrote nothing else, so its audit commits alone in this transaction.
         if (step.kind === 'refused') await insertRefusalAudit(tx, tenant, conversationId, step);
         return step;

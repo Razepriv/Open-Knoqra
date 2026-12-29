@@ -43,13 +43,18 @@ const tones: Record<WidgetTone, { surface: string; control: string; title: strin
   },
 };
 
-/** The mono pill that sits at the right of a widget header ("16 WEEKS", "GOAL 6"). */
-export function eyebrowClass(tone: WidgetTone): string {
+/**
+ * The mono pill that sits at the right of a widget header ("16 WEEKS", "GOAL 6"). With `shrinks`,
+ * a long pill gives way in a narrow header instead of overflowing onto the controls beside it: wrap
+ * its text in a `truncate` span.
+ */
+export function eyebrowClass(tone: WidgetTone, { shrinks = false } = {}): string {
   const color =
     tone === 'dark'
       ? 'border-[color:var(--streak-line)] text-[color:var(--streak-soft)]'
       : 'border-[color:var(--pillBorder)] text-[color:var(--muted)]';
-  return `inline-flex h-[26px] shrink-0 items-center gap-1 rounded-full border px-[9px] font-[family-name:var(--font-mono)] font-medium text-[11px] uppercase leading-none tracking-[.02em] ${color}`;
+  const flex = shrinks ? 'min-w-0' : 'shrink-0';
+  return `inline-flex h-[26px] ${flex} items-center gap-1 rounded-full border px-[9px] font-[family-name:var(--font-mono)] font-medium text-[11px] uppercase leading-none tracking-[.02em] ${color}`;
 }
 
 function isWidget(value: string): value is TodayWidget {

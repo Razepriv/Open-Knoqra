@@ -2,6 +2,7 @@ import type { components } from '@knoqra/api-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, throwIfFailed } from './api';
 import { setupKey } from './setup';
+import { smsSendingCopy, usRegistrationFromCheck } from './sms-status';
 
 export type PhoneNumber = components['schemas']['PhoneNumber'];
 export type AssignedUse = PhoneNumber['assignedUse'];
@@ -83,11 +84,13 @@ interface CheckLike {
 
 /**
  * The four capability tiles. Voice follows the number check, SMS and MMS need an assigned number
- * that has the capability plus 10DLC, and WhatsApp follows its own check.
+ * that has the capability (US phones also need US registration), and WhatsApp follows its own check.
  */
 export function capabilityTiles(
   checks: readonly CheckLike[],
   numbers: readonly PhoneNumber[],
+  /** `smsReceiveOnly` of the senders list: every text is held, so SMS and MMS are not ready. */
+  receiveOnly = false,
 ): CapabilityTile[] {
   const check = (id: string) => checks.find((item) => item.id === id);
   const number = check('number');
@@ -107,14 +110,13 @@ export function capabilityTiles(
           : 'Assign a number for messages first.',
       };
     }
-    const ready = tenDlc?.status === 'pass';
+    // Texts to Canada and other countries send as soon as the number can text; US phones also need
+    // US registration, which the message names (lib/sms-status.ts).
     return {
       id: key,
       label,
-      ready,
-      reason: ready
-        ? 'Ready on your assigned number.'
-        : (tenDlc?.detail ?? '10DLC is not checked.'),
+      ready: !receiveOnly,
+      reason: smsSendingCopy(usRegistrationFromCheck(tenDlc?.status), receiveOnly),
     };
   };
   return [

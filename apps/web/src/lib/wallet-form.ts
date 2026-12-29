@@ -7,7 +7,6 @@ const AMOUNT_HINT = 'Enter an amount like 5 or 2.50';
 const WARN_ABOVE_STOP = 'WARN must be at or below STOP';
 /** The API's cap on one credit (MAX_CREDIT_MICROS in apps/api routes/wallet.ts). */
 const MAX_CREDIT_MICROS = 1_000_000_000;
-const MANAGER_ROLES = new Set(['owner', 'admin']);
 
 export type CapsCheck =
   | { ok: true; value: { warnCapMicros: number | null; stopCapMicros: number | null } }
@@ -107,6 +106,4 @@ export function walletNotice(status: SpendStatus): string | null {
 }
 
 /** Owners and admins change caps, add credit and set up voice (the API refuses anyone else). */
-export function isOwnerOrAdmin(role: string | undefined): boolean {
-  return (role ?? '').split(',').some((r) => MANAGER_ROLES.has(r.trim()));
-}
+export { isOwnerOrAdmin } from './roles';

@@ -23,7 +23,12 @@ import {
   type Tx,
   withTenant,
 } from '@knoqra/db';
-import { type NormalizedCallEvent, ProviderApiError } from '@knoqra/providers';
+import {
+  type NormalizedCallEvent,
+  ProviderApiError,
+  type ProviderCallStatus,
+  type VoiceProvider,
+} from '@knoqra/providers';
 import { and, eq, inArray, isNotNull, or } from 'drizzle-orm';
 import { buildProvider, openConnectionSecret } from '../connectors/registry';
 import type { Env } from '../env';
@@ -64,6 +69,11 @@ import { scheduleMeterStep } from './call-meter-schedule';
  * provider events, and run with the edition's pricing (the Worker's queue handler has the extensions;
  * a Durable Object alarm would not). The stale-call sweep's cron runs `meterLiveCalls` every five
  * minutes as the backstop for a step that was never queued, failed, or was dead-lettered.
+ *
+ * A call whose hangup event was lost must not be extended forever. So every step, and every backstop
+ * run for every live call, first asks the provider whether the call is still up. One that ended is
+ * ended here at the provider's own end time and billed to then. When the provider cannot say, the
+ * call goes on, but gets no more minutes once it has run for UNCONFIRMED_LIMIT_MS.
  */
 
 /** call_event.signal (and raw event id prefix) of a call KNOQRA ended for lack of credit. */
@@ -82,6 +92,18 @@ const BACKSTOP_LOOKAHEAD_MS = (5 * 60 + CALL_EXTEND_LEAD_SECONDS) * 1000;
  */
 const OVERDUE_MS = 60 * 1000;
 
+/** call_event.signal (and raw event id prefix) of a call the provider said had already ended. */
+export const PROVIDER_ENDED_SIGNAL = 'provider_ended';
+
+/** A call that ended this recently is left alone: its own hangup event is most likely on its way. */
+const HANGUP_GRACE_MS = 60 * 1000;
+
+/** How long a call may keep being extended while the provider cannot confirm it is still up. */
+export const UNCONFIRMED_LIMIT_MS = 4 * 60 * 60 * 1000;
+
+/** The status check is best effort: it never holds a step or the sweep up longer than this. */
+const STATUS_TIMEOUT_MS = 5000;
+
 /** Telnyx's error code for a hang-up of a call that has already ended. */
 const CALL_ALREADY_ENDED = '90018';
 
@@ -91,7 +113,7 @@ export type CutoffVia = 'timer' | 'backstop';
 /** What the provider said to the hang-up. `skipped`: nothing to ask (fake provider, no call id). */
 export type CutoffHangup = 'hung_up' | 'already_ended' | 'refused' | 'skipped';
 
-export type MeterOutcome = 'noop' | 'extended' | 'warned' | 'cut_off';
+export type MeterOutcome = 'noop' | 'extended' | 'warned' | 'cut_off' | 'ended';
 
 export interface MeterDeps {
   /** For tests: no network in tests. */
@@ -111,7 +133,7 @@ type Planned = { message: CallMeterMessage; at: Date };
 type StepMode = CallMeterStep | 'overdue';
 
 type StepResult =
-  | { kind: 'noop'; why: 'not_live' | 'stale' | 'cutoff_pending' | 'not_overdue' }
+  | { kind: 'noop'; why: 'not_live' | 'stale' | 'cutoff_pending' | 'not_overdue' | 'unconfirmed' }
   | { kind: 'extended'; minutes: number; call: CallJson; wallet: WalletSummary; next: Planned }
   | { kind: 'warned'; reason: SpendCutoffReason; call: CallJson; next: Planned }
   | { kind: 'hangup'; reason: CallCutoffReason; row: CallRow };
@@ -211,6 +233,7 @@ async function decideStep(
   message: CallMeterMessage,
   mode: StepMode,
   now: Date,
+  confirmedLive: boolean,
 ): Promise<StepResult> {
   return withTenant(db, message.orgId, async (tx): Promise<StepResult> => {
     const live = liveMetered(await lockCall(tx, message.callId));
@@ -224,6 +247,13 @@ async function decideStep(
     }
     if (mode === 'extend' && live.row.cutoffAt !== null) {
       return { kind: 'noop', why: 'cutoff_pending' };
+    }
+    if (!confirmedLive && now.getTime() - live.answeredAt.getTime() >= UNCONFIRMED_LIMIT_MS) {
+      // Not extended: the backstop ends it once its paid minutes are over.
+      if (mode === 'extend') return { kind: 'noop', why: 'unconfirmed' };
+      // A cut-off already planned keeps its own reason, which is what the person is told.
+      const reason = live.row.cutoffReason ?? 'paid_time_over';
+      return { kind: 'hangup', reason, row: live.row };
     }
     const extended = await tryExtend(tx, env, live);
     if (extended.kind === 'extended') return extended;
@@ -242,7 +272,89 @@ export async function runCallMeter(
   message: CallMeterMessage,
   deps: MeterDeps = {},
 ): Promise<MeterOutcome> {
-  return runStep(db, env, message, message.step, 'timer', deps);
+  const now = deps.now ?? new Date();
+  const status = await checkAtProvider(db, env, message.orgId, message.callId, now, deps);
+  if (status === 'ended') return 'ended';
+  if (status === 'ending') return 'noop';
+  return runStep(db, env, message, message.step, 'timer', { ...deps, now }, status === 'live');
+}
+
+/**
+ * Asks the provider whether a live call is still up, and ends it here when it is not (a hangup
+ * event that never came). `ending`: it ended moments ago, so its own event is given time to come.
+ * `unknown`: the provider cannot say, or could not be asked. Never throws for a failed check.
+ */
+async function checkAtProvider(
+  db: Database,
+  env: Env,
+  orgId: string,
+  callId: string,
+  now: Date,
+  deps: MeterDeps,
+): Promise<'live' | 'ending' | 'ended' | 'unknown'> {
+  const row = await withTenant(db, orgId, async (tx) => {
+    const [found] = await tx.select().from(call).where(eq(call.id, callId)).limit(1);
+    return found;
+  });
+  if (!row || row.provider === 'fake' || row.providerCallId === null || !liveMetered(row)) {
+    return 'unknown';
+  }
+  let endedAt: Date;
+  try {
+    const status = await providerCallStatus(db, env, row, row.providerCallId, deps);
+    if (status.state !== 'ended') return status.state;
+    endedAt = new Date(status.endedAt);
+  } catch (error) {
+    logger.warn('call_meter.status_failed', { orgId, callId, error });
+    return 'unknown';
+  }
+  if (now.getTime() - endedAt.getTime() < HANGUP_GRACE_MS) return 'ending';
+  const applied = await withTenant(db, orgId, async (tx): Promise<Applied | null> => {
+    const live = liveMetered(await lockCall(tx, callId));
+    if (!live) return null;
+    return applyToLockedCall(
+      tx,
+      live.row,
+      `${PROVIDER_ENDED_SIGNAL}:${callId}`,
+      endedEvent(live.row, endedAt, live.paid),
+      PROVIDER_ENDED_SIGNAL,
+      callBillingOf(env),
+    );
+  });
+  if (applied?.kind === 'applied') {
+    logger.warn('call.lost_hangup', { orgId, callId });
+    await fanOutApplied(env, orgId, applied, db);
+  }
+  return 'ended';
+}
+
+async function providerCallStatus(
+  db: Database,
+  env: Env,
+  row: CallRow,
+  providerCallId: string,
+  deps: MeterDeps,
+): Promise<ProviderCallStatus> {
+  const connection = await withTenant(db, row.organizationId, (tx) => loadConnection(tx));
+  const masterKey = env.CREDENTIALS_MASTER_KEY;
+  if (connection?.provider !== row.provider || !isValidMasterKey(masterKey)) {
+    return { state: 'unknown' };
+  }
+  const secret = await openConnectionSecret(connection, masterKey);
+  const provider: VoiceProvider = buildProvider(connection, secret, {
+    env,
+    ...(deps.fetch ? { fetch: deps.fetch } : {}),
+  }).provider;
+  if (!provider.callStatus) return { state: 'unknown' };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error('call status timed out')), STATUS_TIMEOUT_MS);
+  });
+  try {
+    return await Promise.race([provider.callStatus(providerCallId), timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function runStep(
@@ -252,9 +364,10 @@ async function runStep(
   mode: StepMode,
   via: CutoffVia,
   deps: MeterDeps,
+  confirmedLive: boolean,
 ): Promise<MeterOutcome> {
   const now = deps.now ?? new Date();
-  const result = await decideStep(db, env, message, mode, now);
+  const result = await decideStep(db, env, message, mode, now, confirmedLive);
   switch (result.kind) {
     case 'noop':
       logger.debug('call_meter.noop', { callId: message.callId, why: result.why });
@@ -270,7 +383,7 @@ async function runStep(
       await publish(env, message.orgId, { type: 'call.updated', data: result.call });
       // The backstop found the cut-off time already reached: no time left to queue it.
       if (via === 'backstop' && result.next.at.getTime() <= now.getTime()) {
-        return runStep(db, env, result.next.message, 'cutoff', via, deps);
+        return runStep(db, env, result.next.message, 'cutoff', via, deps, confirmedLive);
       }
       await scheduleMeterStep(env, result.next.message, result.next.at, now);
       return 'warned';
@@ -337,7 +450,7 @@ export async function hangUpAtProvider(
 }
 
 /** A provider-shaped hangup for the shared apply path; it is never stored as a raw event. */
-function cutoffEvent(row: CallRow, now: Date, paidMinutes: number): NormalizedCallEvent {
+function endedEvent(row: CallRow, endedAt: Date, paidMinutes: number): NormalizedCallEvent {
   return {
     kind: 'call',
     provider: row.provider,
@@ -347,8 +460,8 @@ function cutoffEvent(row: CallRow, now: Date, paidMinutes: number): NormalizedCa
     direction: row.direction,
     from: row.fromE164,
     to: row.toE164,
-    occurredAt: now.toISOString(),
-    billableSeconds: cappedBillableSeconds(row.answeredAt, now, paidMinutes),
+    occurredAt: endedAt.toISOString(),
+    billableSeconds: cappedBillableSeconds(row.answeredAt, endedAt, paidMinutes),
     voicemail: null,
     orgHint: null,
   };
@@ -405,7 +518,7 @@ async function recordCutoff(
         tx,
         row,
         rawEventId,
-        cutoffEvent(row, now, paid),
+        endedEvent(row, now, paid),
         CUT_OFF_SIGNAL,
         callBillingOf(env),
       );
@@ -493,7 +606,7 @@ async function cutOffCall(
   const recorded = await recordCutoff(db, env, row.id, orgId, reason, hangup, via, now);
   logger.warn('call.cut_off', { orgId, callId: row.id, reason, via, hangup, recorded: !!recorded });
   if (recorded === null) return;
-  if (recorded.applied) await fanOutApplied(env, orgId, recorded.applied);
+  if (recorded.applied) await fanOutApplied(env, orgId, recorded.applied, db);
   else await publish(env, orgId, { type: 'call.updated', data: recorded.call });
 }
 
@@ -503,7 +616,9 @@ export interface MeterBackstopResult {
 }
 
 /**
- * The backstop (run by the stale-call sweep every five minutes, per organization): a live call
+ * The backstop (run by the stale-call sweep every five minutes, per organization): every live call
+ * is checked with the provider, which keeps an ended call's status for longer than one interval, so
+ * a lost hangup ends the call here within minutes at its real end. Of the calls still up, one
  * within one cron interval of its paid time gets its extension now; a call whose cut-off is more
  * than a minute late, or that has run more than a minute past its paid minutes, is cut here. Steps
  * already done by the queue make these no-ops.
@@ -548,7 +663,17 @@ export async function meterLiveCalls(
     } else if (left <= BACKSTOP_LOOKAHEAD_MS) {
       mode = 'extend';
     }
-    if (mode === null) continue;
+    let status: Awaited<ReturnType<typeof checkAtProvider>>;
+    try {
+      status = await checkAtProvider(db, env, orgId, found.id, now, deps);
+    } catch (error) {
+      result.failed += 1;
+      logger.error('call_meter.end_failed', { orgId, callId: found.id, error });
+      reportError(error, { where: 'cron' });
+      continue;
+    }
+    if (status === 'ended') result.checked += 1;
+    if (mode === null || status === 'ended' || status === 'ending') continue;
     result.checked += 1;
     const step: CallMeterStep = mode === 'extend' ? 'extend' : 'cutoff';
     try {
@@ -559,6 +684,7 @@ export async function meterLiveCalls(
         mode,
         'backstop',
         { ...deps, now },
+        status === 'live',
       );
       if (outcome !== 'noop')
         logger.info('call_meter.backstop', { orgId, callId: found.id, outcome });

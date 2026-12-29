@@ -1,7 +1,12 @@
 import { emergencyCode } from '@knoqra/core';
-import { createDb, type ProviderCredentialRow, providerEventRaw, withTenant } from '@knoqra/db';
 import {
-  FakeProvider,
+  createDb,
+  type Database,
+  type ProviderCredentialRow,
+  providerEventRaw,
+  withTenant,
+} from '@knoqra/db';
+import {
   PlivoWebhookAdapter,
   TelnyxWebhookAdapter,
   telnyxOutboundStart,
@@ -18,12 +23,15 @@ import {
 } from '../connectors/registry';
 import { connectionString, type Env } from '../env';
 import { hangUpEmergencyNow } from '../events/call-guard';
+import { deliverToExtensions } from '../events/extension-event';
+import { markEnqueueFailed, takeEnqueueFailed } from '../events/raw-event';
 import type { AppEnv } from '../lib/context';
 import { fail, ok } from '../lib/envelope';
-import { fakeProviderEnabled } from '../lib/fake-provider';
 import { logger } from '../lib/logger';
 import { isValidMasterKey, SecretEnvelopeError } from '../lib/secret-envelope';
-import { loadConnection } from '../lib/voice-provider';
+import { connectionRefused, loadConnection } from '../lib/voice-provider';
+import { adapterFor } from '../lib/webhook-adapter';
+import { callEventFastPath } from '../queue/fast-path';
 
 /** An unprocessed row older than this is treated as orphaned (its enqueue failed), not in flight. */
 export const ORPHAN_AFTER_SECONDS = 60;
@@ -40,11 +48,14 @@ export type IngestResult =
  * Verify, store once, queue once. The order is the contract: verify, parse, insert on conflict do
  * nothing, then send only when this request's insert created the row.
  *
- * Failure recovery: if the insert succeeds but `send` throws, the error propagates (a 500, so the
- * provider retries). The retry loses the unique conflict and finds a row that is unprocessed. A
- * concurrent duplicate looks identical, so to keep concurrent deliveries at exactly one send we
- * re-send only when the row is also older than ORPHAN_AFTER_SECONDS. Younger rows are assumed to
- * be in flight. The response is still `duplicate: true` either way.
+ * Failure recovery: if the insert succeeds but `send` throws, the row is marked `enqueue_failed` and
+ * the error propagates (a 500, so the provider retries). The retry loses the unique conflict, finds
+ * the mark and sends the row, however soon it comes. An unprocessed row without the mark looks like
+ * a concurrent duplicate, so it is sent again only once it is older than ORPHAN_AFTER_SECONDS.
+ * Younger rows are assumed to be in flight. The `provider-event-recovery` cron job sends whatever is
+ * still left, so no event depends on the provider trying again. The response is still `duplicate: true` either way. Every duplicate is also
+ * offered to `afterDuplicate`, for work that cannot wait for the orphan re-send (an edition's own
+ * fast path, which then makes sure it runs once).
  */
 export async function ingestWebhook(
   env: Env,
@@ -64,9 +75,16 @@ export async function ingestWebhook(
      */
     afterStore?: (stored: { rawEventId: string; body: unknown }) => void;
     /**
+     * Runs for every duplicate delivery: the delivery that stored the row may have answered 500
+     * (so `afterStore` never ran) even when its queue send went through, and the queue may already
+     * have applied the row by the time the repeat arrives. Must not throw or block, and must itself
+     * make sure its work happens once.
+     */
+    afterDuplicate?: (stored: { rawEventId: string; body: unknown }) => void;
+    /**
      * A verified event the core does not model, offered to the editions' extensions
-     * (`ApiExtension.providerWebhook`, see `offerToExtensions`). Nothing is stored for it. May throw,
-     * which answers 500 so the provider delivers it again.
+     * (`ApiExtension.providerWebhook`, see `offerToExtensions`). Nothing is stored for it here.
+     * May throw, which answers 500 so the provider delivers it again.
      */
     unmodeled?: (delivery: { eventType: string; body: unknown }) => Promise<void>;
   } = {},
@@ -107,7 +125,7 @@ export async function ingestWebhook(
 
     const created = inserted[0];
     if (created) {
-      await env.PROVIDER_EVENTS.send({ rawEventId: created.id });
+      await enqueue(env, db, created.id);
       opts.afterStore?.({ rawEventId: created.id, body: parsed.value.body });
       return { status: 200, duplicate: false };
     }
@@ -124,13 +142,28 @@ export async function ingestWebhook(
           eq(providerEventRaw.externalEventId, externalEventId),
         ),
       );
-    if (existing?.orphaned) {
+    if (existing && ((await takeEnqueueFailed(db, existing.id)) || existing.orphaned)) {
       logger.warn('webhook.resend_orphaned', { provider: event.provider, rawEventId: existing.id });
-      await env.PROVIDER_EVENTS.send({ rawEventId: existing.id });
+      await enqueue(env, db, existing.id);
+    }
+    if (existing) {
+      opts.afterDuplicate?.({ rawEventId: existing.id, body: parsed.value.body });
     }
     return { status: 200, duplicate: true };
   } finally {
     await close().catch((error: unknown) => logger.warn('db.close_failed', { error }));
+  }
+}
+
+/** Queues a stored event. When the queue refuses it, the row says so and the error goes on. */
+async function enqueue(env: Env, db: Database, rawEventId: string): Promise<void> {
+  try {
+    await env.PROVIDER_EVENTS.send({ rawEventId });
+  } catch (error) {
+    await markEnqueueFailed(db, rawEventId).catch((markError: unknown) =>
+      logger.warn('webhook.mark_enqueue_failed', { rawEventId, error: markError }),
+    );
+    throw error;
   }
 }
 
@@ -171,7 +204,8 @@ export function emergencyFastPath(
 
 /**
  * Offers a verified event the core does not model to each extension with a `providerWebhook`
- * hook, until one handles it. Undefined when no extension has one (the core alone drops it).
+ * hook, until one handles it (events/extension-event.ts, which keeps a recoverable one until
+ * then). Undefined when no extension has one (the core alone drops it).
  */
 export function offerToExtensions(
   env: Env,
@@ -179,15 +213,9 @@ export function offerToExtensions(
   connectorOrgId: string | null,
   waitUntil: (promise: Promise<unknown>) => void,
 ): ((delivery: { eventType: string; body: unknown }) => Promise<void>) | undefined {
-  const handlers = (env.EXTENSIONS ?? []).flatMap((extension) =>
-    extension.providerWebhook ? [extension.providerWebhook] : [],
-  );
-  if (handlers.length === 0) return undefined;
-  return async ({ eventType, body }) => {
-    for (const handle of handlers) {
-      if (await handle(env, { provider, eventType, body, connectorOrgId, waitUntil })) return;
-    }
-  };
+  if (!(env.EXTENSIONS ?? []).some((extension) => extension.providerWebhook)) return undefined;
+  return ({ eventType, body }) =>
+    deliverToExtensions(env, { provider, eventType, body, connectorOrgId, waitUntil });
 }
 
 /** The request's `waitUntil`, for routes. */
@@ -196,23 +224,31 @@ const waitUntilOf =
   (promise: Promise<unknown>): void =>
     c.executionCtx.waitUntil(promise);
 
+/**
+ * The core webhook routes' `afterStore`: the emergency fast path first (Telnyx), then the call
+ * fast path (queue/fast-path.ts), which applies a call event at once instead of after the queue.
+ */
+function afterStoreOf(
+  env: Env,
+  provider: string,
+  connectorOrgId: string | null,
+  waitUntil: (promise: Promise<unknown>) => void,
+): (stored: { rawEventId: string; body: unknown }) => void {
+  const emergency =
+    provider === 'telnyx' ? emergencyFastPath(env, connectorOrgId, { waitUntil }) : null;
+  const calls = callEventFastPath(env, provider, { waitUntil });
+  return (stored) => {
+    emergency?.(stored);
+    calls(stored);
+  };
+}
+
 /** Webhook bodies above this size are rejected with a 413 before they are read. */
 export const WEBHOOK_MAX_BYTES = 256 * 1024;
 
-/**
- * The fake provider exists for development, tests and staging only. In production, or when its
- * secret is not configured, it is simply unavailable (callers answer 404). Telnyx is available
- * whenever the platform webhook public key is configured.
- */
-export function adapterFor(provider: string, env: Env): WebhookAdapter | null {
-  if (provider === 'telnyx') {
-    return env.TELNYX_PUBLIC_KEY
-      ? new TelnyxWebhookAdapter({ publicKeyBase64: env.TELNYX_PUBLIC_KEY })
-      : null;
-  }
-  if (provider !== 'fake' || !fakeProviderEnabled(env) || !env.FAKE_WEBHOOK_SECRET) return null;
-  return new FakeProvider({ webhookSecret: env.FAKE_WEBHOOK_SECRET });
-}
+// The webhook adapters live in lib/webhook-adapter.ts (the messaging code reads them too without
+// importing this route, whose call fast path reaches the queue consumer).
+export { adapterFor };
 
 export interface WebhookConnection {
   connection: ProviderCredentialRow;
@@ -232,7 +268,12 @@ export async function openWebhookConnection(
   if (!isWebhookOrgId(orgId)) return null;
   const { db, close } = createDb(connectionString(env));
   try {
-    const connection = await withTenant(db, orgId, (tx) => loadConnection(tx));
+    // A connection the edition refuses (ApiExtension.connectionRefused) verifies nothing: its
+    // key may no longer stand for the workspace's account, as for calls and logins.
+    const connection = await withTenant(db, orgId, async (tx) => {
+      const found = await loadConnection(tx);
+      return found && !(await connectionRefused(tx, env, found)) ? found : null;
+    });
     if (connection?.provider !== provider) return null;
     if (provider === 'telnyx') return { connection, secret: null };
     const masterKeyBase64 = env.CREDENTIALS_MASTER_KEY;
@@ -284,9 +325,7 @@ export const webhooks = new Hono<AppEnv>()
     const rawBody = new Uint8Array(await c.req.arrayBuffer());
     const unmodeled = offerToExtensions(c.env, adapter.provider, null, waitUntilOf(c));
     const result = await ingestWebhook(c.env, adapter, c.req.raw.headers, rawBody, {
-      ...(adapter.provider === 'telnyx'
-        ? { afterStore: emergencyFastPath(c.env, null, { waitUntil: waitUntilOf(c) }) }
-        : {}),
+      afterStore: afterStoreOf(c.env, adapter.provider, null, waitUntilOf(c)),
       ...(unmodeled ? { unmodeled } : {}),
     });
     if (result.status === 401) return fail(c, 401, 'invalid_signature', 'Signature check failed.');
@@ -308,9 +347,7 @@ export const webhooks = new Hono<AppEnv>()
     const unmodeled = offerToExtensions(c.env, provider, orgId, waitUntilOf(c));
     const result = await ingestWebhook(c.env, adapter, c.req.raw.headers, rawBody, {
       organizationId: orgId,
-      ...(provider === 'telnyx'
-        ? { afterStore: emergencyFastPath(c.env, orgId, { waitUntil: waitUntilOf(c) }) }
-        : {}),
+      afterStore: afterStoreOf(c.env, provider, orgId, waitUntilOf(c)),
       ...(unmodeled ? { unmodeled } : {}),
     });
     if (result.status === 401) return fail(c, 401, 'invalid_signature', 'Signature check failed.');

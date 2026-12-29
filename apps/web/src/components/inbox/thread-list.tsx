@@ -1,7 +1,17 @@
 import { Button, Panel, Reveal } from '@knoqra/ui';
 import { FileText, Plus, Search } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
-import { type Conversation, type InboxFilter, useConversations, useSenders } from '../../lib/inbox';
+import { forgetFoundMessage, rememberFoundMessage } from '../../lib/found-message';
+import {
+  type Conversation,
+  type InboxFilter,
+  type MessageSearchHit,
+  MIN_MESSAGE_SEARCH,
+  useConversations,
+  useMessageSearch,
+  useSenders,
+} from '../../lib/inbox';
+import { smsReceiveOnly } from '../../lib/sms-status';
 import { focusRing, iconPill } from '../../lib/ui-classes';
 import { useDebouncedValue } from '../../lib/use-debounced-value';
 import { useLoadMoreOnScroll } from '../../lib/use-load-more';
@@ -9,6 +19,7 @@ import { useNow } from '../../lib/use-now';
 import { ChannelsBar } from './channels-bar';
 import { InboxLoadError, NoSenders, NoThreads } from './inbox-empty';
 import { ThreadRowsSkeleton } from './inbox-skeletons';
+import { MessageHits } from './message-hits';
 import { NewThreadDialog } from './new-thread-dialog';
 import { ThreadRow } from './thread-row';
 
@@ -22,6 +33,8 @@ export interface ThreadListProps {
 }
 
 const SEARCH_DEBOUNCE_MS = 250;
+/** Message text waits for a longer pause in typing: the server allows 30 of these a minute. */
+export const MESSAGE_SEARCH_DEBOUNCE_MS = 600;
 const NOW_REFRESH_MS = 30_000;
 
 const FILTERS: { value: InboxFilter; label: string }[] = [
@@ -46,6 +59,27 @@ export function ThreadList({
   const now = useNow(NOW_REFRESH_MS);
   const senders = useSenders();
   const conversations = useConversations(filter, q);
+  // From three characters the search also reads older message text, across every channel.
+  const textQ = useDebouncedValue(draft.trim(), MESSAGE_SEARCH_DEBOUNCE_MS);
+  const search = useMessageSearch(textQ);
+  const searchingText = q.length >= MIN_MESSAGE_SEARCH;
+  const textWaiting = searchingText && textQ !== q;
+  const hitCount = search.data?.pages.reduce((count, page) => count + page.items.length, 0) ?? 0;
+  const hitsShown =
+    searchingText && (textWaiting || hitCount > 0 || search.isFetching || search.isError);
+  const openHit = (hit: MessageSearchHit) => {
+    rememberFoundMessage({
+      conversationId: hit.conversationId,
+      messageId: hit.messageId,
+      snippet: hit.snippet,
+    });
+    onSelect(hit.conversationId);
+  };
+  // Opening a conversation from the list opens it at the newest message, not at an earlier hit.
+  const openConversation = (id: string) => {
+    forgetFoundMessage();
+    onSelect(id);
+  };
   const items: Conversation[] = useMemo(
     () => conversations.data?.pages.flatMap((page) => page.items) ?? [],
     [conversations.data],
@@ -58,6 +92,7 @@ export function ThreadList({
   });
 
   const noSenders = senders.data !== undefined && senders.data.items.length === 0;
+  const receiveOnly = smsReceiveOnly(senders.data?.items);
   const pending = conversations.isPending || senders.isPending;
 
   return (
@@ -118,8 +153,8 @@ export function ThreadList({
         <Search size={15} strokeWidth={1.75} aria-hidden="true" />
         <input
           type="search"
-          aria-label="Search conversations"
-          placeholder="Search name, company or number"
+          aria-label="Search conversations and messages"
+          placeholder="Search names, numbers or messages"
           value={draft}
           onChange={(event) => setDraft(event.target.value)}
           className="min-w-0 flex-1 bg-transparent text-[14px] text-[color:var(--text)] outline-none placeholder:text-[color:var(--muted)]"
@@ -131,26 +166,36 @@ export function ThreadList({
           <ThreadRowsSkeleton />
         ) : noSenders && senders.data ? (
           <NoSenders sandboxAvailable={senders.data.sandboxAvailable} />
-        ) : conversations.isError && items.length === 0 ? (
-          <InboxLoadError
-            onRetry={() => void conversations.refetch()}
-            retrying={conversations.isFetching}
-          />
-        ) : items.length === 0 ? (
-          <NoThreads q={q} filtered={filter !== 'all'} />
         ) : (
-          <ul aria-label="Conversations" className="flex flex-col gap-2 p-1">
-            {items.map((conversation) => (
-              <ThreadRow
-                key={conversation.id}
-                conversation={conversation}
-                selected={conversation.id === selectedId}
-                now={now}
-                onSelect={onSelect}
+          <>
+            {conversations.isError && items.length === 0 ? (
+              <InboxLoadError
+                onRetry={() => void conversations.refetch()}
+                retrying={conversations.isFetching}
               />
-            ))}
-            <li ref={sentinel} aria-hidden="true" className="h-px" />
-          </ul>
+            ) : items.length === 0 ? (
+              hitsShown ? null : (
+                <NoThreads q={q} filtered={filter !== 'all'} messages={searchingText} />
+              )
+            ) : (
+              <ul aria-label="Conversations" className="flex flex-col gap-2 p-1">
+                {items.map((conversation) => (
+                  <ThreadRow
+                    key={conversation.id}
+                    conversation={conversation}
+                    selected={conversation.id === selectedId}
+                    now={now}
+                    onSelect={openConversation}
+                    receiveOnly={receiveOnly}
+                  />
+                ))}
+                <li ref={sentinel} aria-hidden="true" className="h-px" />
+              </ul>
+            )}
+            {searchingText ? (
+              <MessageHits search={search} now={now} onOpen={openHit} waiting={textWaiting} />
+            ) : null}
+          </>
         )}
       </Reveal>
 

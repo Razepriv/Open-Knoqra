@@ -257,4 +257,21 @@ describe('readOnlyMessageReason', () => {
         ?.short,
     ).toBe('Merged');
   });
+
+  it.each(['22395', 'AMAZON'])('says the sender %j only texts in', (phoneE164) => {
+    expect(readOnlyMessageReason({ ...live, phoneE164 })).toEqual({
+      short: 'Receive only',
+      full: "Short codes and sender IDs can't be texted back. Their texts still arrive in the Inbox.",
+    });
+  });
+
+  it('lets a contact with a phone number be messaged', () => {
+    expect(readOnlyMessageReason({ ...live, phoneE164: '+12025550123' })).toBeNull();
+  });
+
+  it('says merged before receive only', () => {
+    expect(
+      readOnlyMessageReason({ ...live, mergedIntoId: 'ct_target', phoneE164: '22395' })?.short,
+    ).toBe('Merged');
+  });
 });

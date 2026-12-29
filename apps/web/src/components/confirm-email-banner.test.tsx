@@ -39,7 +39,7 @@ beforeEach(() => {
 
 afterEach(() => cleanup());
 
-const sendButton = () => screen.queryByRole('button', { name: 'Email me a link' });
+const sendButton = () => screen.queryByRole('button', { name: 'Send a confirmation email' });
 const SENT = `We sent a link to ${EMAIL}. Open it to confirm your address.`;
 /** The notice's message, whole: the address sits in an element of its own. */
 const sentMessage = () =>

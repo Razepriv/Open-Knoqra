@@ -1,6 +1,7 @@
 import type { LedgerKind } from '@knoqra/core';
 import { ledgerEntry, type Tx } from '@knoqra/db';
 import { and, desc, eq, gte, inArray, lt, type SQL, sql } from 'drizzle-orm';
+import type { Env } from '../env';
 import type {
   UsageLedgerQuery,
   UsageLedgerRowJson,
@@ -95,12 +96,14 @@ export async function usageSummary(
   };
   for (const row of rows) {
     const total = Number(row.total);
-    if (row.kind === 'fee') {
+    if (row.kind === 'fee' && row.channel === 'voice') {
+      // Only a fee on a call is a platform fee; any other fee (number rent, an edition's seats)
+      // is spend on its own channel.
       const fee = -total;
       const entry = days.get(row.day);
       if (entry) days.set(row.day, { ...entry, platformFee: entry.platformFee + fee });
       totals.platformFees += fee;
-    } else if (row.kind === 'capture') {
+    } else if (row.kind === 'capture' || row.kind === 'fee') {
       const spend = -total;
       const entry = days.get(row.day);
       if (entry) days.set(row.day, { ...entry, [row.channel]: entry[row.channel] + spend });
@@ -121,8 +124,11 @@ const KIND_DESCRIPTION: Partial<Record<LedgerKind, string>> = {
   fee: 'Platform fee',
 };
 
+/** Usage page names for ledger lines by ref type and kind (the core's, plus each edition's). */
+export type RefDescriptions = Readonly<Record<string, Partial<Record<LedgerKind, string>>>>;
+
 /** Labels for a ref type that is not a channel of its own (its channel stays `other`). */
-const REF_DESCRIPTION: Readonly<Record<string, Partial<Record<LedgerKind, string>>>> = {
+const REF_DESCRIPTION: RefDescriptions = {
   number_order: {
     reserve: 'Hold for number',
     capture: 'Number charge',
@@ -136,17 +142,25 @@ const REF_DESCRIPTION: Readonly<Record<string, Partial<Record<LedgerKind, string
   },
 };
 
+/** Every extension's ledger line names, merged (extensions.ts `ledgerDescriptions`). */
+export function ledgerDescriptionsOf(env: Pick<Env, 'EXTENSIONS'>): RefDescriptions {
+  return Object.assign({}, ...(env.EXTENSIONS ?? []).map((e) => e.ledgerDescriptions ?? {}));
+}
+
 export function describeEntry(
   kind: LedgerKind,
   channel: UsageChannel,
   note: string | null,
   refType: string | null = null,
+  extra: RefDescriptions = {},
 ): string {
   if (kind === 'credit') return note ?? 'Credit';
   if (kind === 'adjust') return note ?? 'Adjustment';
-  if (kind === 'fee') return 'Platform fee';
-  const byRef = refType === null ? undefined : REF_DESCRIPTION[refType]?.[kind];
+  // A named line (number orders, an edition's seats or rent) before the generic fee label.
+  const byRef =
+    refType === null ? undefined : (REF_DESCRIPTION[refType]?.[kind] ?? extra[refType]?.[kind]);
   if (byRef) return byRef;
+  if (kind === 'fee') return 'Platform fee';
   if (channel !== 'voice') return channel;
   return KIND_DESCRIPTION[kind] ?? kind;
 }
@@ -165,6 +179,7 @@ export interface LedgerFilter {
   start: Date | null;
   endExclusive: Date | null;
   cursor: LedgerCursor | undefined;
+  descriptions?: RefDescriptions;
 }
 
 export interface LedgerPageResult {
@@ -247,7 +262,7 @@ export async function usageLedgerPage(
       createdAt: r.createdAt.toISOString(),
       kind: r.kind,
       channel: r.channel,
-      description: describeEntry(r.kind, r.channel, r.note, r.refType),
+      description: describeEntry(r.kind, r.channel, r.note, r.refType, filter.descriptions),
       balanceDeltaMicros: Number(r.balanceDelta),
       heldDeltaMicros: Number(r.heldDelta),
       balanceAfterMicros,

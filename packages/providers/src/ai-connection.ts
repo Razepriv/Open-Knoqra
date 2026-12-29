@@ -42,16 +42,21 @@ export const DEFAULT_AI_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_AI_MODEL = 'gpt-6-luna';
 
 const PURPOSES: Record<AiRequest['purpose'], string> = {
-  draft: 'Draft a short, friendly follow-up message to the contact.',
+  draft:
+    'Draft a short, friendly follow-up message to the contact. ' +
+    'Your text is shown to the user as a draft to review; it is never sent on its own.',
   brief: 'Write a short brief about the contact: who they are and where things stand.',
-  digest: 'Summarize what happened while the user was away, most important first.',
+  digest:
+    'Catch the user up on what happened while they were away, most important first: what needs a reply or a call back comes first. ' +
+    'Write at most 6 short lines, each starting with "- ". ' +
+    'Group repeats into one line with a count, for example "- 13 missed calls from Asha", and leave out anything that says nothing new.',
 };
 
 const SYSTEM = [
   'You are Otto, the assistant inside KNOQRA, a communications workspace.',
   'Use only the numbered sources given. Do not invent facts, numbers or promises.',
-  'Cite each source you rely on by writing its ref in square brackets, for example [ct_123].',
-  'Your text is shown to the user as a draft to review; it is never sent on its own.',
+  'Cite each source you rely on by writing its ref in square brackets, for example [ct_123]. The app builds the sources list from those refs.',
+  'Write plain text for a phone screen: no Markdown, no title line, and no ids other than the bracketed refs.',
 ].join(' ');
 
 /** The prompt sent to a Chat Completions model for `req`. */
@@ -139,13 +144,27 @@ export class AiProviderError extends Error {
   }
 }
 
+/**
+ * The refs the model wrote in square brackets: `[a]`, and each one in `[a, b]` or `[a; b]`, the
+ * form a grouped line uses. A bracket that only mentions a ref among other words cites nothing,
+ * and a `[` left open earlier on the line (a `:[` in a quoted text) does not hide the ref after it.
+ */
+function bracketedRefs(text: string): Set<string> {
+  const refs = new Set<string>();
+  for (const group of text.matchAll(/\[([^[\]\n]*)\]/g)) {
+    for (const part of (group[1] ?? '').split(/[,;]/)) refs.add(part.trim());
+  }
+  return refs;
+}
+
 /** Only refs the model actually wrote count as citations; Otto keeps the ones that are sources. */
 function resultOf(req: AiRequest, raw: string, usage: ChatUsage | null | undefined): AiResult {
   const text = raw.trim();
   if (text === '') throw new Error('AI provider returned no text');
+  const cited = bracketedRefs(text);
   return {
     text,
-    citations: req.sources.map((s) => s.ref).filter((ref) => text.includes(`[${ref}]`)),
+    citations: req.sources.map((s) => s.ref).filter((ref) => cited.has(ref)),
     usage: {
       inputTokens: usage?.prompt_tokens ?? 0,
       outputTokens: usage?.completion_tokens ?? 0,

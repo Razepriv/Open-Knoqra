@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { isValidTimeZone, normalizePhone } from '@knoqra/core';
+import { isValidTimeZone, normalizePhone, parseSenderId } from '@knoqra/core';
 import {
   type Contact,
   contact,
@@ -28,6 +28,7 @@ import {
 import type { AppEnv, Tenant } from '../lib/context';
 import { decodeCursor, encodeCursor } from '../lib/cursor';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { latestPermissionEvents } from '../lib/permissions';
 import { isSafeText, SAFE_TEXT_MESSAGE, safeText } from '../lib/schemas';
 
 const DEFAULT_PAGE_SIZE = 50;
@@ -42,7 +43,11 @@ export const ContactSchema = z
     organizationId: z.string(),
     displayName: z.string(),
     company: z.string().nullable(),
-    phoneE164: z.string().openapi({ example: '+12025550123' }),
+    phoneE164: z.string().openapi({
+      example: '+12025550123',
+      description:
+        'The phone number in E.164. For texts from a short code or sender ID (receive only), the sender as received, such as 22395 or GOOGLE, with no leading +.',
+    }),
     timezone: z.string().nullable(),
     source: z.string(),
     email: z.string().nullable(),
@@ -169,6 +174,9 @@ const updateRoute = createRoute({
     200: { description: 'Updated contact', content: json(okEnvelope(ContactSchema)) },
     400: errorResponse('Body failed validation'),
     401: errorResponse('No valid session'),
+    403: errorResponse(
+      'A connected app cannot change the number of a contact with a consent record',
+    ),
     404: errorResponse('No such contact in the active organization'),
     409: errorResponse('A contact with this phone already exists, or no active organization'),
     422: errorResponse('The phone could not be parsed, or the contact is merged'),
@@ -429,40 +437,81 @@ export const contacts = new OpenAPIHono<AppEnv>()
     return ok(c, toContactJson(row), 200);
   })
   .openapi(updateRoute, async (c) => {
-    const { db, tenant } = c.var;
+    const { db, tenant, agent } = c.var;
     const { id } = c.req.valid('param');
     if (!CONTACT_ID_PATTERN.test(id))
       return rejectMalformedContactId(c, db, tenant, 'contact.update');
     const body = c.req.valid('json');
     let phoneE164: string | undefined;
+    // A short code or sender ID is never typed in, but the Desk's edit form sends the contact's
+    // own one back with every save: that one passes as unchanged (checked against the row below).
+    let keptSenderId: string | undefined;
+    const invalidPhone = async () => {
+      await auditContactAlone(db, tenant, {
+        action: 'contact.update',
+        outcome: 'denied',
+        entityId: id,
+        metadata: { reason: 'invalid_phone' },
+      });
+      return fail(c, 422, 'invalid_phone', 'The phone number could not be understood.');
+    };
     if (body.phone !== undefined) {
       const phone = normalizePhone(body.phone);
-      if (!phone.ok) {
+      const sender = phone.ok ? null : parseSenderId(body.phone);
+      if (phone.ok) phoneE164 = phone.value;
+      else if (sender?.ok) keptSenderId = sender.value;
+      else return invalidPhone();
+    }
+    try {
+      const result = await withTenant(
+        db,
+        tenant.orgId,
+        async (
+          tx,
+        ): Promise<MutationResult | { kind: 'invalid_phone' } | { kind: 'consent_on_number' }> => {
+          const row = await findContact(tx, id, true);
+          if (!row) return { kind: 'not_found' };
+          if (row.mergedIntoId) return { kind: 'merged' };
+          if (keptSenderId !== undefined && keptSenderId !== row.phoneE164) {
+            return { kind: 'invalid_phone' };
+          }
+          const { set, fields } = diffChanges(row, body, phoneE164);
+          if (fields.length === 0) return { kind: 'ok', row };
+          // Consent is kept on the contact, so a new number would leave an opt-out behind (the old
+          // number could then be added afresh) or carry a consent to a number that never gave it.
+          // A person may correct a number; an AI agent may not once anything is recorded. Consent
+          // writers hold the row lock taken above.
+          if (
+            agent &&
+            set.phoneE164 !== undefined &&
+            (await latestPermissionEvents(tx, id)).length > 0
+          ) {
+            return { kind: 'consent_on_number' };
+          }
+          const [updated] = await tx.update(contact).set(set).where(eq(contact.id, id)).returning();
+          if (!updated) throw new Error('contact update returned no row');
+          // Field names only: values would put PII into the audit log.
+          await recordChange(tx, tenant, updated, 'contact.update', 'Contact details updated', {
+            fields,
+          });
+          return { kind: 'ok', row: updated };
+        },
+      );
+      if (result.kind === 'invalid_phone') return invalidPhone();
+      if (result.kind === 'consent_on_number') {
         await auditContactAlone(db, tenant, {
           action: 'contact.update',
           outcome: 'denied',
           entityId: id,
-          metadata: { reason: 'invalid_phone' },
+          metadata: { reason: 'consent_on_number' },
         });
-        return fail(c, 422, 'invalid_phone', 'The phone number could not be understood.');
+        return fail(
+          c,
+          403,
+          'forbidden',
+          'Consent or an opt-out is recorded for this number, so only a person can change it, in KNOQRA.',
+        );
       }
-      phoneE164 = phone.value;
-    }
-    try {
-      const result = await withTenant(db, tenant.orgId, async (tx): Promise<MutationResult> => {
-        const row = await findContact(tx, id, true);
-        if (!row) return { kind: 'not_found' };
-        if (row.mergedIntoId) return { kind: 'merged' };
-        const { set, fields } = diffChanges(row, body, phoneE164);
-        if (fields.length === 0) return { kind: 'ok', row };
-        const [updated] = await tx.update(contact).set(set).where(eq(contact.id, id)).returning();
-        if (!updated) throw new Error('contact update returned no row');
-        // Field names only: values would put PII into the audit log.
-        await recordChange(tx, tenant, updated, 'contact.update', 'Contact details updated', {
-          fields,
-        });
-        return { kind: 'ok', row: updated };
-      });
       if (result.kind === 'merged') {
         await auditContactAlone(db, tenant, {
           action: 'contact.update',

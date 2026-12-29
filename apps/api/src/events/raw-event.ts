@@ -1,5 +1,5 @@
 import { type Database, type ProviderEventRaw, providerEventRaw, type Tx } from '@knoqra/db';
-import { and, eq, inArray, isNull, lt, sql } from 'drizzle-orm';
+import { and, eq, gt, inArray, isNull, lt, ne, or, sql } from 'drizzle-orm';
 
 /** Statuses a queue delivery may still work on; anything else is final and a redelivery is a no-op. */
 const OPEN_STATUSES = ['pending', 'parked'] as const;
@@ -68,6 +68,92 @@ export async function markDeadLettered(db: Database, rawEventId: string): Promis
     .where(
       and(eq(providerEventRaw.id, rawEventId), inArray(providerEventRaw.status, OPEN_STATUSES)),
     );
+}
+
+/** `park_reason` of a stored event whose queue send failed: the queue never got it. */
+export const ENQUEUE_FAILED = 'enqueue_failed';
+
+/** Notes that the queue did not take a stored event, so the next delivery or sweep sends it again. */
+export async function markEnqueueFailed(db: Database, rawEventId: string): Promise<void> {
+  await db
+    .update(providerEventRaw)
+    .set({ status: 'parked', parkReason: ENQUEUE_FAILED })
+    .where(
+      and(eq(providerEventRaw.id, rawEventId), inArray(providerEventRaw.status, OPEN_STATUSES)),
+    );
+}
+
+/**
+ * Takes the `enqueue_failed` mark off a row and says whether it was there: of several deliveries
+ * at once, only the one that gets true sends the event again.
+ */
+export async function takeEnqueueFailed(db: Database, rawEventId: string): Promise<boolean> {
+  const taken = await db
+    .update(providerEventRaw)
+    .set({ status: 'pending', parkReason: null })
+    .where(
+      and(
+        eq(providerEventRaw.id, rawEventId),
+        eq(providerEventRaw.status, 'parked'),
+        eq(providerEventRaw.parkReason, ENQUEUE_FAILED),
+      ),
+    )
+    .returning({ id: providerEventRaw.id });
+  return taken.length > 0;
+}
+
+/** An event is worth applying late for this long; after that it stays where it is, to inspect. */
+const RECOVERY_MAX_AGE_HOURS = 48;
+/** Never worked on after this long: the queue does not have it. */
+const NEVER_RUN_MINUTES = 2;
+/** Worked on but neither final nor dead-lettered after this long: the queue lost it. */
+const LOST_MINUTES = 60;
+const RECOVERY_BATCH_SIZE = 200;
+
+/**
+ * Reopens the stored events the queue gave up on or never got, oldest first, and returns their ids
+ * to send again. An event that keeps failing waits longer each time: (attempts so far)² minutes
+ * after it arrived, so about half an hour, then hours. A `call.initiated` is never replayed: it
+ * would ring for a caller long gone, and the call's other events record the call without it.
+ */
+export async function reopenLostEvents(db: Database, now: Date = new Date()): Promise<string[]> {
+  const t = providerEventRaw;
+  const at = sql`${now.toISOString()}::timestamptz`;
+  const waited = (minutes: number) =>
+    sql`${t.receivedAt} < ${at} - make_interval(mins => ${minutes}::int + ${t.attempts} * ${t.attempts})`;
+  const lost = and(
+    isNull(t.processedAt),
+    gt(t.receivedAt, new Date(now.getTime() - RECOVERY_MAX_AGE_HOURS * 60 * 60 * 1000)),
+    ne(t.eventType, 'call.initiated'),
+    or(
+      and(eq(t.status, 'pending'), eq(t.attempts, 0), waited(NEVER_RUN_MINUTES)),
+      and(eq(t.status, 'pending'), gt(t.attempts, 0), waited(LOST_MINUTES)),
+      and(eq(t.status, 'parked'), eq(t.parkReason, ENQUEUE_FAILED)),
+      and(eq(t.status, 'dead_lettered'), waited(0)),
+    ),
+  );
+  const reopened = await db
+    .update(t)
+    .set({ status: 'pending', parkReason: null })
+    .where(
+      and(
+        inArray(
+          t.id,
+          db
+            .select({ id: t.id })
+            .from(t)
+            .where(lost)
+            .orderBy(t.receivedAt)
+            .limit(RECOVERY_BATCH_SIZE),
+        ),
+        // Checked again on update: a row that became final meanwhile stays final.
+        lost,
+      ),
+    )
+    .returning({ id: t.id, receivedAt: t.receivedAt });
+  return reopened
+    .sort((a, b) => a.receivedAt.getTime() - b.receivedAt.getTime())
+    .map((row) => row.id);
 }
 
 /** The row's status, or undefined when there is no such row (for skip diagnostics). */

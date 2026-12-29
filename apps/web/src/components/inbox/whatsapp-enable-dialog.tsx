@@ -1,6 +1,7 @@
 import { Button } from '@knoqra/ui';
 import { deskSlot } from '../../extensions';
 import { type ChannelStatus, useRefreshChannels } from '../../lib/inbox';
+import { usePhoneLine } from '../../lib/setup';
 import { DialogShell } from '../dialog-shell';
 import { FormAlert } from '../form-alert';
 
@@ -35,10 +36,13 @@ function OwnNumberSteps({ onCheck, checking }: { onCheck: () => void; checking: 
 
 /**
  * Enable WhatsApp. KNOQRA Cloud adds its own signup (DeskExtension `WhatsAppSignup`); everywhere
- * else, and as Cloud's fallback, the number is connected at the provider and found by a sync.
+ * else, and as Cloud's fallback, the number is connected at the provider and found by a sync. That
+ * fallback is only for a workspace with a provider account of its own (`PhoneLine`): one on the
+ * edition's numbers, or with no number yet, gets the signup alone.
  */
 export function WhatsAppEnableDialog({ open, onOpenChange, channel }: WhatsAppEnableDialogProps) {
   const refresh = useRefreshChannels();
+  const { line } = usePhoneLine();
   const Signup = deskSlot('WhatsAppSignup');
   const onCheck = () => refresh.mutate();
   const steps = <OwnNumberSteps onCheck={onCheck} checking={refresh.isPending} />;
@@ -54,7 +58,11 @@ export function WhatsAppEnableDialog({ open, onOpenChange, channel }: WhatsAppEn
           message={refresh.isError ? 'Could not check right now. Try again in a moment.' : null}
         />
         {Signup ? (
-          <Signup fallback={steps} onCheck={onCheck} checking={refresh.isPending} />
+          <Signup
+            fallback={line === 'own_provider' ? steps : null}
+            onCheck={onCheck}
+            checking={refresh.isPending}
+          />
         ) : (
           steps
         )}

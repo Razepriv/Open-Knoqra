@@ -1,18 +1,9 @@
 // @vitest-environment jsdom
-import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
+import { cleanup, render, screen } from '@testing-library/react';
 import { createElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { OttoScene, OttoSceneOptions } from './otto-scene';
-
-const LABEL = 'Otto, the KNOQRA assistant';
-
-/** jsdom has no WebGL; each test decides whether the probe context exists. */
-function stubWebGL(available: boolean) {
-  const gl = { getExtension: () => ({ loseContext: () => {} }) };
-  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockImplementation(
-    () => (available ? gl : null) as never,
-  );
-}
+import type { OttoMood } from '../../lib/otto';
+import { OTTO_LABEL, OttoHead, type OttoHeadProps } from './otto-head';
 
 function stubReducedMotion(reduce: boolean) {
   vi.stubGlobal(
@@ -27,94 +18,64 @@ function stubReducedMotion(reduce: boolean) {
   );
 }
 
-type MountOtto = (host: HTMLElement, opts: OttoSceneOptions) => OttoScene;
+const renderHead = (props: Partial<OttoHeadProps> = {}) =>
+  render(createElement(OttoHead, { mood: 'idle', size: 116, ...props }));
 
-/** Loads OttoHead against a mocked scene module, so three.js never runs. */
-async function renderHead(scene: () => { mountOtto: MountOtto }) {
-  vi.resetModules();
-  vi.doMock('./otto-scene', scene);
-  const { OttoHead } = await import('./otto-head');
-  return render(createElement(OttoHead, { mood: 'idle', size: 116 }));
-}
-
-/** The head is the still frame: an `<img>` that carries Otto's name itself. */
-async function expectStill() {
-  await waitFor(() => expect(screen.getByRole('img', { name: LABEL }).tagName).toBe('IMG'));
+/** The named image, and the circle around it that carries the mood. */
+function head() {
+  const image = screen.getByRole('img', { name: OTTO_LABEL });
+  const frame = image.parentElement;
+  if (!frame) throw new Error('Otto has no frame');
+  return { image, frame };
 }
 
 beforeEach(() => stubReducedMotion(false));
 
 afterEach(() => {
   cleanup();
-  vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  vi.doUnmock('./otto-scene');
 });
 
 describe('OttoHead', () => {
-  it('shows the still image and never loads the scene without WebGL', async () => {
-    stubWebGL(false);
-    const mountOtto = vi.fn<MountOtto>();
-    await renderHead(() => ({ mountOtto }));
-    await expectStill();
-    expect(mountOtto).not.toHaveBeenCalled();
+  it('is the official mascot art in a circle, named for screen readers, at the given size', () => {
+    const view = renderHead();
+    const { image, frame } = head();
+    expect(image.tagName).toBe('IMG');
+    expect(image.getAttribute('src')).toMatch(/otto-avatar/);
+    expect(image).toHaveProperty('width', 116);
+    expect(image).toHaveProperty('height', 116);
+    expect(image.className).toMatch(/rounded-full/);
+    expect(frame.style.width).toBe('116px');
+    expect(frame.style.height).toBe('116px');
+    expect(view.container.querySelector('canvas')).toBeNull();
   });
 
-  it('shows the still image with reduced motion, even where WebGL works', async () => {
-    stubWebGL(true);
+  it('shows each mood on the frame and moves while motion is allowed', () => {
+    const view = renderHead();
+    expect(head().frame.dataset.motion).toBe('on');
+    for (const mood of ['idle', 'listening', 'thinking', 'happy'] satisfies OttoMood[]) {
+      view.rerender(createElement(OttoHead, { mood, size: 116 }));
+      expect(head().frame.dataset.mood).toBe(mood);
+    }
+  });
+
+  it('keeps the same box from mood to mood, so nothing shifts', () => {
+    const view = renderHead({ mood: 'thinking', size: 80 });
+    const before = head().frame.getAttribute('style');
+    view.rerender(createElement(OttoHead, { mood: 'happy', size: 80 }));
+    expect(head().frame.getAttribute('style')).toBe(before);
+  });
+
+  it('is the still image with reduced motion, with the same name', () => {
     stubReducedMotion(true);
-    const mountOtto = vi.fn<MountOtto>();
-    await renderHead(() => ({ mountOtto }));
-    await expectStill();
-    expect(mountOtto).not.toHaveBeenCalled();
+    renderHead({ mood: 'thinking' });
+    const { image, frame } = head();
+    expect(image.tagName).toBe('IMG');
+    expect(frame.dataset.motion).toBe('off');
   });
 
-  it('falls back to the still image when the scene chunk fails to load', async () => {
-    stubWebGL(true);
-    await renderHead(() => {
-      throw new Error('chunk failed');
-    });
-    await expectStill();
-  });
-
-  it('falls back to the still image when the scene cannot start', async () => {
-    stubWebGL(true);
-    await renderHead(() => ({
-      mountOtto: () => {
-        throw new Error('no context');
-      },
-    }));
-    await expectStill();
-  });
-
-  it('holds the place with an unnamed still until the scene mounts, then disposes it', async () => {
-    stubWebGL(true);
-    const dispose = vi.fn();
-    const setMood = vi.fn();
-    const mountOtto = vi.fn<MountOtto>(() => ({ setMood, dispose }));
-    const view = await renderHead(() => ({ mountOtto }));
-
-    const head = screen.getByRole('img', { name: LABEL });
-    expect(head.tagName).toBe('SPAN');
-    await waitFor(() => expect(mountOtto).toHaveBeenCalledTimes(1));
-    expect(mountOtto.mock.calls[0]?.[1]).toMatchObject({ frame: 'head', still: false });
-    expect(setMood).toHaveBeenCalledWith('idle');
-    await waitFor(() => expect(head.querySelector('img')).toBeNull());
-
-    view.unmount();
-    expect(dispose).toHaveBeenCalled();
-  });
-
-  it('switches to the still image when the browser drops the WebGL context', async () => {
-    stubWebGL(true);
-    let lose: (() => void) | undefined;
-    const mountOtto = vi.fn<MountOtto>((_host, opts) => {
-      lose = opts.onContextLost;
-      return { setMood: () => {}, dispose: () => {} };
-    });
-    await renderHead(() => ({ mountOtto }));
-    await waitFor(() => expect(lose).toBeTypeOf('function'));
-    act(() => lose?.());
-    await expectStill();
+  it('holds still when asked, whatever the motion setting', () => {
+    renderHead({ mood: 'happy', still: true });
+    expect(head().frame.dataset.motion).toBe('off');
   });
 });

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { extensionNavItems } from '../extensions';
 import { currentContacts, paletteActions } from './palette';
 
 describe('paletteActions', () => {
@@ -11,8 +12,11 @@ describe('paletteActions', () => {
       'Calls',
       'Contacts',
       'Tasks',
+      'Power dialer',
       'Usage',
       'Numbers',
+      // An edition's rail links (none in the open-source build), before Settings.
+      ...extensionNavItems().map((n) => n.label),
       'Settings',
     ]);
     expect(a.navigate.find((n) => n.label === 'Tasks')?.to).toBe('/tasks');

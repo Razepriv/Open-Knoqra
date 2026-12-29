@@ -12,7 +12,9 @@ import {
 } from './calls';
 import { channelsKey, conversationKey, conversationsRoot, sendersKey, threadKey } from './inbox';
 import { type Message, type ThreadData, upsertThreadMessage } from './inbox-cache';
+import { closeAction, leaveEndedWorkspace } from './membership';
 import { type RealtimeStatus, setRealtimeStatus } from './realtime-status';
+import { notifyVoiceDisconnected } from './voice-events';
 import { walletKey } from './wallet';
 
 export type { RealtimeStatus } from './realtime-status';
@@ -48,6 +50,34 @@ export function onExtensionRealtime(listener: ExtensionRealtimeListener): () => 
   extensionListeners.add(listener);
   return () => {
     extensionListeners.delete(listener);
+  };
+}
+
+const holds = new Set<symbol>();
+const pauseStopListeners = new Set<() => void>();
+
+/**
+ * Calls `listener` whenever the socket stops because access to the workspace was paused (close
+ * 4402), so an edition can bring the live connection back if a fresh read says the pause is over
+ * (a late close from a seat change that was already undone). Returns the unsubscribe function.
+ */
+export function onRealtimePauseStop(listener: () => void): () => void {
+  pauseStopListeners.add(listener);
+  return () => {
+    pauseStopListeners.delete(listener);
+  };
+}
+
+/**
+ * Keeps the socket from reconnecting while an edition knows the API would refuse it (a paused
+ * member: every attempt would only open and refuse again). Returns the function that lifts the hold.
+ * A held socket still checks every 30 seconds, without a request, whether the hold was lifted.
+ */
+export function holdRealtime(): () => void {
+  const hold = Symbol('realtime hold');
+  holds.add(hold);
+  return () => {
+    holds.delete(hold);
   };
 }
 
@@ -116,8 +146,18 @@ function isStale(queryClient: QueryClient, data: CallLike, active: CallLike | nu
   return callStateRank(data.state) < known;
 }
 
+/**
+ * Drops a read of the call in progress that is still on its way, before asking again. Its answer
+ * may be from before the call rang, and invalidating alone would keep it: React Query restarts a
+ * running read only when the query already has data, which the page's first read does not.
+ */
+function dropActiveCallRead(queryClient: QueryClient): void {
+  void queryClient.cancelQueries({ queryKey: activeCallKey });
+}
+
 function applyCall(queryClient: QueryClient, data: unknown): void {
   if (!isCall(data)) {
+    dropActiveCallRead(queryClient);
     void queryClient.invalidateQueries({ queryKey: callsRoot });
     return;
   }
@@ -129,6 +169,7 @@ function applyCall(queryClient: QueryClient, data: unknown): void {
   const me = signedInUserId(queryClient);
   if (data.userId !== me) {
     if (me === undefined || active?.id === data.id) {
+      dropActiveCallRead(queryClient);
       void queryClient.invalidateQueries({ queryKey: activeCallKey });
     }
     void queryClient.invalidateQueries({ queryKey: callsListRoot });
@@ -141,6 +182,11 @@ function applyCall(queryClient: QueryClient, data: unknown): void {
     if (!active || active.id === data.id) queryClient.setQueryData(activeCallKey, null);
   } else {
     queryClient.setQueryData(activeCallKey, data);
+  }
+  // A read still on its way would put its older answer over this one: ask again instead. The query
+  // has data by now, so invalidating restarts the read (cancelling it would undo the write).
+  if (queryClient.isFetching({ queryKey: activeCallKey }) > 0) {
+    void queryClient.invalidateQueries({ queryKey: activeCallKey });
   }
   queryClient.setQueryData(callKey(data.id), data);
   void queryClient.invalidateQueries({ queryKey: callsListRoot });
@@ -230,12 +276,19 @@ export interface StartRealtimeOptions {
  * Keeps one realtime socket alive and writes what it hears into the query cache. Reconnects with
  * backoff (1, 2, 4 ... 30 seconds) and refetches calls, wallet, voicemails and the inbox after a
  * reconnect, since events may have been missed. Returns a function that stops it.
+ *
+ * The page's first reads usually answer before the socket opens, and a frame sent in between never
+ * arrives. So the first open refetches the call in progress: a call that started ringing in that
+ * gap would otherwise never ring here, since nothing polls while no call is live. The other caches
+ * are not read twice on every page load for that gap. A first open that only came after failed
+ * attempts may have missed seconds of frames, so it refetches everything, as a reconnect does.
  */
 export function startRealtime(options: StartRealtimeOptions): () => void {
   const { url, queryClient, WebSocketCtor, onStatus } = options;
   let socket: WebSocket | null = null;
   let stopped = false;
-  let everOpened = false;
+  /** A socket closed since the last open (or before the first): frames may have been missed. */
+  let missedFrames = false;
   let backoff = BACKOFF_START_MS;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   let pingTimer: ReturnType<typeof setInterval> | null = null;
@@ -253,14 +306,17 @@ export function startRealtime(options: StartRealtimeOptions): () => void {
       if (stopped) return;
       backoff = BACKOFF_START_MS;
       onStatus('open');
-      if (everOpened) {
+      dropActiveCallRead(queryClient);
+      if (missedFrames) {
         void queryClient.invalidateQueries({ queryKey: callsRoot });
         void queryClient.invalidateQueries({ queryKey: walletKey });
         void queryClient.invalidateQueries({ queryKey: voicemailsKey });
         refreshInbox(queryClient);
         tellExtensions({ type: 'reconnected', queryClient });
+      } else {
+        void queryClient.invalidateQueries({ queryKey: activeCallKey });
       }
-      everOpened = true;
+      missedFrames = false;
       stopPing();
       pingTimer = setInterval(() => ws.send('ping'), PING_INTERVAL_MS);
     };
@@ -279,14 +335,43 @@ export function startRealtime(options: StartRealtimeOptions): () => void {
         surface(error);
       }
     };
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       stopPing();
       if (socket === ws) socket = null;
+      missedFrames = true;
       onStatus('closed');
       if (stopped) return;
-      retryTimer = setTimeout(connect, backoff);
+      const action = closeAction(event.code);
+      // The user's membership of this workspace ended: never reconnect here.
+      if (action === 'leave') {
+        stopped = true;
+        void leaveEndedWorkspace();
+        return;
+      }
+      // Access to this workspace is paused: stay, never reconnect (the API refuses the socket), and
+      // read again so every panel gets the API's answer and the edition's notice can explain it.
+      if (action === 'stop') {
+        stopped = true;
+        // The browser's voice line would still ring and answer on the workspace's login: drop it.
+        // The page reloads when access comes back, which brings the line up again.
+        notifyVoiceDisconnected();
+        for (const listener of pauseStopListeners) listener();
+        void queryClient.invalidateQueries();
+        return;
+      }
+      retryTimer = setTimeout(reconnect, backoff);
       backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
     };
+  };
+
+  const reconnect = () => {
+    retryTimer = null;
+    if (stopped) return;
+    if (holds.size > 0) {
+      retryTimer = setTimeout(reconnect, BACKOFF_MAX_MS);
+      return;
+    }
+    connect();
   };
 
   connect();

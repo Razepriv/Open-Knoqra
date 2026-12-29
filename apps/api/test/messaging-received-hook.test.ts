@@ -135,6 +135,21 @@ describe('afterMessageReceived', () => {
     expect(seen).toHaveLength(1);
   });
 
+  it('runs for a text from a short code, as for any inbound text', async () => {
+    const org = await setupOrg();
+    const seen: ReceivedMessageEvent[] = [];
+    const hookEnv = withExtensions(env as unknown as Env, [
+      { name: 'spy', afterMessageReceived: async (_env, event) => void seen.push(event) },
+    ]);
+    await deliverAndProcess(
+      hookEnv,
+      inbound(org.address, `pm_${hex(8)}`, { from: '22395', body: 'Your code is 481920' }),
+    );
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({ orgId: org.orgId, channel: 'sms' });
+    expect(seen[0]?.messageId).toMatch(/^mg_/);
+  });
+
   it('logs and swallows a failing hook', async () => {
     const org = await setupOrg();
     const hookEnv = withExtensions(env as unknown as Env, [

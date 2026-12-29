@@ -62,7 +62,7 @@ export function ThreadView({ conversationId, onManageTemplates }: ThreadViewProp
 
   const data = conversation.data;
   return (
-    <ComposerBridge key={conversationId}>
+    <ComposerBridge key={conversationId} conversationId={conversationId}>
       <DropZone enabled={data.channel === 'whatsapp'}>
         <ThreadHeader conversation={data} />
         <ThreadMessages conversationId={conversationId} now={now} />
@@ -83,7 +83,7 @@ function DropZone({ enabled, children }: { enabled: boolean; children: ReactNode
   return (
     <Panel
       aria-label="Conversation"
-      className="relative flex min-h-[560px] min-w-0 flex-col overflow-hidden lg:max-h-[calc(100dvh_-_2_*_var(--page-pad,0px)_-_6rem)]"
+      className="relative flex min-h-[420px] min-w-0 flex-col overflow-hidden max-lg:max-h-[calc(100dvh_-_2_*_var(--page-pad,0px)_-_15rem)] lg:min-h-[560px] lg:max-h-[calc(100dvh_-_2_*_var(--page-pad,0px)_-_6rem)]"
       onDragOver={(event) => {
         if (!enabled || !hasFiles(event)) return;
         event.preventDefault();

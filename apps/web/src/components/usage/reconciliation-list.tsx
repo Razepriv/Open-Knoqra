@@ -2,6 +2,7 @@ import { Button, Panel, Reveal } from '@knoqra/ui';
 import { useMemo, useState } from 'react';
 import { useMe } from '../../lib/api';
 import { formatMicros } from '../../lib/money';
+import { isOwnerOrAdmin } from '../../lib/roles';
 import {
   type ReconciliationReport,
   reconciliationStatusLabel,
@@ -20,7 +21,6 @@ import {
   RunReconciliationSkeleton,
 } from './usage-states';
 
-const MANAGER_ROLES = new Set(['owner', 'admin']);
 const TRIGGER_LABELS: Record<ReconciliationReport['trigger'], string> = {
   cron: 'Scheduled',
   manual: 'Manual',
@@ -86,7 +86,7 @@ function RunReconciliation({ onDone }: { onDone: (message: string) => void }) {
 export function ReconciliationList({ onDone }: { onDone: (message: string) => void }) {
   const me = useMe();
   const list = useReconciliations();
-  const canRun = me.data ? MANAGER_ROLES.has(me.data.organization.role) : false;
+  const canRun = me.data ? isOwnerOrAdmin(me.data.organization.role) : false;
   const items = useMemo(() => list.data?.pages.flatMap((page) => page.items) ?? [], [list.data]);
   return (
     <Panel aria-label="Reconciliation" className="flex flex-col gap-4 p-5 sm:p-6">

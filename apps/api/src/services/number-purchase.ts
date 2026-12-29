@@ -12,7 +12,7 @@ import {
   withTenant,
 } from '@knoqra/db';
 import { type NumberOrderResult, type NumbersProvider, ProviderApiError } from '@knoqra/providers';
-import { and, desc, eq, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, exists, isNotNull, isNull, ne, or, sql } from 'drizzle-orm';
 import { NumberConflictError } from '../connectors/store';
 import type { Env } from '../env';
 import { isUniqueViolation } from '../lib/contact-fields';
@@ -22,15 +22,18 @@ import { callBillingOf } from '../lib/pricing';
 import { openProviderAccess, type ProviderAccess } from '../lib/provider-access';
 import { publish } from '../lib/realtime';
 import { insertUsageAudit } from '../lib/usage-audit';
+import { smsRegistrationRefusal } from '../messaging/sms-registration';
 import { openWallet } from '../routes/wallet';
-import { reserve, settleReservation, walletSummary } from './ledger';
-import { assignNumber, syncNumbers } from './numbers';
+import { adjust, reserve, settleReservation, walletSummary } from './ledger';
+import { assignNumber, lockNumbers, syncNumbers } from './numbers';
 import { providerSpendDecision } from './provider-spend';
 
 export const QUOTE_TTL_MS = 10 * 60 * 1000;
 const ORDERS_PAGE = 20;
 const SAFE_CODE = /^[A-Za-z0-9_.-]{1,40}$/;
 const GENERIC_FAILURE = 'order_failed';
+/** A completed order whose number has since left the workspace, closed when it is bought again. */
+const RELEASED = 'released';
 /** The provider's answer was lost or unreadable: the order is pending with its hold open. */
 const UNCONFIRMED = 'unconfirmed';
 /** At most one pending or completed order per number in an organization (the schema backstop). */
@@ -42,6 +45,7 @@ type ActiveAccess = Exclude<ProviderAccess, { kind: 'none' }>;
 
 const holdKey = (key: string) => `number-order:${key}:hold`;
 const settleKey = (key: string) => `number-order:${key}:settle`;
+const refundKey = (key: string) => `number-order:${key}:refund`;
 
 async function advisoryLock(tx: Tx, name: string): Promise<void> {
   await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${name}, 0))`);
@@ -52,12 +56,27 @@ export type QuoteOutcome =
   | { kind: 'unavailable' }
   | { kind: 'in_progress' };
 
-/** Whether this organization already has a pending or completed order for the number. */
-async function hasOpenOrder(tx: Tx, e164: string): Promise<boolean> {
+/**
+ * Whether this organization is already buying the number, or has it. A completed order no longer
+ * counts once its number was released: the organization may buy it again.
+ */
+export async function hasOpenOrder(tx: Tx, e164: string): Promise<boolean> {
+  const held = tx
+    .select({ id: phoneNumber.id })
+    .from(phoneNumber)
+    .where(and(eq(phoneNumber.e164, e164), ne(phoneNumber.status, 'inactive')));
   const [open] = await tx
     .select({ id: numberOrder.id })
     .from(numberOrder)
-    .where(and(eq(numberOrder.e164, e164), ne(numberOrder.status, 'failed')))
+    .where(
+      and(
+        eq(numberOrder.e164, e164),
+        or(
+          eq(numberOrder.status, 'pending'),
+          and(eq(numberOrder.status, 'completed'), exists(held)),
+        ),
+      ),
+    )
     .limit(1);
   return open !== undefined;
 }
@@ -185,6 +204,11 @@ async function holdAndRecord(
       .limit(1);
     if (used) return { kind: 'quote_invalid' };
     if (await hasOpenOrder(tx, quote.e164)) return { kind: 'in_progress' };
+    // Only one open order per number: the one of a number since released makes way for this one.
+    await tx
+      .update(numberOrder)
+      .set({ status: 'failed', failureCode: RELEASED })
+      .where(and(eq(numberOrder.e164, quote.e164), eq(numberOrder.status, 'completed')));
 
     const total = quote.upfrontMicros + quote.monthlyMicros;
     const orderId = newId('no');
@@ -497,9 +521,98 @@ export async function completePendingOrders(
 }
 
 /**
+ * Closes the pending orders the provider took and has since reported failed, giving their charge
+ * back. Only orders with a provider order id are asked about, and only a plain `failed` closes one:
+ * an answer that is lost or unknown changes nothing. Returns how many were closed.
+ */
+async function failRejectedOrders(
+  db: Database,
+  orgId: string,
+  purchase: ActiveAccess['purchase'],
+  actor: Tenant | null,
+): Promise<number> {
+  if (!purchase.orderStatus) return 0;
+  const pending = await withTenant(db, orgId, (tx) =>
+    tx
+      .select()
+      .from(numberOrder)
+      .where(and(eq(numberOrder.status, 'pending'), isNotNull(numberOrder.providerOrderId)))
+      .orderBy(numberOrder.createdAt)
+      .limit(ORDERS_PAGE),
+  );
+  let closed = 0;
+  for (const order of pending) {
+    if (!order.providerOrderId) continue;
+    try {
+      if ((await purchase.orderStatus(order.providerOrderId)) !== 'failed') continue;
+      if (await withTenant(db, orgId, (tx) => refundOrder(tx, orgId, order, actor))) closed += 1;
+    } catch (error) {
+      logger.warn('numbers.pending_order.status_failed', {
+        orgId,
+        errorName: error instanceof Error ? error.name : 'unknown',
+      });
+    }
+  }
+  return closed;
+}
+
+/**
+ * Marks a still-pending order failed and gives its charge back, once: only the path whose status
+ * write closes the order refunds it, and the refund has its own ledger key. False when a sync
+ * completed or closed it first.
+ */
+async function refundOrder(
+  tx: Tx,
+  orgId: string,
+  order: NumberOrderRow,
+  actor: Tenant | null,
+): Promise<boolean> {
+  // The order of completePendingOrders: numbers, then wallet.
+  await lockNumbers(tx, orgId);
+  const [failed] = await tx
+    .update(numberOrder)
+    .set({ status: 'failed', failureCode: GENERIC_FAILURE })
+    .where(and(eq(numberOrder.id, order.id), eq(numberOrder.status, 'pending')))
+    .returning({ id: numberOrder.id });
+  if (!failed) return false;
+  if (order.reservationId !== null) {
+    // Answers the capture made when the provider took the order; a hold still open is released.
+    const entry = await settleReservation(tx, {
+      orgId,
+      reservationId: order.reservationId,
+      costMicros: 0,
+      idempotencyKey: settleKey(order.idempotencyKey),
+      refType: 'number_order',
+      refId: order.id,
+    });
+    if (entry.kind === 'capture') {
+      await adjust(tx, {
+        orgId,
+        balanceDeltaMicros: -entry.balanceDeltaMicros,
+        note: 'Refund: the number could not be activated',
+        idempotencyKey: refundKey(order.idempotencyKey),
+        refType: 'number_order',
+        refId: order.id,
+        actorUserId: null,
+      });
+    }
+  }
+  await insertUsageAudit(tx, actor, {
+    action: 'numbers.purchase_failed',
+    outcome: 'allowed',
+    entityType: 'number_order',
+    entityId: order.id,
+    orgId,
+    metadata: { refundedMicros: order.upfrontMicros + order.monthlyMicros },
+  });
+  return true;
+}
+
+/**
  * Lists the provider's numbers (outside any transaction), syncs them and completes the pending
- * orders whose number is now active, then publishes the wallet when an order completed. Provider
- * errors propagate.
+ * orders whose number is now active, closes and refunds those the provider reports failed, then
+ * publishes the wallet when either happened. Errors listing the numbers propagate. Returns how many
+ * orders completed.
  */
 export async function syncNumbersAndOrders(
   db: Database,
@@ -517,17 +630,22 @@ export async function syncNumbersAndOrders(
   const listed = await access.numbers.listNumbers();
   const prefetched: NumbersProvider = { listNumbers: async () => listed };
   const now = new Date();
-  const done = await withTenant(db, orgId, async (tx) => {
-    await syncNumbers(tx, orgId, access.kind, prefetched, now, { listedAt });
-    const completed = await completePendingOrders(tx, orgId, actor);
-    const summary =
-      completed > 0
-        ? await walletSummary(tx, await openWallet(tx, env, orgId), now, callBillingOf(env))
-        : null;
-    return { completed, summary };
+  const completed = await withTenant(db, orgId, async (tx) => {
+    await syncNumbers(tx, orgId, access.kind, prefetched, now, {
+      listedAt,
+      receiveOnlySms: (await smsRegistrationRefusal(tx, env)) !== null,
+    });
+    return completePendingOrders(tx, orgId, actor);
   });
-  if (done.summary) await publish(env, orgId, { type: 'wallet.updated', data: done.summary });
-  return done.completed;
+  // After the sync: an order whose number is active is complete, whatever its status says.
+  const refunded = await failRejectedOrders(db, orgId, access.purchase, actor);
+  if (completed + refunded > 0) {
+    const summary = await withTenant(db, orgId, async (tx) =>
+      walletSummary(tx, await openWallet(tx, env, orgId), now, callBillingOf(env)),
+    );
+    await publish(env, orgId, { type: 'wallet.updated', data: summary });
+  }
+  return completed;
 }
 
 /** The cron step: syncs an organization's numbers only while it has a pending number order. */

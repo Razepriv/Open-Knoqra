@@ -15,6 +15,7 @@ import {
   permissions,
   timeline,
 } from './contact-helpers';
+import { PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 
 const SUCCESS_PATTERN = [12, 40, 18];
@@ -214,6 +215,8 @@ test('merging confirms with a toast, and a failed merge leaves the dialog open w
 });
 
 test('adding a note confirms, and a failed note keeps the text', async ({ page }) => {
+  // It seeds a whole workspace through the API first, as the phase 2 states below do: budget for it.
+  test.setTimeout(90_000);
   await signUp(page);
   const seed = await seedWorkspace(page.request);
   await page.goto(`/contacts/${seed.empty}`);
@@ -561,15 +564,19 @@ test.describe('phase 2: states in each view', () => {
     await context.close();
   });
 
-  test('settings: devices and Voice show their own error, and a lost connection says offline', async ({
+  test('settings: devices and Connectors show their own error, and a lost connection says offline', async ({
     browser,
   }) => {
     const { page, context } = await open(browser);
-    await answerGet(page, /\/api\/v1\/voice\/connection$/, 500, 'internal');
+    await answerGet(page, /\/api\/v1\/connectors$/, 500, 'internal');
     // No answer at all for the device list: the request fails as it would offline.
     await page.route(/\/api\/auth\/list-sessions/, (route) => route.abort('internetdisconnected'));
     await page.goto('/settings');
-    await expect(stateOf(page, 'error')).toContainText('We could not load the voice connection.');
+    // Where the edition provides numbers, a workspace without a provider account of its own has no
+    // connectors to load: Settings points it to Numbers instead. Elsewhere the section says why.
+    if (!PROVIDES_NUMBERS) {
+      await expect(stateOf(page, 'error')).toContainText('We could not load the connectors.');
+    }
     await expect(stateOf(page, 'offline')).toContainText("You're offline", { timeout: 15_000 });
     await context.close();
   });

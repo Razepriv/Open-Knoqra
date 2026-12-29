@@ -2,9 +2,14 @@ import type { components } from '@knoqra/api-client';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { api, throwIfFailed } from './api';
 import {
+  type CredentialSource,
   editionProvidesNumbers,
   GET_NUMBER_ANCHOR,
+  GET_NUMBER_LABEL,
+  offersOwnProvider,
+  type PhoneLine,
   parseSetupStep,
+  phoneLine,
   SETUP_STEPS,
   type SetupStep,
   stepOnNumbersPage,
@@ -12,9 +17,14 @@ import {
 } from './setup-steps';
 
 export {
+  type CredentialSource,
   editionProvidesNumbers,
   GET_NUMBER_ANCHOR,
+  GET_NUMBER_LABEL,
+  offersOwnProvider,
+  type PhoneLine,
   parseSetupStep,
+  phoneLine,
   SETUP_STEPS,
   type SetupStep,
   stepOnNumbersPage,
@@ -120,6 +130,19 @@ export function useSetup({ enabled = true }: { enabled?: boolean } = {}) {
     queryFn: async ({ signal }) =>
       throwIfFailed(await api.GET('/api/v1/setup', { signal }), 'Could not load your setup.'),
   });
+}
+
+/**
+ * The signed-in workspace's `phoneLine`. The open-source build answers at once and fetches nothing;
+ * where the edition provides numbers it reads the setup (one query, shared with every other
+ * reader), with `pending` true until that arrives so a caller can hold its outline instead of
+ * flashing the wrong words.
+ */
+export function usePhoneLine(): { line: PhoneLine; pending: boolean } {
+  const provides = editionProvidesNumbers();
+  const setup = useSetup({ enabled: provides });
+  if (!provides) return { line: 'own_provider', pending: false };
+  return { line: phoneLine(setup.data?.credentialSource), pending: setup.isPending };
 }
 
 export function useUpdateSetup() {

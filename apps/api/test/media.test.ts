@@ -8,7 +8,8 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
 import type { AppEnv } from '../src/lib/context';
 import { requestDb } from '../src/lib/db';
-import { signedMediaUrl, verifyMediaUrl } from '../src/messaging/media-url';
+import { retryOrgMedia } from '../src/messaging/media-retry';
+import { PROVIDER_LINK_SECONDS, signedMediaUrl, verifyMediaUrl } from '../src/messaging/media-url';
 import { sendMessage } from '../src/messaging/send';
 import { insertMessage } from '../src/messaging/store';
 import { mediaFileRoutes, parseRange } from '../src/routes/media';
@@ -114,6 +115,31 @@ describe('signed media links', () => {
     expect(
       (await verifyMediaUrl(env, { attachmentId: 'ma_1', ...base, s: undefined, nowMs: now })).ok,
     ).toBe(false);
+  });
+
+  it('refuses a link whose expiry is further off than any link signed here', async () => {
+    const linkFor = async (seconds: number, nowMs: number) => {
+      const { url } = await signedMediaUrl(env, {
+        attachmentId: 'ma_1',
+        orgId: 'org_a',
+        seconds,
+        nowMs,
+      });
+      const q = new URL(url, 'https://x.test').searchParams;
+      return verifyMediaUrl(env, {
+        attachmentId: 'ma_1',
+        o: q.get('o') ?? undefined,
+        e: q.get('e') ?? undefined,
+        s: q.get('s') ?? undefined,
+        nowMs,
+      });
+    };
+    // A provider link signed one second past the hour rounds up by almost an hour: still good.
+    const pastTheHour = Math.floor(Date.now() / 3_600_000) * 3_600_000 + 1000;
+    expect((await linkFor(PROVIDER_LINK_SECONDS, pastTheHour)).ok).toBe(true);
+    // Validly signed, but for longer than any link this code makes.
+    expect((await linkFor(30 * 86_400, Date.now())).ok).toBe(false);
+    expect((await linkFor(PROVIDER_LINK_SECONDS + 2 * 3600, Date.now())).ok).toBe(false);
   });
 
   it('parses single byte ranges', () => {
@@ -299,10 +325,12 @@ describe('sending a file', () => {
 });
 
 describe('inbound files', () => {
-  it('downloads a pending inbound file from the provider when its link is first opened', async () => {
-    const owner = await sandboxOrg('media-inbound');
+  /** A workspace with a file a contact sent `ageMinutes` ago that is not downloaded yet. */
+  async function pendingFile(label: string, ageMinutes = 0) {
+    const owner = await sandboxOrg(label);
     await saveTelnyxCredential(owner.orgId, null);
     const t = await consentedThread(owner, 'whatsapp');
+    const sentAt = new Date(Date.now() - ageMinutes * 60_000);
     const attachmentId = await tenantTx(owner, async (tx) => {
       const [conv] = await tx
         .select()
@@ -331,18 +359,39 @@ describe('inbound files', () => {
           mimeType: 'image/png',
           status: 'pending',
           sourceUrl: 'https://media.example.test/hosted/1',
+          createdAt: sentAt,
+          updatedAt: sentAt,
         })
         .returning();
       return row?.id as string;
     });
+    const row = async () =>
+      (
+        await tenantTx(owner, (tx) =>
+          tx.select().from(messageAttachment).where(eq(messageAttachment.id, attachmentId)),
+        )
+      )[0];
+    return { owner, attachmentId, row, sentAt };
+  }
+
+  /** The provider's file host: `status` answers every request, counted in `fetched`. */
+  function host(status = 200) {
     const fetched: string[] = [];
+    const state = { status };
     const fetchImpl = (async (input: string | URL | Request) => {
       fetched.push(String(input));
+      if (state.status !== 200) return new Response('', { status: state.status });
       return new Response(PNG, {
         status: 200,
         headers: { 'content-type': 'image/png', 'content-length': String(PNG.byteLength) },
       });
     }) as typeof fetch;
+    return { fetched, state, fetchImpl };
+  }
+
+  it('downloads a pending inbound file from the provider when its link is first opened', async () => {
+    const { owner, attachmentId, row } = await pendingFile('media-inbound');
+    const { fetched, fetchImpl } = host();
     const app = new Hono<AppEnv>()
       .use('/api/media/*', requestDb)
       .route('/', mediaFileRoutes({ fetch: fetchImpl }));
@@ -353,9 +402,53 @@ describe('inbound files', () => {
     expect(served.status).toBe(200);
     expect(new Uint8Array(await served.arrayBuffer())).toEqual(PNG);
     expect(fetched).toEqual(['https://media.example.test/hosted/1']);
-    const [row] = await tenantTx(owner, (tx) =>
-      tx.select().from(messageAttachment).where(eq(messageAttachment.id, attachmentId)),
-    );
-    expect(row).toMatchObject({ status: 'stored', sizeBytes: PNG.byteLength });
+    expect(await row()).toMatchObject({ status: 'stored', sizeBytes: PNG.byteLength });
+  });
+
+  it('tries a failed download again in the background, waiting longer each time, for a day', async () => {
+    const { owner, row, sentAt } = await pendingFile('media-retry');
+    const { fetched, state, fetchImpl } = host(503);
+    const runAt = (minutes: number) =>
+      withAppDb((db) =>
+        retryOrgMedia(db, env as Env, owner.orgId, {
+          fetch: fetchImpl,
+          now: new Date(sentAt.getTime() + minutes * 60_000),
+        }),
+      );
+    const triesBy: [number, number][] = [
+      [4, 0],
+      [5, 1],
+      [7, 1],
+      [10, 2],
+      [15, 2],
+      [20, 3],
+      [35, 3],
+      [40, 4],
+    ];
+    for (const [minute, tries] of triesBy) {
+      await runAt(minute);
+      expect(fetched, `minute ${minute}`).toHaveLength(tries);
+    }
+    expect(await row()).toMatchObject({ status: 'pending' });
+    // Over a day old: left alone (opening it still tries), however long since the last try.
+    await runAt(24 * 60 + 1);
+    expect(fetched).toHaveLength(4);
+
+    state.status = 200;
+    await runAt(80);
+    expect(await row()).toMatchObject({ status: 'stored', sizeBytes: PNG.byteLength });
+    // Stored once: never fetched again.
+    await runAt(200);
+    expect(fetched).toHaveLength(5);
+  });
+
+  it('gives up on a file the provider no longer has', async () => {
+    const { owner, row } = await pendingFile('media-gone', 6);
+    const { fetched, fetchImpl } = host(404);
+    for (let run = 0; run < 2; run++) {
+      await withAppDb((db) => retryOrgMedia(db, env as Env, owner.orgId, { fetch: fetchImpl }));
+    }
+    expect(fetched).toHaveLength(1);
+    expect(await row()).toMatchObject({ status: 'failed' });
   });
 });

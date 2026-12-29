@@ -7,7 +7,7 @@ export interface QuotedDestination {
   /** ISO 3166-1 alpha-2. */
   country: string;
   countryName: string;
-  numberType: 'landline' | 'mobile' | 'mobile_or_landline' | 'toll_free' | 'special';
+  numberType: 'landline' | 'mobile' | 'mobile_or_landline' | 'toll_free' | 'special' | 'high_cost';
 }
 
 /** The price of one call, fixed when it is authorized and kept on the call row. */
@@ -77,4 +77,4 @@ export function quoteFor(env: Env, toE164: string, fromE164: string | null): Cal
 }
 
 /** "Calls to this destination are not available": the pricing offers no price for it. */
-export const RATE_UNAVAILABLE_MESSAGE = "KNOQRA can't call this destination yet.";
+export const RATE_UNAVAILABLE_MESSAGE = "This number can't be called from KNOQRA.";

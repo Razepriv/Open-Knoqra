@@ -22,8 +22,11 @@ function base32Bytes(text: string): Uint8Array {
   return new Uint8Array(out);
 }
 
-/** The 6-digit code an authenticator app shows now for this otpauth:// address (RFC 6238). */
-export async function currentCode(totpURI: string): Promise<string> {
+/**
+ * The 6-digit code an authenticator app shows now for this otpauth:// address (RFC 6238), or the
+ * one `steps` periods of 30 seconds later (Better Auth also accepts the next period's code).
+ */
+export async function currentCode(totpURI: string, steps = 0): Promise<string> {
   const secret = /[?&]secret=([A-Z2-7]+)/i.exec(totpURI)?.[1];
   if (!secret) throw new Error(`no secret in ${totpURI}`);
   const key = await crypto.subtle.importKey(
@@ -34,7 +37,7 @@ export async function currentCode(totpURI: string): Promise<string> {
     ['sign'],
   );
   const counter = new DataView(new ArrayBuffer(8));
-  counter.setBigUint64(0, BigInt(Math.floor(Date.now() / 30_000)));
+  counter.setBigUint64(0, BigInt(Math.floor(Date.now() / 30_000) + steps));
   const mac = new Uint8Array(await crypto.subtle.sign('HMAC', key, counter.buffer));
   const offset = (mac[mac.length - 1] ?? 0) & 0xf;
   const number =

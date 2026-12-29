@@ -3,6 +3,7 @@ import { createDb } from '@knoqra/db';
 import { describe, expect, it, vi } from 'vitest';
 import { createAuth } from '../src/auth/auth';
 import {
+  EmailSendError,
   type EmailSender,
   emailSenderFor,
   inMemoryEmailSender,
@@ -70,6 +71,38 @@ describe('resendEmailSender', () => {
     expect(error).toBeInstanceOf(Error);
     expect((error as Error).message).toBe('Resend request failed with status 500');
     expect((error as Error).message).not.toMatch(/SECRET/);
+  });
+
+  it('sends an idempotency key as its header, never in the body', async () => {
+    const f = vi.fn(async () => new Response('{"id":"1"}', { status: 200 }));
+    await resendEmailSender({ apiKey: 'k', from: 'a@b.test', fetch: f }).send({
+      to: 'u@x.test',
+      subject: 'Hi',
+      text: 'body',
+      idempotencyKey: 'posts-digest/2026-W51/usr_1',
+    });
+    const [, init] = f.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>)['idempotency-key']).toBe(
+      'posts-digest/2026-W51/usr_1',
+    );
+    expect(JSON.parse(init.body as string)).not.toHaveProperty('idempotencyKey');
+  });
+
+  it("tells a rate limit apart, with Resend's wait", async () => {
+    const f = vi.fn(
+      async () => new Response('slow down', { status: 429, headers: { 'retry-after': '2' } }),
+    );
+    const error = await resendEmailSender({ apiKey: 'k', from: 'a@b.test', fetch: f })
+      .send({ to: 'u@x.test', subject: 'Hi', text: 'body' })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(EmailSendError);
+    expect((error as EmailSendError).status).toBe(429);
+    expect((error as EmailSendError).retryAfterSeconds).toBe(2);
+    const bare = vi.fn(async () => new Response('', { status: 429 }));
+    const plain = await resendEmailSender({ apiKey: 'k', from: 'a@b.test', fetch: bare })
+      .send({ to: 'u@x.test', subject: 'Hi', text: 'body' })
+      .catch((e: unknown) => e);
+    expect((plain as EmailSendError).retryAfterSeconds).toBeNull();
   });
 });
 

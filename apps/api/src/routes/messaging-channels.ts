@@ -215,6 +215,15 @@ export function channelStatus(
   else state = 'not_enabled';
 
   const name = channel === 'sms' ? 'SMS' : 'WhatsApp';
+  // US texting registration holds back SMS to US numbers only (composerState): a live SMS sender
+  // that is not approved still texts numbers outside the US, unless the workspace may never
+  // register (smsRegistrationUsOnly), where every SMS waits.
+  const abroadOnly =
+    channel === 'sms' &&
+    sender !== undefined &&
+    live &&
+    state !== 'live' &&
+    facts.smsRefusal === null;
   let detail: string;
   if (state === 'live') {
     detail =
@@ -241,7 +250,13 @@ export function channelStatus(
     detail =
       channel === 'whatsapp'
         ? 'Connect a WhatsApp Business number to send and receive WhatsApp here.'
-        : 'Register for US business texting to send SMS. Replies still arrive.';
+        : abroadOnly
+          ? 'Register for US business texting to text US numbers. Replies still arrive.'
+          : 'Register for US business texting to send SMS. Replies still arrive.';
+  }
+  if (abroadOnly) {
+    const go = sender?.provider === 'fake' ? 'go to the sandbox' : `send from ${sender?.address}`;
+    detail = `Texts to numbers outside the US ${go}. ${detail}`;
   }
 
   const manager = canManage(role);

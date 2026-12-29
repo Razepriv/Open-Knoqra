@@ -1,9 +1,15 @@
 import { readFile } from 'node:fs/promises';
 import { expect, type Page, test } from '@playwright/test';
+import { connectOwnTelnyx, PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 import { PIPELINE, placeBilledCall, todayUtc, waitForAvailable } from './usage-helpers';
 
 test.describe.configure({ timeout: 90_000 });
+
+test.afterEach(async ({ page }) => {
+  // Frees the caller id claim of a connected provider account, if the test made one.
+  await page.request.delete('/api/v1/voice/connection');
+});
 
 const FORMULA_NOTE = '=HYPERLINK("x")';
 const PROVIDER_LOW =
@@ -65,12 +71,15 @@ test('usage shows the wallet, daily spend, a filterable ledger, a CSV export and
   expect(text).toContain('Call charge');
   await expect(page.getByText(/Exported \d+ ledger rows\./)).toBeVisible();
 
-  // A low provider balance shows the provider copy once the balance is refreshed.
+  // A low provider balance shows the provider copy once the balance is refreshed. Where the
+  // edition provides numbers, only a workspace's own provider account has a balance card (with
+  // its Refresh), so the workspace connects one first, as such a workspace would have.
+  if (PROVIDES_NUMBERS) await connectOwnTelnyx(page);
   const seeded = await page.request.post('/api/v1/dev/fake-provider/balance', {
     data: { balanceMicros: 1_000_000 },
   });
   expect(seeded.status()).toBe(202);
-  await page.reload();
+  await page.goto('/usage');
   const refreshed = page.waitForResponse('**/usage/balance/refresh');
   await page.getByRole('button', { name: 'Refresh' }).click();
   await refreshed;

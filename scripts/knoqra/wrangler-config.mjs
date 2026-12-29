@@ -85,6 +85,9 @@ export function buildApiConfig(base, values, hyperdriveId) {
     if (values.AI_MODEL) vars.AI_MODEL = values.AI_MODEL;
     if (values.AI_BASE_URL) vars.AI_BASE_URL = values.AI_BASE_URL;
   }
+  // `on` asks for a two-factor code before two-factor is turned off or new backup codes are made
+  // (docs/self-host.md, Two-factor recovery). Unset keeps the password alone.
+  if (values.TWO_FACTOR_STEP_UP) vars.TWO_FACTOR_STEP_UP = values.TWO_FACTOR_STEP_UP;
 
   const hyperdrive = (base.hyperdrive?.length ? base.hyperdrive : [{ binding: 'HYPERDRIVE' }]).map(
     ({ localConnectionString: _local, ...binding }) => ({ ...binding, id: hyperdriveId }),

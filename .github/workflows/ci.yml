@@ -16,7 +16,9 @@ concurrency:
 jobs:
   ci:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # The Test step takes most of this job: the API suite runs one file at a time against one
+    # database. 45 minutes leaves room for a slow runner.
+    timeout-minutes: 45
     env:
       # Admin role: migrations and test setup. Runtime and tests use the non-superuser app role.
       MIGRATION_DATABASE_URL: postgres://knoqra:knoqra@localhost:54329/knoqra
@@ -83,7 +85,10 @@ jobs:
       - name: Check generated API client is up to date
         run: pnpm api:generate && git diff --exit-code packages/api-client && test -z "$(git status --porcelain packages/api-client)"
 
-      - name: Write API dev vars for E2E
+      # check:secrets searches the web build for the values in apps/api/.dev.vars (the secrets and
+      # DATABASE_URL, which this job's env carries into the build). Without the file it would check
+      # only the forbidden names, so write it here too, as the e2e job does.
+      - name: Write API dev vars for the secret scan
         run: |
           {
             echo "BETTER_AUTH_URL=http://localhost:5173"
@@ -99,17 +104,84 @@ jobs:
       - name: Scan web build for secrets
         run: pnpm --filter @knoqra/web check:secrets
 
+  # The Desk E2E in its own job, split in two shards that run side by side, so neither the checks
+  # above nor a full browser run is cut off by a job time limit. Each shard has its own Postgres
+  # and its own local API, and serves the Desk it builds with `vite preview` (KNOQRA_E2E_BUILD):
+  # the code that ships, at a fraction of the dev server's cost per page load, and the build the
+  # security-header checks need. Playwright gives each shard whole files and about half the
+  # tests, and runs one worker per core (playwright.config.ts).
+  e2e:
+    name: E2E (${{ matrix.shard }}/2)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      MIGRATION_DATABASE_URL: postgres://knoqra:knoqra@localhost:54329/knoqra
+      DATABASE_URL: postgres://knoqra_app:knoqra_app@localhost:54329/knoqra
+      CI: "true"
+      KNOQRA_E2E_BUILD: "1"
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: knoqra
+          POSTGRES_USER: knoqra
+          POSTGRES_PASSWORD: knoqra
+        ports:
+          - 54329:5432
+        options: >-
+          --health-cmd "pg_isready -U knoqra -d knoqra"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      # The service container cannot mount docker/postgres/init, so create the app role here. The
+      # E2E global setup migrates the database itself.
+      - name: Create app role
+        run: psql "$MIGRATION_DATABASE_URL" -v ON_ERROR_STOP=1 -f docker/postgres/init/01-app-role.sql
+
+      - name: Write API dev vars for E2E
+        run: |
+          {
+            echo "BETTER_AUTH_URL=http://localhost:5173"
+            echo "BETTER_AUTH_SECRET=$(openssl rand -base64 32)"
+            echo "FAKE_WEBHOOK_SECRET=$(openssl rand -base64 32)"
+            echo "CREDENTIALS_MASTER_KEY=$(openssl rand -base64 32)"
+            echo "DATABASE_URL=$DATABASE_URL"
+          } > apps/api/.dev.vars
+
+      - name: Build web
+        run: pnpm --filter @knoqra/web build
+
       - name: Install Playwright browser
         run: pnpm --filter @knoqra/web exec playwright install --with-deps chromium
 
+      # Playwright stops the run at 20 minutes (the tests take about 8), before the job's 30-minute
+      # limit, so a run that goes long still fails with its report uploaded instead of being
+      # cancelled without one.
       - name: E2E
-        run: pnpm --filter @knoqra/web e2e
+        run: pnpm --filter @knoqra/web e2e --shard=${{ matrix.shard }}/2 --global-timeout=1200000
 
       - name: Upload Playwright report
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: playwright-report
+          name: playwright-report-${{ matrix.shard }}
           path: |
             apps/web/playwright-report
             apps/web/test-results

@@ -23,6 +23,7 @@ export const ComposerSchema = z
       'registration_rejected',
       'live_disabled',
       'window_closed',
+      'sender_id',
     ]),
     windowExpiresAt: z.iso.datetime().nullable(),
   })
@@ -35,7 +36,10 @@ export const ConversationSchema = z
     contact: z.object({
       id: z.string(),
       displayName: z.string(),
-      phone: z.string(),
+      phone: z.string().openapi({
+        description:
+          'The phone number in E.164. For texts from a short code or sender ID (receive only), the sender as received, such as 22395 or GOOGLE, with no leading +.',
+      }),
       company: z.string().nullable(),
     }),
     lastActivityAt: z.iso.datetime(),
@@ -102,6 +106,26 @@ export const ReplyPreviewSchema = z
   .openapi('MessageReplyPreview');
 export type ReplyPreviewJson = z.infer<typeof ReplyPreviewSchema>;
 
+const TemplatePartButtonSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('url'), text: z.string(), url: z.string() }),
+  z.object({ type: z.literal('phone'), text: z.string(), phone: z.string() }),
+  z.object({ type: z.literal('quick_reply'), text: z.string() }),
+  z.object({ type: z.literal('other'), text: z.string() }),
+]);
+
+export const TemplatePartsSchema = z
+  .object({
+    header: z
+      .union([
+        z.object({ kind: z.literal('text'), text: z.string() }),
+        z.object({ kind: z.enum(['image', 'video', 'document', 'location']) }),
+      ])
+      .nullable(),
+    footer: z.string().nullable(),
+    buttons: z.array(TemplatePartButtonSchema),
+  })
+  .openapi('TemplateParts');
+
 export const MessageSchema = z
   .object({
     id: z.string(),
@@ -124,6 +148,8 @@ export const MessageSchema = z
     replyTo: ReplyPreviewSchema.nullable(),
     /** Whether replies and reactions can target this message (inbound WhatsApp with its id). */
     replyable: z.boolean(),
+    /** A WhatsApp template message's header, footer and buttons as sent, or null. */
+    templateParts: TemplatePartsSchema.nullable(),
   })
   .openapi('Message');
 export type MessageJson = z.infer<typeof MessageSchema>;
@@ -181,6 +207,7 @@ export const messageJson = (
   statusUpdatedAt: row.statusUpdatedAt.toISOString(),
   ...extras,
   replyable: isReplyable(row),
+  templateParts: TemplatePartsSchema.safeParse(row.templateParts).data ?? null,
 });
 
 export const ThreadNoteSchema = z

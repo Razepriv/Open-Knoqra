@@ -1,12 +1,25 @@
-import { QueryClient } from '@tanstack/react-query';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { realtimeUrl, startRealtime } from './realtime';
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
+import {
+  holdRealtime,
+  onExtensionRealtime,
+  onRealtimePauseStop,
+  realtimeUrl,
+  startRealtime,
+} from './realtime';
+import { onVoiceDisconnected } from './voice-events';
+
+const leaveEndedWorkspace = vi.hoisted(() => vi.fn(async () => 'reloaded'));
+vi.mock('./membership', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('./membership')>()),
+  leaveEndedWorkspace,
+}));
 
 class StubSocket {
   static instances: StubSocket[] = [];
   onopen: (() => void) | null = null;
   onmessage: ((e: { data: unknown }) => void) | null = null;
-  onclose: (() => void) | null = null;
+  onclose: ((e: { code: number }) => void) | null = null;
   onerror: (() => void) | null = null;
   sent: string[] = [];
   closed = false;
@@ -18,7 +31,7 @@ class StubSocket {
   }
   close() {
     this.closed = true;
-    this.onclose?.();
+    this.onclose?.({ code: 1000 });
   }
   open() {
     this.onopen?.();
@@ -26,8 +39,8 @@ class StubSocket {
   message(data: unknown) {
     this.onmessage?.({ data: typeof data === 'string' ? data : JSON.stringify(data) });
   }
-  drop() {
-    this.onclose?.();
+  drop(code = 1006) {
+    this.onclose?.({ code });
   }
 }
 
@@ -65,6 +78,7 @@ function setup({ signedIn = true }: { signedIn?: boolean } = {}) {
 beforeEach(() => {
   vi.useFakeTimers();
   StubSocket.instances = [];
+  leaveEndedWorkspace.mockClear();
 });
 afterEach(() => {
   vi.useRealTimers();
@@ -176,8 +190,8 @@ describe('startRealtime messages', () => {
 
   it('refetches the active call instead of writing it while the user is unknown', () => {
     const { queryClient } = setup({ signedIn: false });
-    const spy = vi.spyOn(queryClient, 'invalidateQueries');
     last().open();
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
     last().message({ type: 'call.updated', data: CALL('ringing') });
     expect(queryClient.getQueryData(['calls', 'active'])).toBeUndefined();
     expect(spy).toHaveBeenCalledWith({ queryKey: ['calls', 'active'] });
@@ -314,6 +328,107 @@ describe('startRealtime messages', () => {
   });
 });
 
+describe('a call that rings while the first read of the call in progress is on its way', () => {
+  /** The page's own read of `/calls/active`, each request answered by hand, oldest first. */
+  function readActiveCall(queryClient: QueryClient) {
+    const requests: { answer: (call: unknown) => void }[] = [];
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ['calls', 'active'],
+      queryFn: () =>
+        new Promise<unknown>((resolve) => {
+          requests.push({ answer: resolve });
+        }),
+    });
+    onTestFinished(observer.subscribe(() => {}));
+    const answer = async (index: number, call: unknown) => {
+      requests[index]?.answer(call);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { requests, answer, active: () => queryClient.getQueryData(['calls', 'active']) };
+  }
+
+  it('asks again on the first open, and drops the answer from before the ring', async () => {
+    const { queryClient } = setup();
+    const { requests, answer, active } = readActiveCall(queryClient);
+    expect(requests).toHaveLength(1);
+    // The server answered "no call", the call rang, and only then did the socket open.
+    last().open();
+    await answer(0, null);
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('ringing'));
+    expect(active()).toEqual(CALL('ringing'));
+  });
+
+  it('asks again when the first open only comes after a failed attempt', async () => {
+    const { queryClient } = setup();
+    const { requests, answer, active } = readActiveCall(queryClient);
+    last().drop();
+    vi.advanceTimersByTime(1_000);
+    last().open();
+    await answer(0, null);
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('ringing'));
+    expect(active()).toEqual(CALL('ringing'));
+  });
+
+  it('asks again for a frame that comes before the signed-in user is known', async () => {
+    const { queryClient } = setup({ signedIn: false });
+    last().open();
+    const { requests, answer, active } = readActiveCall(queryClient);
+    last().message({ type: 'call.updated', data: CALL('ringing') });
+    await answer(0, null);
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('ringing'));
+    expect(active()).toEqual(CALL('ringing'));
+  });
+
+  it('asks again for a call frame it cannot read', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer, active } = readActiveCall(queryClient);
+    last().message({ type: 'call.updated', data: { id: 'cl_a', state: 'ringing' } });
+    await answer(0, null);
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('ringing'));
+    expect(active()).toEqual(CALL('ringing'));
+  });
+
+  it('keeps the call a frame wrote when the older answer arrives after it', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer, active } = readActiveCall(queryClient);
+    last().message({ type: 'call.updated', data: CALL('ringing') });
+    await answer(0, null);
+    expect(active()).toEqual(CALL('ringing'));
+    // The read is asked again rather than dropped: it may know of another call.
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('ringing'));
+    expect(active()).toEqual(CALL('ringing'));
+  });
+
+  it('still finds my other call when a frame says one of mine ended', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { answer, active } = readActiveCall(queryClient);
+    last().message({ type: 'call.updated', data: CALL('completed', 'cl_old') });
+    // Answered before the end: the ended call must not come back.
+    await answer(0, CALL('connected', 'cl_old'));
+    expect(active()).toBeNull();
+    await answer(1, CALL('ringing', 'cl_new'));
+    expect(active()).toEqual(CALL('ringing', 'cl_new'));
+  });
+
+  it('does not ask again for a frame when no read is on its way', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer } = readActiveCall(queryClient);
+    await answer(0, null);
+    last().message({ type: 'call.updated', data: CALL('ringing') });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toHaveLength(1);
+  });
+});
+
 describe('startRealtime connection', () => {
   it('pings every 25 seconds while open', () => {
     setup();
@@ -358,16 +473,48 @@ describe('startRealtime connection', () => {
     expect(StubSocket.instances.length).toBe(count + 1);
   });
 
-  it('does not invalidate on the first open, but does on reconnect', () => {
+  it('refetches only the call in progress on the first open, and everything on a reconnect', () => {
     const { queryClient } = setup();
     const spy = vi.spyOn(queryClient, 'invalidateQueries');
     last().open();
-    expect(spy).not.toHaveBeenCalled();
+    // A call that started ringing before the socket opened was never sent to it.
+    expect(spy.mock.calls).toEqual([[{ queryKey: ['calls', 'active'] }]]);
+    spy.mockClear();
     last().drop();
     vi.advanceTimersByTime(1_000);
     last().open();
     expect(spy).toHaveBeenCalledWith({ queryKey: ['calls'] });
     expect(spy).toHaveBeenCalledWith({ queryKey: ['wallet'] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ['voicemails'] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ['conversations'] });
+  });
+
+  it('refetches everything when the first open only comes after failed attempts', () => {
+    const { queryClient } = setup();
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
+    last().drop();
+    vi.advanceTimersByTime(1_000);
+    last().open();
+    expect(spy).toHaveBeenCalledWith({ queryKey: ['calls'] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ['wallet'] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ['voicemails'] });
+    expect(spy).toHaveBeenCalledWith({ queryKey: ['conversations'] });
+  });
+
+  it('tells the extensions after a reconnect, not after a clean first open', () => {
+    setup();
+    const heard: string[] = [];
+    const stopListening = onExtensionRealtime((event) => heard.push(event.type));
+    try {
+      last().open();
+      expect(heard).toEqual([]);
+      last().drop();
+      vi.advanceTimersByTime(1_000);
+      last().open();
+      expect(heard).toEqual(['reconnected']);
+    } finally {
+      stopListening();
+    }
   });
 
   it('stops pinging after the socket drops', () => {
@@ -416,5 +563,60 @@ describe('startRealtime connection', () => {
     vi.advanceTimersByTime(120_000);
     expect(StubSocket.instances.length).toBe(1);
     expect(statuses.at(-1)).toBe('closed');
+  });
+
+  it('leaves the workspace and never reconnects when the membership ended (4403)', () => {
+    const { statuses } = setup();
+    const first = last();
+    first.open();
+    first.drop(4403);
+    expect(leaveEndedWorkspace).toHaveBeenCalledOnce();
+    vi.advanceTimersByTime(120_000);
+    expect(StubSocket.instances.length).toBe(1);
+    expect(statuses.at(-1)).toBe('closed');
+  });
+
+  it('stops without leaving when access to the workspace is paused (4402), and reads again', () => {
+    const { queryClient, statuses } = setup();
+    const invalidate = vi.spyOn(queryClient, 'invalidateQueries');
+    const first = last();
+    first.open();
+    const dropped = vi.fn();
+    const off = onVoiceDisconnected(dropped);
+    const pauseStops = vi.fn();
+    const offPause = onRealtimePauseStop(pauseStops);
+    first.drop(4402);
+    off();
+    offPause();
+    // The voice line goes too: it would still ring on the workspace's login.
+    expect(dropped).toHaveBeenCalledTimes(1);
+    // The edition hears of it, to bring the connection back if a fresh read finds no pause.
+    expect(pauseStops).toHaveBeenCalledTimes(1);
+    expect(leaveEndedWorkspace).not.toHaveBeenCalled();
+    // The next reads get the API's answer (402 seat_lapsed), which the edition's notice explains.
+    expect(invalidate).toHaveBeenCalledWith();
+    vi.advanceTimersByTime(120_000);
+    expect(StubSocket.instances.length).toBe(1);
+    expect(statuses.at(-1)).toBe('closed');
+  });
+
+  it('still reconnects after an ordinary drop', () => {
+    setup();
+    last().open();
+    last().drop(1006);
+    vi.advanceTimersByTime(2_000);
+    expect(StubSocket.instances.length).toBe(2);
+    expect(leaveEndedWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('opens no socket while an edition holds it, and reconnects once the hold is lifted', () => {
+    setup();
+    const release = holdRealtime();
+    last().drop(1006);
+    vi.advanceTimersByTime(120_000);
+    expect(StubSocket.instances.length).toBe(1);
+    release();
+    vi.advanceTimersByTime(30_000);
+    expect(StubSocket.instances.length).toBe(2);
   });
 });

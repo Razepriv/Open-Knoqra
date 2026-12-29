@@ -1,5 +1,7 @@
 import { expect, type Page, test } from '@playwright/test';
 import { timeline } from './contact-helpers';
+import { PROVIDES_NUMBERS } from './edition';
+import { isPageCode } from './entry';
 import { signUp } from './session';
 
 // Every call here runs on the fake provider: the browser's FakeVoiceClient posts provider events
@@ -41,6 +43,12 @@ const callButton = (page: Page) => dialer(page).getByRole('button', { name: 'Cal
 const callState = (page: Page) => liveCall(page).getByRole('status');
 const outcomeDialog = (page: Page) => page.getByRole('dialog', { name: 'How did it go?' });
 
+// The words under "This page could not load." (LOAD_FAILED_COPY in crash-screen.tsx).
+const RELOAD_AFTER_THE_CALL =
+  'KNOQRA may have been updated since this tab opened. Reload the page after your call.';
+const RELOAD_TO_TRY_AGAIN =
+  'KNOQRA may have been updated since this tab opened. Reload the page to try again.';
+
 test('call a contact with consent, hang up, log the outcome and see it on the timeline', async ({
   page,
 }) => {
@@ -52,9 +60,21 @@ test('call a contact with consent, hang up, log the outcome and see it on the ti
   await expect(dialer(page).getByText('Ines Duarte')).toBeVisible();
   await expect(dialer(page).getByText('Holds $0.10 while the call runs')).toBeVisible();
   await expect(dialer(page).getByLabel('Number to call')).toHaveValue('+1 202 555 0151');
+  // The fake client answers 1.2 s after it rings, and the local queue can hand both events over in
+  // one batch, so Ringing could pass unseen: hold the answer until the page has shown Ringing.
+  let answer: () => void = () => undefined;
+  const answerHeld = new Promise<void>((resolve) => {
+    answer = resolve;
+  });
+  await page.route(FAKE_EVENTS, async (route) => {
+    const { event } = route.request().postDataJSON() as { event: string };
+    if (event === 'answered') await answerHeld;
+    await route.continue();
+  });
   await callButton(page).click();
 
   await expect(callState(page)).toHaveText(/Ringing/, PIPELINE);
+  answer();
   await expect(callState(page)).toHaveText('Connected', PIPELINE);
   const timer = liveCall(page).getByRole('timer');
   await expect(timer).toHaveText(/^0:0[1-9]$/);
@@ -95,10 +115,22 @@ test('without a voice provider the dialer asks to set up calling and Call stays 
     }),
   );
   await page.goto('/calls?to=%2B12025550152');
+  await expect(callButton(page)).toBeDisabled();
+  if (PROVIDES_NUMBERS) {
+    // The edition sells the number: the way to calling is getting one, never a provider account.
+    await expect(
+      dialer(page).getByText('Calling is not set up. Get a number to place calls.'),
+    ).toBeVisible();
+    await expect(dialer(page).getByText(/Connect a provider/)).toHaveCount(0);
+    const link = dialer(page).getByRole('link', { name: 'Get a number' });
+    await expect(link).toHaveAttribute('href', '/numbers#get-a-number');
+    await link.click();
+    await expect(page).toHaveURL(/\/numbers#get-a-number$/);
+    return;
+  }
   await expect(
     dialer(page).getByText('Calling is not set up. Connect a provider in Settings to place calls.'),
   ).toBeVisible();
-  await expect(callButton(page)).toBeDisabled();
   const link = dialer(page).getByRole('link', { name: 'Open connectors' });
   await expect(link).toHaveAttribute('href', '/settings#connectors');
   await link.click();
@@ -183,6 +215,105 @@ test('the call dock follows the call to other pages and hangs up from there', as
   await expect(outcomeDialog(page)).toBeVisible(PIPELINE);
   await outcomeDialog(page).getByRole('button', { name: 'Skip' }).click();
   await expect(outcomeDialog(page)).toHaveCount(0);
+});
+
+test('leaving during a call asks first, and Stay keeps the page and the call', async ({ page }) => {
+  // Every beforeunload prompt is answered Stay (dismiss) until the call is over.
+  const asked: string[] = [];
+  page.on('dialog', (dialog) => {
+    asked.push(dialog.type());
+    void dialog.dismiss();
+  });
+  await signUp(page);
+  const id = await createContact(page, 'Ines Varga', '+1 202 555 0154');
+  await grantManualCall(page, id);
+  await page.goto(`/calls?contactId=${id}`);
+  await callButton(page).click();
+  await expect(callState(page)).toHaveText('Connected', PIPELINE);
+  const stayed = () => page.evaluate(() => (window as { stayed?: boolean }).stayed === true);
+  await page.evaluate(() => {
+    (window as { stayed?: boolean }).stayed = true;
+  });
+
+  // F5: the browser asks, and Stay keeps this page and its call.
+  void page.reload().catch(() => undefined);
+  await expect.poll(() => asked).toEqual(['beforeunload']);
+  expect(await stayed()).toBe(true);
+  await expect(callState(page)).toHaveText('Connected');
+
+  // A deploy removed the Contacts page's code: the router reloads to fetch the new build, the
+  // browser asks, and Stay keeps the page and the call. The page shows its outline until React
+  // renders it again (its retry, about 300 ms later), and from then on that it could not load and
+  // to reload after the call: never the crash screen, and no Reload button while the call runs.
+  const staleChunk = isPageCode('src/routes/_app/contacts.index.tsx');
+  await page.route(staleChunk, (route) => route.abort());
+  const nav = page.getByRole('navigation', { name: 'Primary' });
+  await nav.getByRole('link', { name: 'Contacts' }).click();
+  await expect.poll(() => asked).toEqual(['beforeunload', 'beforeunload']);
+  expect(await stayed()).toBe(true);
+  await expect(page).toHaveURL(/\/contacts$/);
+  const couldNotLoad = page.getByRole('heading', { name: 'This page could not load.' });
+  const reloadButton = page.getByRole('button', { name: 'Reload' });
+  await expect(couldNotLoad).toBeVisible();
+  await expect(page.getByText(RELOAD_AFTER_THE_CALL)).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'This page hit a problem.' })).toHaveCount(0);
+  await expect(reloadButton).toHaveCount(0);
+  const dock = page.getByRole('region', { name: 'Call in progress' });
+  await expect(dock).toContainText('Connected');
+  await dock.getByRole('button', { name: 'Hang up' }).click();
+  await expect(dock).toHaveCount(0, PIPELINE);
+  // The page does not reload as the call ends: the outcome prompt stays.
+  await expect(outcomeDialog(page)).toBeVisible(PIPELINE);
+  await outcomeDialog(page).getByRole('button', { name: 'Skip' }).click();
+  // The call is over: the page kept through it offers Reload, and still does not reload by itself.
+  await expect(page.getByText(RELOAD_TO_TRY_AGAIN)).toBeVisible();
+  await expect(reloadButton).toBeVisible();
+  expect(await stayed()).toBe(true);
+
+  // The file is still gone. After another page, opening Contacts again reloads the page once by
+  // itself, without asking; the file still fails after that reload, so the page offers Reload.
+  await nav.getByRole('link', { name: 'Calls' }).click();
+  await expect(page).toHaveURL(/\/calls$/);
+  await expect(dialer(page)).toBeVisible();
+  let contactsLoads = 0;
+  page.on('request', (request) => {
+    if (request.resourceType() !== 'document') return;
+    if (new URL(request.url()).pathname === '/contacts') contactsLoads += 1;
+  });
+  const reloaded = page.waitForEvent('domcontentloaded', PIPELINE);
+  await nav.getByRole('link', { name: 'Contacts' }).click();
+  await reloaded;
+  await expect(couldNotLoad).toBeVisible(PIPELINE);
+  expect(contactsLoads, 'one reload, then the Reload button').toBe(1);
+  expect(await stayed()).toBe(false);
+  expect(asked).toEqual(['beforeunload', 'beforeunload']);
+
+  // With the new file in place, Reload brings the page back.
+  await page.unroute(staleChunk);
+  await expect(reloadButton).toBeVisible();
+  await reloadButton.click();
+  await expect(
+    page.getByRole('list', { name: 'Contacts' }).getByRole('link', { name: /Ines Varga/ }),
+  ).toBeVisible(PIPELINE);
+  expect(contactsLoads).toBe(2);
+  expect(asked).toEqual(['beforeunload', 'beforeunload']);
+});
+
+test('after a reload a live call offers no Mute or Hang up, which could not reach it', async ({
+  page,
+}) => {
+  await signUp(page);
+  await page.goto('/calls');
+  await dialer(page).getByLabel('Number to call').fill('+1 202 555 0171');
+  await dialer(page).getByRole('checkbox', { name: "I'm authorized to call this number" }).check();
+  await callButton(page).click();
+  await expect(callState(page)).toHaveText('Connected', PIPELINE);
+  await expect(liveCall(page).getByRole('button', { name: 'Mute' })).toBeVisible();
+  page.on('dialog', (dialog) => void dialog.accept());
+  await page.reload();
+  await expect(liveCall(page)).toContainText('This call is on another device or tab.', PIPELINE);
+  await expect(liveCall(page).getByRole('button', { name: 'Mute' })).toHaveCount(0);
+  await expect(liveCall(page).getByRole('button', { name: 'Hang up' })).toHaveCount(0);
 });
 
 test('the dialer works from the keyboard: type digits, Enter dials, Escape clears', async ({
@@ -379,6 +510,16 @@ async function dialAndHold(page: Page, to: string, completed: 'pass' | 'swallow'
   await callButton(page).click();
   await expect(callState(page)).toHaveText('Calling…', PIPELINE);
   await expect.poll(() => sent.some((item) => item.event === 'ringing')).toBe(true);
+  // The leg's `initiated` event reaches the call through the queue. Hang up only once the API has
+  // bound the call to its leg (`initiating`), so each spec hangs up a call whose leg exists and
+  // takes the same path on every run. A cancel that lands while the leg is being bound ends that
+  // leg too; apps/api/test/call-pipeline.test.ts covers that race.
+  await expect
+    .poll(async () => {
+      const response = await page.request.get('/api/v1/calls/active');
+      return ((await response.json()) as ApiEnvelope<{ state: string } | null>).data?.state;
+    }, PIPELINE)
+    .toBe('initiating');
   return { sent, cancels, release };
 }
 

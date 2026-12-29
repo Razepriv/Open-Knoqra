@@ -3,11 +3,14 @@ import type { DeskExtension } from '../extensions';
 import {
   editionProvidesNumbers,
   firstStepToDo,
+  GET_NUMBER_LABEL,
   initialStep,
   isFakeProvider,
   nextStep,
+  offersOwnProvider,
   ownProviderActions,
   parseSetupStep,
+  phoneLine,
   resumePoint,
   SETUP_STEP_LABELS,
   SETUP_STEPS,
@@ -203,5 +206,35 @@ describe('ownProviderActions', () => {
     expect(ownProviderActions({ credentialSource: 'managed', checks: credential('pass') })).toBe(
       false,
     );
+  });
+});
+
+describe('phoneLine and offersOwnProvider', () => {
+  it('asks every workspace to connect its own provider in the open-source build', () => {
+    for (const source of [null, 'own', 'managed', undefined] as const) {
+      expect(phoneLine(source)).toBe('own_provider');
+      expect(offersOwnProvider(source)).toBe(true);
+    }
+  });
+
+  it('keeps an own connection as it is where the edition provides numbers', () => {
+    withNumbers();
+    expect(phoneLine('own')).toBe('own_provider');
+    expect(offersOwnProvider('own')).toBe(true);
+  });
+
+  it('never asks a workspace without its own connection to connect one there', () => {
+    withNumbers();
+    expect(phoneLine(null)).toBe('get_number');
+    // Not known yet (loading, or the setup failed to load) counts as none.
+    expect(phoneLine(undefined)).toBe('get_number');
+    expect(phoneLine('managed')).toBe('edition_number');
+    for (const source of [null, undefined, 'managed'] as const) {
+      expect(offersOwnProvider(source)).toBe(false);
+    }
+  });
+
+  it('names the way to a number after the edition', () => {
+    expect(GET_NUMBER_LABEL).toBe('Get a KNOQRA number');
   });
 });

@@ -96,6 +96,13 @@ describe('purchaseFailure', () => {
     expect(purchaseFailure(new ApiError(409, 'gone', 'quote_invalid')).searchAgain).toBe(true);
   });
 
+  it('says why the server refused', () => {
+    expect(purchaseFailure(new ApiError(403, 'This workspace is paused.', 'forbidden'))).toEqual({
+      message: 'This workspace is paused.',
+      searchAgain: false,
+    });
+  });
+
   it('asks to wait a minute when the purchase limit is reached', () => {
     expect(purchaseFailure(new ApiError(429, 'x', 'rate_limited'))).toEqual({
       message: 'Too many tries. Wait a minute and try again.',

@@ -10,6 +10,11 @@ export const REALTIME_SESSION_HEADER = 'x-knoqra-session';
 export const REALTIME_SESSION_EXPIRES_HEADER = 'x-knoqra-session-expires';
 /** Header the Worker route sets with when that session was created, in milliseconds since 1970. */
 export const REALTIME_SESSION_CREATED_HEADER = 'x-knoqra-session-created';
+/**
+ * Header the Worker route sets with when it checked the caller's membership (and, on Cloud, their
+ * seat), in milliseconds since 1970, so the object can refuse an upgrade checked before a removal.
+ */
+export const REALTIME_CHECKED_HEADER = 'x-knoqra-checked';
 
 /**
  * Close code a socket gets when its session has ended: signed out, revoked, ended by a password
@@ -105,4 +110,28 @@ export function closeUserSockets(
   return eachWorkspace(env, orgIds, 'realtime.close_user_failed', (stub) =>
     stub.closeUser(userId, endedBefore),
   );
+}
+
+/** The close code a socket gets when its user stops being a member of the workspace. */
+export const MEMBERSHIP_ENDED_CODE = 4403;
+
+/**
+ * Closes every realtime socket `userId` holds on `orgId`, right after their membership ended (a
+ * removal), so no further frames reach them. It also records the moment for a few minutes, so an
+ * upgrade whose membership check ran before the removal but arrives after it is refused; a
+ * reconnect checked later goes through the usual membership check, so a member added back can
+ * connect at once. Editions pass their own `code`. Best effort: a failure is logged (org id only), never thrown.
+ */
+export async function disconnectUser(
+  env: Env,
+  orgId: string,
+  userId: string,
+  code: number = MEMBERSHIP_ENDED_CODE,
+): Promise<void> {
+  try {
+    const stub = env.ORG_REALTIME.get(env.ORG_REALTIME.idFromName(orgId));
+    await stub.disconnectUser(userId, code);
+  } catch (error) {
+    logger.error('realtime.disconnect_failed', { orgId, error });
+  }
 }

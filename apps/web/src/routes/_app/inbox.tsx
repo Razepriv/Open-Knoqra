@@ -1,5 +1,6 @@
 import { Panel, Reveal, Skeleton } from '@knoqra/ui';
 import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { ArrowLeft } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { FormAlert } from '../../components/form-alert';
 import { InboxPageSkeleton } from '../../components/inbox/inbox-skeletons';
@@ -7,6 +8,8 @@ import { TemplatesDialog } from '../../components/inbox/templates-dialog';
 import { ThreadList } from '../../components/inbox/thread-list';
 import { ThreadView } from '../../components/inbox/thread-view';
 import { type InboxFilter, useOpenConversation } from '../../lib/inbox';
+import { focusRing } from '../../lib/ui-classes';
+import { RAIL_COLUMN_QUERY, useMediaQuery } from '../../lib/use-media-query';
 
 interface InboxSearch {
   thread?: string;
@@ -38,8 +41,39 @@ export const Route = createFileRoute('/_app/inbox')({
   staticData: { title: 'Inbox' },
   validateSearch: validateInboxSearch,
   component: InboxPage,
-  pendingComponent: InboxPageSkeleton,
+  pendingComponent: InboxPending,
 });
+
+function InboxPending() {
+  return <InboxPageSkeleton thread={Route.useSearch().thread !== undefined} />;
+}
+
+/**
+ * Below 1024px the list and the thread take turns, so the focus moves with them: to the way back
+ * when a thread opens, to its row when it closes (the button or the browser's Back). Not on load.
+ */
+function useNarrowFocus(thread: string | undefined) {
+  const list = useRef<HTMLDivElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const shown = useRef(thread);
+  const wide = useMediaQuery(RAIL_COLUMN_QUERY);
+  useEffect(() => {
+    const before = shown.current;
+    shown.current = thread;
+    if (wide || before === thread) return;
+    if (thread) {
+      back.current?.focus();
+      return;
+    }
+    const rows = list.current?.querySelectorAll<HTMLElement>('[data-conversation-id]') ?? [];
+    const row = Array.from(rows).find((each) => each.dataset.conversationId === before);
+    row?.focus();
+    // The router scrolls a new address to the top just after this, so the row is brought back.
+    const frame = requestAnimationFrame(() => row?.scrollIntoView?.({ block: 'center' }));
+    return () => cancelAnimationFrame(frame);
+  }, [thread, wide]);
+  return { list, back };
+}
 
 /**
  * Opens `?contact=&channel=` once, then swaps the address for `?thread=`. On failure the link
@@ -93,6 +127,7 @@ function InboxPage() {
   const navigate = useNavigate({ from: Route.fullPath });
   const openFailed = useOpenFromLink(contact, channel, thread);
   const [templatesOpen, setTemplatesOpen] = useState(false);
+  const { list, back } = useNarrowFocus(thread);
   const templatesReturn = useRef<() => HTMLElement | null>(() => null);
   const openTemplates = (returnFocus: () => HTMLElement | null) => {
     templatesReturn.current = returnFocus;
@@ -100,33 +135,54 @@ function InboxPage() {
   };
 
   return (
-    <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[330px_minmax(0,1fr)]">
-      <ThreadList
-        filter={filter}
-        selectedId={thread}
-        onOpenTemplates={openTemplates}
-        onFilterChange={(next) =>
-          void navigate({
-            search: (prev) => ({
-              ...(prev.thread ? { thread: prev.thread } : {}),
-              ...(next === 'all' ? {} : { filter: next }),
-            }),
-            replace: true,
-          })
-        }
-        onSelect={(id) =>
-          void navigate({
-            search: (prev) => ({ ...(prev.filter ? { filter: prev.filter } : {}), thread: id }),
-          })
-        }
-      />
+    <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[330px_minmax(0,1fr)]">
+      {/* Kept mounted behind an open thread: its search, pages and scroll are there on the way back. */}
+      <div ref={list} className={thread ? 'contents max-lg:hidden' : 'contents'}>
+        <ThreadList
+          filter={filter}
+          selectedId={thread}
+          onOpenTemplates={openTemplates}
+          onFilterChange={(next) =>
+            void navigate({
+              search: (prev) => ({
+                ...(prev.thread ? { thread: prev.thread } : {}),
+                ...(next === 'all' ? {} : { filter: next }),
+              }),
+              replace: true,
+            })
+          }
+          onSelect={(id) =>
+            void navigate({
+              search: (prev) => ({ ...(prev.filter ? { filter: prev.filter } : {}), thread: id }),
+            })
+          }
+        />
+      </div>
       {thread ? (
-        // Keyed so another thread starts with a fresh composer, tab and scroll position.
-        <ThreadView key={thread} conversationId={thread} onManageTemplates={openTemplates} />
+        <div className="flex min-w-0 flex-col gap-2 lg:contents">
+          <button
+            ref={back}
+            type="button"
+            onClick={() =>
+              void navigate({
+                search: (prev) => (prev.filter ? { filter: prev.filter } : {}),
+              })
+            }
+            className={`inline-flex min-h-9 cursor-pointer items-center gap-2 self-start rounded-full px-2 py-1 font-medium text-[13px] lg:hidden ${focusRing}`}
+          >
+            <ArrowLeft size={15} strokeWidth={1.75} aria-hidden="true" />
+            All conversations
+          </button>
+          {/* Keyed so another thread starts with a fresh composer, tab and scroll position. */}
+          <ThreadView key={thread} conversationId={thread} onManageTemplates={openTemplates} />
+        </div>
       ) : (
         <Panel
           aria-label="Conversation"
-          className="flex min-h-[240px] flex-col items-center justify-center gap-4 p-8 text-[15px] text-[color:var(--muted)]"
+          // On a narrow screen this is below the list: what a contact's link is doing goes above it.
+          className={`flex min-h-[240px] flex-col items-center justify-center gap-4 p-8 text-[15px] text-[color:var(--muted)] ${
+            openFailed || (contact && channel) ? 'max-lg:order-first max-lg:min-h-0' : ''
+          }`}
         >
           {openFailed ? (
             <FormAlert message="Could not open this conversation. Try again from the contact." />

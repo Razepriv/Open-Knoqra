@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "knoqra": {
+      "type": "http",
+      "url": "https://app.knoqra.app/api/mcp"
+    }
+  }
+}

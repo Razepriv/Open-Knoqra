@@ -84,6 +84,16 @@ export function SecurityBodySkeleton({ label }: { label?: string }) {
   );
 }
 
+/** The Passkeys body while it loads: one line, as "No passkeys yet." (most accounts have none). */
+export function PasskeysBodySkeleton({ label }: { label?: string }) {
+  return (
+    <div className="flex flex-col">
+      {label ? <SkeletonStatus label={label} /> : null}
+      <SkeletonText widths={['34%']} lineHeight={21} />
+    </div>
+  );
+}
+
 /** Signed-in devices as SessionItem draws them. */
 export function SessionsBodySkeleton({ label, rows = 1 }: { label?: string; rows?: number }) {
   return (

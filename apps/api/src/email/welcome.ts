@@ -1,6 +1,7 @@
 import { type Database, organization, phoneNumber, withTenant } from '@knoqra/db';
 import { and, asc, eq } from 'drizzle-orm';
 import type { Env } from '../env';
+import type { WelcomeSteps } from '../extensions';
 import type { EmailSender } from '../lib/email';
 import { logger } from '../lib/logger';
 import { editionOf } from '../license/edition';
@@ -35,6 +36,8 @@ export interface WelcomeFacts {
   workspaceName: string;
   plan: string | null;
   number: string | null;
+  /** The edition's button and steps (`ApiExtension.welcomeSteps`); null sends the core's. */
+  steps: WelcomeSteps | null;
 }
 
 /**
@@ -65,10 +68,17 @@ export async function welcomeFacts(
       break;
     }
     if (plan === null && editionOf(env) === 'selfhost') plan = 'Self-hosted';
+    const formatted = number ? formatNumber(number.e164) : null;
+    let steps: WelcomeSteps | null = null;
+    for (const extension of env.EXTENSIONS ?? []) {
+      steps = (await extension.welcomeSteps?.(tx, env, { number: formatted })) ?? null;
+      if (steps) break;
+    }
     return {
       workspaceName: org?.name ?? 'Your workspace',
       plan,
-      number: number ? formatNumber(number.e164) : null,
+      number: formatted,
+      steps,
     };
   });
 }

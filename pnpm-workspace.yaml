@@ -1,3 +1,10 @@
 packages:
   - apps/*
   - packages/*
+
+# Patched versions of packages reached only through others (pnpm audit --prod). Remove an entry
+# once the parent package asks for a patched version itself.
+overrides:
+  "ws@>=8.0.0 <8.23.0": "^8.23.0"
+  "websocket-driver@<0.8.3": "^0.8.3"
+  "minimatch@>=11.0.6 <=11.0.9": "^11.0.10"

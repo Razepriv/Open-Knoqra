@@ -131,6 +131,17 @@ describe('GET /api/health/deep', () => {
     });
   });
 
+  it('lets a member whose roles include admin see system status', async () => {
+    const cookie = await signUp(uniqueEmail('health-multi'));
+    const me = (await (await get('/api/v1/me', cookie)).json()) as {
+      data: { user: { id: string } };
+    };
+    await withAdminDb((db) =>
+      db.update(member).set({ role: 'member, admin' }).where(eq(member.userId, me.data.user.id)),
+    );
+    expect((await get('/api/health/deep', cookie)).status).toBe(200);
+  });
+
   it('reads the queue as degraded when an event waits for 10 minutes', async () => {
     const id = `pe_health_${crypto.randomUUID()}`;
     insertedEvents.push(id);

@@ -198,6 +198,7 @@ export const voicemail = pgTable(
       foreignColumns: [call.organizationId, call.id],
     }).onDelete('cascade'),
     unique('voicemail_call_id_unique').on(table.callId),
+    unique('voicemail_organization_id_id_unique').on(table.organizationId, table.id),
     // The voicemail list (M6c): newest first, matching its ORDER BY created_at desc, id desc.
     index('voicemail_org_created_idx').on(
       table.organizationId,

@@ -37,6 +37,8 @@ const trimmed = (pathname: string): string => pathname.replace(/\/+$/, '') || '/
 /** The auth page a path belongs to, or null for a signed-in page. A trailing slash is ignored. */
 export function authSkeletonFor(pathname: string): AuthSkeletonId | null {
   const page = trimmed(pathname).slice(1);
+  // The public invite page (`/invite/<token>`) opens on the sign-in outline: most visitors are signed out.
+  if (/^invite\/[^/]+$/.test(page)) return 'sign-in';
   return AUTH_IDS.find((id) => id === page) ?? null;
 }
 
@@ -47,6 +49,7 @@ const PAGES: Readonly<Record<string, AppSkeletonId>> = {
   '/contacts/import': 'contacts-import',
   '/settings': 'settings',
   '/calls': 'calls',
+  '/dialer': 'calls',
   '/usage': 'usage',
   '/numbers': 'numbers',
   '/setup': 'setup',

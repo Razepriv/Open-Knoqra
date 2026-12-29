@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { type RemoteAudio, type TelnyxClientCtor, TelnyxVoiceClient } from './telnyx-voice-client';
 import { VoiceError } from './voice-client';
 
@@ -18,9 +18,10 @@ class StubClient {
   mode = 'telnyx.ready';
   handlers = new Map<string, Handler>();
   call = new StubCall();
+  calls: Record<string, StubCall> = {};
   disconnected = false;
   newCall = vi.fn((_options: unknown) => this.call);
-  constructor(readonly options: { login_token: string }) {
+  constructor(readonly options: Record<string, unknown>) {
     StubClient.last = this;
   }
   on(event: string, handler: Handler) {
@@ -44,7 +45,7 @@ class StubClient {
 
 function harness(mode = 'telnyx.ready') {
   class Ctor extends StubClient {
-    constructor(options: { login_token: string }) {
+    constructor(options: Record<string, unknown>) {
       super(options);
       this.mode = mode;
     }
@@ -70,9 +71,15 @@ async function connected() {
 }
 
 describe('TelnyxVoiceClient', () => {
-  it('connects with the login token once the SDK is ready', async () => {
+  it('connects with the login token once the SDK is ready, leaving unload hangups to us', async () => {
     const { stub } = await connected();
-    expect(stub.options).toEqual({ login_token: 'jwt-token' });
+    expect(stub.options).toEqual({
+      login_token: 'jwt-token',
+      hangupOnBeforeUnload: false,
+      ringtoneFile: '/ringtone.wav',
+      ringbackFile: '/ringback.wav',
+      pushWhenActive: false,
+    });
   });
 
   it('fails connect_failed when the SDK reports an error', async () => {
@@ -132,6 +139,25 @@ describe('TelnyxVoiceClient', () => {
     expect(onError).toHaveBeenCalledTimes(2);
     expect(onError.mock.calls[0]?.[0]).toMatchObject({ code: 'connect_failed' });
   });
+
+  it.each([45003, 45004, 46001, 46002, 46003])(
+    'reports a line the SDK gave up on (%i) through onLineLost, not onError',
+    async (code) => {
+      const h = harness();
+      const onError = vi.fn();
+      const onLineLost = vi.fn();
+      const loadSdk = async () => ({ TelnyxRTC: h.Ctor });
+      const client = new TelnyxVoiceClient({ loadSdk, onError, onLineLost });
+      await client.connect({ provider: 'telnyx', token: 't' });
+      // A dropped socket is not a lost line: the SDK reconnects by itself.
+      h.instance().emit('telnyx.error', { error: { code: 45002 } });
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onLineLost).not.toHaveBeenCalled();
+      h.instance().emit('telnyx.error', { error: { code } });
+      expect(onError).toHaveBeenCalledTimes(1);
+      expect(onLineLost).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it('forgets a call the SDK says has hung up or been destroyed', async () => {
     const { client, stub } = await connected();
@@ -406,5 +432,44 @@ describe('TelnyxVoiceClient leg end', () => {
       call: Object.assign(other, { state: 'hangup' }),
     });
     expect(onCallEnded).not.toHaveBeenCalled();
+  });
+});
+
+describe('TelnyxVoiceClient when the page goes away', () => {
+  const stored = new Map<string, string>();
+
+  beforeEach(() => {
+    stored.clear();
+    vi.stubGlobal('window', new EventTarget());
+    vi.stubGlobal('sessionStorage', {
+      removeItem: (key: string) => {
+        stored.delete(key);
+      },
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('hangs up every call and forgets the session the SDK would resume', async () => {
+    const { stub } = await connected();
+    const ringing = new StubCall();
+    stub.calls = { live: stub.call, ringing };
+    for (const key of ['telnyx-voice-sdk-session-id', 'telnyx-voice-sdk-active-calls', 'kept']) {
+      stored.set(key, 'x');
+    }
+    window.dispatchEvent(new Event('pagehide'));
+    expect(stub.call.hangup).toHaveBeenCalledTimes(1);
+    expect(ringing.hangup).toHaveBeenCalledTimes(1);
+    expect([...stored.keys()]).toEqual(['kept']);
+  });
+
+  it('does nothing once disconnected', async () => {
+    const { client, stub } = await connected();
+    stub.calls = { live: stub.call };
+    client.disconnect();
+    window.dispatchEvent(new Event('pagehide'));
+    expect(stub.call.hangup).not.toHaveBeenCalled();
   });
 });

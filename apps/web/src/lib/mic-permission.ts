@@ -1,6 +1,7 @@
 import { useCallback, useSyncExternalStore } from 'react';
 
-export type MicState = 'granted' | 'prompt' | 'denied' | 'unsupported';
+/** `checking` until the browser has answered the first permission query. */
+export type MicState = 'checking' | 'granted' | 'prompt' | 'denied' | 'unsupported';
 
 interface PermissionStatusLike extends EventTarget {
   state: string;
@@ -32,10 +33,11 @@ function toMicState(value: string): MicState {
 
 /**
  * The microphone permission as an external store. It reads `navigator.permissions` and follows its
- * `change` event while anyone is subscribed; where the API is missing it is `unsupported`.
+ * `change` event while anyone is subscribed; where the API is missing it is `unsupported`. Until the
+ * first query answers it is `checking`, so nothing offers a step the browser may already have done.
  */
 export function createMicPermissionStore(nav: MicNavigator): MicPermissionStore {
-  let state: MicState = nav.permissions ? 'prompt' : 'unsupported';
+  let state: MicState = nav.permissions ? 'checking' : 'unsupported';
   const listeners = new Set<() => void>();
   let detach: (() => void) | null = null;
   let generation = 0;

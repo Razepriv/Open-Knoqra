@@ -13,6 +13,13 @@ export interface Env {
   DATABASE_URL?: string;
   BETTER_AUTH_SECRET: string;
   BETTER_AUTH_URL: string;
+  /**
+   * Optional passkey relying-party ID: the host of BETTER_AUTH_URL or a parent domain of it, for
+   * example `example.com` for a Desk at `app.example.com`, so the same passkeys also work on the
+   * other hosts of that domain and in a mobile app tied to it. Unset (or not such a domain): the
+   * host of BETTER_AUTH_URL. Changing it later makes every saved passkey stop working.
+   */
+  PASSKEY_RP_ID?: string;
   /** Staging and development only. Absent (or APP_ENV=production) means `/webhooks/fake` is a 404. */
   FAKE_WEBHOOK_SECRET?: string;
   /** Staging and production secret: Resend API key. Without it (and EMAIL_FROM) no mail is sent. */
@@ -52,6 +59,24 @@ export interface Env {
    * without OPENAI_SIWC_CLIENT_ID the flag does nothing.
    */
   OTTO_CHATGPT_SIGNIN?: string;
+  /**
+   * Feature flag: `on` makes account deletion (`DELETE /api/v1/me`) ask a user with two-factor on
+   * for a code from the authenticator app or a backup code besides the password
+   * (account/second-factor.ts). Unset, blank or `off` keeps the password alone; anything else is
+   * off too and logged. Switch it on only once the app builds people use can ask for the code.
+   */
+  ACCOUNT_DELETE_TWO_FACTOR?: string;
+  /**
+   * Feature flag: `on` makes turning two-factor off, new backup codes and adding a passkey need a
+   * code typed for that change (`POST /api/v1/me/two-factor/step-up`, auth/step-up.ts), besides
+   * the password.
+   * It also refuses code checks a signed-in user no longer needs, as ACCOUNT_DELETE_TWO_FACTOR does,
+   * removes every trusted device when two-factor is turned off, and emails the account address
+   * after each change. Unset, blank or `off` keeps the password alone; anything else is off too
+   * and logged. Switch it on only once the Desk that asks for the code is deployed, in Settings,
+   * Security and in Settings, Passkeys.
+   */
+  TWO_FACTOR_STEP_UP?: string;
   /** Var: the OAuth client id OpenAI issued for "Sign in with ChatGPT" (`oaiapp_...`). Public. */
   OPENAI_SIWC_CLIENT_ID?: string;
   /** Secret, optional: the client secret, if OpenAI issued one with the client id. */
@@ -61,6 +86,12 @@ export interface Env {
    * provider (US texting registration for SMS, Meta's approval for WhatsApp). Ignored if set.
    */
   SMS_10DLC_APPROVED?: string;
+  /**
+   * KNOQRA's own SMS numbers that answer HELP and INFO texts (messaging/help-reply.ts), as
+   * comma-separated E.164: the numbers on KNOQRA's registered US texting campaign. Any other
+   * number, every customer workspace's included, answers nothing. Unset: no number answers.
+   */
+  SMS_HELP_REPLY_FROM?: string;
   /** Retired, like SMS_10DLC_APPROVED: WhatsApp approval is read per workspace. Ignored if set. */
   WHATSAPP_META_APPROVED?: string;
   /**

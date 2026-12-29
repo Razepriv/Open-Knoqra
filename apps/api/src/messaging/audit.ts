@@ -12,6 +12,11 @@ export type MessagingAuditAction =
   | 'template.approve'
   | 'template.reset_approval'
   | 'template.sync'
+  | 'template.submit'
+  | 'template.edit'
+  | 'template.delete'
+  | 'template.reserve'
+  | 'template.release'
   | 'sandbox.update'
   | 'sender.update'
   | 'attachment.upload'
@@ -20,6 +25,9 @@ export type MessagingAuditAction =
   | 'sms_registration.otp'
   | 'whatsapp.sync'
   | 'whatsapp.signup';
+
+/** Who an audit row is for: a person, or no one (`userId` null) for KNOQRA's own automatic sends. */
+export type AuditActor = Pick<Tenant, 'orgId'> & { userId: string | null };
 
 export interface MessagingAuditInput {
   action: MessagingAuditAction;
@@ -36,7 +44,7 @@ export interface MessagingAuditInput {
   metadata?: Record<string, unknown>;
 }
 
-export function insertMessagingAudit(tx: Tx, tenant: Tenant, input: MessagingAuditInput) {
+export function insertMessagingAudit(tx: Tx, tenant: AuditActor, input: MessagingAuditInput) {
   return tx.insert(auditEvent).values({
     organizationId: tenant.orgId,
     actorUserId: tenant.userId,

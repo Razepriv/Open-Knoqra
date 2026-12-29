@@ -8,6 +8,9 @@ import { signUp } from './session';
 const ARCHIVED_NAME = 'Greta Lindqvist';
 
 test('the seeded workspace renders and the page guards stay quiet', async ({ page }) => {
+  // It signs up, seeds a whole workspace through the API and opens seven pages: on a shared
+  // machine that outlasts the 30 s default, as the other seeded suites' budgets allow for.
+  test.setTimeout(90_000);
   const watch = watchPage(page, EXPECTED_RESPONSES);
   await signUp(page);
   const seed = await seedWorkspace(page.request);
@@ -27,7 +30,9 @@ test('the seeded workspace renders and the page guards stay quiet', async ({ pag
 
   await page.goto(`/contacts/${seed.mergeTarget}`);
   await page.getByRole('button', { name: 'Show merge history' }).click();
-  await expect(page.getByText(/Merged Dev Okonkwo into this contact/)).toBeVisible();
+  // The timeline carries the same merge event: read the history in the provenance block only.
+  const provenance = page.getByRole('button', { name: 'Hide merge history' }).locator('..');
+  await expect(provenance.getByText(/Merged Dev Okonkwo into this contact/)).toBeVisible();
 
   await page.goto(`/contacts/${seed.full}`);
   await expect(page.getByText('Wants a quote for 40 m2 of tile.')).toBeVisible();

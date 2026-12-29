@@ -5,7 +5,9 @@ export type VoiceErrorCode =
   | 'mic_unavailable'
   | 'connect_failed'
   | 'dial_failed'
-  | 'hangup_failed';
+  | 'hangup_failed'
+  /** Answer was pressed, but the server's record of the ringing call has not turned up yet. */
+  | 'answer_not_ready';
 
 export class VoiceError extends Error {
   readonly code: VoiceErrorCode;
@@ -46,6 +48,14 @@ export interface CallAudioStreams {
 
 export const NO_CALL_AUDIO: CallAudioStreams = { local: null, remote: null };
 
+/** A call that is ringing on this browser's line: who it says it is from. */
+export interface IncomingInvite {
+  /** The caller's number, as the provider sent it (E.164 when it can be). */
+  from: string;
+  /** The caller's name when the provider sent one. */
+  name: string | null;
+}
+
 /** One browser phone line. The server learns about call progress from provider events, not from here. */
 export interface VoiceClient {
   connect(cred: VoiceCredential): Promise<void>;
@@ -57,6 +67,18 @@ export interface VoiceClient {
   disconnect(): void;
   /** The live call's audio streams; optional, and all null when there is no live call. */
   audioStreams?(): CallAudioStreams;
+  /** True while a call is ringing on this line (the provider's invite arrived). Optional. */
+  hasIncoming?(): boolean;
+  /**
+   * Answers the ringing call on the line. The session calls it only after the server's
+   * `POST /calls/{id}/answer` (which holds the call's first minutes), with that record's id.
+   * `callId` may be null only for a caller that names the record later with `attachCall`. Optional.
+   */
+  answerIncoming?(callId: string | null): Promise<void>;
+  /** Names the live call's server record, once it is known after `answerIncoming(null)`. */
+  attachCall?(callId: string): void;
+  /** Rejects the ringing call. Optional. */
+  declineIncoming?(): void;
 }
 
 /** The slice of `navigator.mediaDevices.getUserMedia` the clients use. */

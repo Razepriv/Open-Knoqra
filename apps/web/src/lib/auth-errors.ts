@@ -44,7 +44,26 @@ export const copy = {
   twoFactorInvalid: "That code didn't work. Check it and try again.",
   twoFactorExpired: 'That sign-in timed out. Go back and sign in again.',
   twoFactorFailed: 'We could not check that code. Try again in a moment.',
+  twoFactorAlreadySignedIn: 'You are already signed in. Reload the page to go on.',
+  twoFactorOnElsewhere: 'Two-factor sign-in is already on. Reload the page to see it.',
+  twoFactorOnSaveNewCodes:
+    'Two-factor sign-in is on. Reload the page, then choose New backup codes to save a fresh set.',
   securityFailed: 'We could not make that change. Try again in a moment.',
+  twoFactorSignInFirst:
+    'Sign out, then sign in again with your two-factor code. Then you can make this change.',
+  twoFactorCodeNeeded: 'Enter a code from your authenticator app, or a backup code.',
+  twoFactorCodeWrong: 'That code is not right. Try again, or use a backup code.',
+  twoFactorCodeHint:
+    'The 6-digit code your app shows now, or a backup code. A backup code is used up.',
+  twoFactorLostHelp:
+    'Lost your authenticator app and every backup code? Contact support to reset two-factor sign-in.',
+  twoFactorNoCodesLeft:
+    'This works only right after you sign in with your last backup code. Otherwise enter a code.',
+  twoFactorOffElsewhere: 'Two-factor sign-in is already off. Reload the page to see it.',
+  twoFactorOnUnconfirmed:
+    "We haven't heard back yet, so two-factor may already be on. Reload the page to check. If it is on, choose New backup codes to save a fresh set.",
+  twoFactorOffUnconfirmed:
+    "We haven't heard back yet, so two-factor may already be off. Reload the page to check.",
   confirmEmailFirst:
     'Confirm your email address first: open the link we emailed you, then set up two-factor.',
   confirmEmailSent:
@@ -54,7 +73,7 @@ export const copy = {
   confirmLinkSendFailed: 'We could not send the link. Try again in a moment.',
   emailConfirmed: 'Your email address is confirmed.',
   confirmLinkInvalid:
-    'This confirmation link is invalid or has expired. Your account works as before. To get a new link, sign in and choose Email me a link at the top of your desk.',
+    'This confirmation link is invalid or has expired. Your account works as before. To get a new link, sign in and choose Send a confirmation email at the top of your desk.',
   confirmLinkIncomplete:
     'This confirmation link is incomplete. Open it again from the email, or copy all of it.',
   confirmFailed: 'We could not confirm your email. Try again in a moment.',
@@ -64,7 +83,28 @@ export const copy = {
   resetSent: 'If an account exists, a reset link is on its way.',
   resetRequestFailed: 'We could not send that. Try again in a moment.',
   resetDone: 'Password updated. Sign in with your new password.',
+  passkeyNotFound:
+    "That passkey isn't saved on a KNOQRA account. Sign in with your password, then add it in Settings.",
+  passkeySignInFailed: 'We could not sign you in with a passkey. Try again, or use your password.',
+  passkeyAddCancelled: 'No passkey was added. Try again when you are ready.',
+  passkeyAlreadyAdded: 'This device already has a passkey for your account.',
+  passkeyDeviceFailed:
+    "This browser couldn't make a passkey. Try another browser, or add one from your phone.",
+  passkeyPasswordFirst: 'Enter your password again to add a passkey.',
+  passkeyTwoFactorFirst:
+    'Sign out, then sign in again with your two-factor code. Then you can add a passkey.',
+  passkeyNotFresh: 'For your safety, sign out and sign in again, then add the passkey.',
+  passkeyAddFailed: 'We could not add that passkey. Try again in a moment.',
+  passkeyRemoveFailed: 'We could not remove that passkey. Try again in a moment.',
 } as const;
+
+/**
+ * Codes for a passkey step the browser or device did not finish (lib/passkeys.ts). The server's
+ * own codes come from Better Auth and apps/api/src/auth/passkeys.ts.
+ */
+export const PASSKEY_CANCELLED = 'PASSKEY_CANCELLED';
+export const PASSKEY_ALREADY_ADDED = 'PASSKEY_ALREADY_ADDED';
+export const PASSKEY_DEVICE_FAILED = 'PASSKEY_DEVICE_FAILED';
 
 // NUL and the other C0 control characters except tab, line feed and carriage return: the same
 // set as the API's `isSafeText` (apps/api/src/lib/schemas.ts), which refuses them with a 400.
@@ -132,6 +172,10 @@ export function twoFactorErrorMessage(error: AuthErrorLike): string {
   if (error.status === 429) return error.error?.message || copy.tooManyAttempts;
   if (error.code && LOCKED_ERRORS.has(error.code)) return copy.tooManyAttempts;
   if (error.code === 'INVALID_TWO_FACTOR_COOKIE') return copy.twoFactorExpired;
+  // A code sent again after the first one signed this browser in (a slow answer, or another tab).
+  // During setup, Settings, Security treats the same answer as done only after an earlier code of
+  // that setup got no answer, and otherwise says it was turned on elsewhere (security-section.tsx).
+  if (error.code === 'TWO_FACTOR_ALREADY_ON') return copy.twoFactorAlreadySignedIn;
   if (error.code && TWO_FACTOR_CODE_ERRORS.has(error.code)) return copy.twoFactorInvalid;
   // The first code finishes a two-factor setup, which the API allows only for a confirmed email.
   if (error.code === 'EMAIL_NOT_VERIFIED') return copy.confirmEmailFirst;
@@ -140,11 +184,73 @@ export function twoFactorErrorMessage(error: AuthErrorLike): string {
 
 /** A password-confirmed security action (enable, disable, new backup codes) that failed. */
 export function securityErrorMessage(error: AuthErrorLike): string {
-  if (error.status === 429) return copy.tooManyAttempts;
+  // A 429 carries the API's own wording, which names the wait (15 minutes for locked codes).
+  if (error.status === 429) return error.error?.message || copy.tooManyAttempts;
+  // Turning two-factor off or new backup codes need a code typed for that change (the server's
+  // TWO_FACTOR_STEP_UP switch): Settings, Security then shows the code field.
+  if (error.code === 'TWO_FACTOR_CODE_REQUIRED') return copy.twoFactorCodeNeeded;
   if (error.code === 'INVALID_PASSWORD') return copy.passwordIncorrect;
+  // New backup codes or turning two-factor off need a sign-in that passed two-factor.
+  if (error.code === 'TWO_FACTOR_SIGN_IN_REQUIRED') return copy.twoFactorSignInFirst;
   // The API turns on two-factor only for a confirmed email address.
   if (error.code === 'EMAIL_NOT_VERIFIED') return copy.confirmEmailFirst;
   return copy.securityFailed;
+}
+
+/** Where a failed two-factor step-up's message belongs in the form. */
+export type StepUpErrorField = 'password' | 'code' | 'form';
+
+/**
+ * The step-up before turning two-factor off or making new backup codes failed
+ * (`POST /api/v1/me/two-factor/step-up`): the message, and the field it belongs on. The API's own
+ * wording is kept for a code that is missing, not right or just used, and for the wait after too
+ * many wrong codes.
+ */
+export function stepUpErrorMessage(error: {
+  status?: number | undefined;
+  code?: string | undefined;
+  message?: string | undefined;
+}): { field: StepUpErrorField; message: string } {
+  if (error.status === 429)
+    return { field: 'form', message: error.message || copy.tooManyAttempts };
+  if (error.code === 'invalid_password')
+    return { field: 'password', message: copy.passwordIncorrect };
+  if (error.code === 'invalid_two_factor_code') {
+    return { field: 'code', message: error.message || copy.twoFactorCodeWrong };
+  }
+  if (error.code === 'reauth_required')
+    return { field: 'form', message: copy.twoFactorSignInFirst };
+  // Adding a passkey from a sign-in too old to finish it.
+  if (error.code === 'session_not_fresh') return { field: 'form', message: copy.passkeyNotFresh };
+  // Two-factor is off now, or the server no longer asks for a code: its own wording says which.
+  if (error.code === 'invalid_state') {
+    return { field: 'form', message: error.message || copy.twoFactorOffElsewhere };
+  }
+  return { field: 'form', message: copy.securityFailed };
+}
+
+/** A passkey sign-in that did not work, or null when the person closed the prompt themselves. */
+export function passkeySignInErrorMessage(error: AuthErrorLike): string | null {
+  if (error.code === PASSKEY_CANCELLED) return null;
+  if (error.status === 429) return copy.tooManyAttempts;
+  if (error.code === 'PASSKEY_NOT_FOUND') return copy.passkeyNotFound;
+  return copy.passkeySignInFailed;
+}
+
+/** Adding a passkey in Settings did not work: the password step, the device, or the server. */
+export function passkeyAddErrorMessage(error: AuthErrorLike): string {
+  if (error.status === 429) return copy.tooManyAttempts;
+  if (error.code === 'INVALID_PASSWORD') return copy.passwordIncorrect;
+  if (error.code === PASSKEY_CANCELLED) return copy.passkeyAddCancelled;
+  if (error.code === PASSKEY_ALREADY_ADDED) return copy.passkeyAlreadyAdded;
+  if (error.code === PASSKEY_DEVICE_FAILED) return copy.passkeyDeviceFailed;
+  if (error.code === 'PASSKEY_CONFIRMATION_REQUIRED') return copy.passkeyPasswordFirst;
+  if (error.code === 'PASSKEY_TWO_FACTOR_REQUIRED') return copy.passkeyTwoFactorFirst;
+  // Adding a passkey needs a code typed for it (the server's TWO_FACTOR_STEP_UP switch): Settings,
+  // Passkeys then shows the code field.
+  if (error.code === 'TWO_FACTOR_CODE_REQUIRED') return copy.twoFactorCodeNeeded;
+  if (error.code === 'SESSION_NOT_FRESH') return copy.passkeyNotFresh;
+  return copy.passkeyAddFailed;
 }
 
 const CONFIRM_LINK_ERRORS = new Set(['TOKEN_EXPIRED', 'INVALID_TOKEN', 'USER_NOT_FOUND']);

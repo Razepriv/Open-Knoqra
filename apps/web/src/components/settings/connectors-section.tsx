@@ -1,4 +1,5 @@
 import { Button, Reveal, StatusDot } from '@knoqra/ui';
+import { Link } from '@tanstack/react-router';
 import { type FormEvent, useState } from 'react';
 import type { Me } from '../../lib/api';
 import {
@@ -17,6 +18,14 @@ import {
 import { formatPhone } from '../../lib/contacts';
 import { dialTarget } from '../../lib/dial';
 import { formatDate } from '../../lib/format';
+import {
+  editionProvidesNumbers,
+  GET_NUMBER_ANCHOR,
+  GET_NUMBER_LABEL,
+  type PhoneLine,
+  usePhoneLine,
+} from '../../lib/setup';
+import { textPill } from '../../lib/ui-classes';
 import { isOwnerOrAdmin } from '../../lib/wallet-form';
 import { DialogCancel, DialogShell } from '../dialog-shell';
 import { Field } from '../field';
@@ -24,7 +33,11 @@ import { FormAlert } from '../form-alert';
 import { QueryStatePanel } from '../states/state-panel';
 import { useToast } from '../use-toast';
 import { SettingsSection } from './section';
-import { CONNECTORS_SECTION as SECTION, VoiceSkeleton } from './voice-skeleton';
+import {
+  EDITION_NUMBERS_SECTION,
+  CONNECTORS_SECTION as SECTION,
+  VoiceSkeleton,
+} from './voice-skeleton';
 
 /**
  * Settings › Connectors: the telephony providers this workspace can connect, one at a time. Each
@@ -33,31 +46,77 @@ import { CONNECTORS_SECTION as SECTION, VoiceSkeleton } from './voice-skeleton';
  */
 /** Shown instead of the connectors when the workspace runs on a managed connection. */
 export const MANAGED_COPY =
-  'This workspace uses KNOQRA numbers, so there is no provider account to connect here. Release those numbers before you connect an account of your own.';
+  'Your phone numbers come from KNOQRA, so there is nothing to connect here. See and manage them on the Numbers page.';
+
+/**
+ * Shown instead of the connectors where the edition provides numbers and the workspace has none
+ * yet: it gets one from the edition, never by connecting a provider account.
+ */
+export const GET_NUMBER_COPY =
+  'KNOQRA provides your business number, so there is nothing to connect here. Get your number on the Numbers page.';
+
+const noteClass = 'max-w-[60ch] text-[14px] text-[color:var(--muted)] leading-relaxed';
+
+/** Where the edition provides the numbers: what that means here, and the way to the Numbers page. */
+function EditionNumbersNote({ line, manager }: { line: PhoneLine; manager: boolean }) {
+  if (line === 'edition_number') {
+    return (
+      <div className="flex flex-col items-start gap-3">
+        <p className={noteClass}>{MANAGED_COPY}</p>
+        <Link to="/numbers" className={textPill}>
+          Open Numbers
+        </Link>
+      </div>
+    );
+  }
+  return (
+    <div className="flex flex-col items-start gap-3">
+      <p className={noteClass}>{GET_NUMBER_COPY}</p>
+      {manager ? (
+        <Link to="/numbers" hash={GET_NUMBER_ANCHOR} className={textPill}>
+          {GET_NUMBER_LABEL}
+        </Link>
+      ) : (
+        <p className={noteClass}>Ask an owner or admin to get one.</p>
+      )}
+    </div>
+  );
+}
 
 export function ConnectorsSection({ me }: { me: Me }) {
   const connectors = useConnectors();
+  const phone = usePhoneLine();
   const manager = isOwnerOrAdmin(me.organization.role);
+  const loading = connectors.isPending || phone.pending;
+  // A managed connection never shows its provider, whatever the edition says about the line.
+  const line: PhoneLine = connectors.data?.managed ? 'edition_number' : phone.line;
+  // Where the edition provides numbers (KNOQRA Cloud) no provider account of the workspace's own
+  // is saved: a connection it already has is shown and may be checked or removed, nothing more.
+  const savesOwn = !editionProvidesNumbers();
   return (
-    <SettingsSection {...SECTION}>
-      <Reveal loading={connectors.isPending}>
-        {connectors.isPending ? (
+    <SettingsSection {...(line === 'own_provider' ? SECTION : EDITION_NUMBERS_SECTION)}>
+      <Reveal loading={loading}>
+        {loading ? (
           <VoiceSkeleton />
-        ) : connectors.data?.managed ? (
-          // The workspace runs on numbers KNOQRA provides: no key or account of its own to show.
-          <p className="max-w-[60ch] text-[14px] text-[color:var(--muted)] leading-relaxed">
-            {MANAGED_COPY}
-          </p>
+        ) : line !== 'own_provider' ? (
+          // The workspace runs on numbers KNOQRA provides, or gets one there: no provider account
+          // of its own to connect or show.
+          <EditionNumbersNote line={line} manager={manager} />
         ) : connectors.data ? (
           <div className="flex flex-col gap-4">
-            {connectors.data.providers.map((provider) => (
-              <ConnectorCard
-                key={provider.id}
-                provider={provider}
-                connection={connectors.data.connection}
-                manager={manager}
-              />
-            ))}
+            {connectors.data.providers
+              .filter(
+                (provider) => savesOwn || connectors.data.connection?.provider === provider.id,
+              )
+              .map((provider) => (
+                <ConnectorCard
+                  key={provider.id}
+                  provider={provider}
+                  connection={connectors.data.connection}
+                  manager={manager}
+                  savesOwn={savesOwn}
+                />
+              ))}
             {manager ? null : (
               <p className="text-[14px] text-[color:var(--muted)] leading-relaxed">
                 Only owners and admins can change connectors.
@@ -82,10 +141,12 @@ function ConnectorCard({
   provider,
   connection,
   manager,
+  savesOwn,
 }: {
   provider: ConnectorProvider;
   connection: ConnectorConnection | null;
   manager: boolean;
+  savesOwn: boolean;
 }) {
   const mine = connection?.provider === provider.id ? connection : null;
   const otherConnected = connection !== null && mine === null;
@@ -136,13 +197,15 @@ function ConnectorCard({
           />
         ) : (
           <div className="flex flex-wrap gap-2">
-            <Button
-              variant={mine ? 'ghost' : 'primary'}
-              className="h-11 px-6"
-              onClick={() => setEditing(true)}
-            >
-              {mine ? `Update ${provider.label}` : `Connect ${provider.label}`}
-            </Button>
+            {savesOwn ? (
+              <Button
+                variant={mine ? 'ghost' : 'primary'}
+                className="h-11 px-6"
+                onClick={() => setEditing(true)}
+              >
+                {mine ? `Update ${provider.label}` : `Connect ${provider.label}`}
+              </Button>
+            ) : null}
             {mine ? (
               <>
                 <Button

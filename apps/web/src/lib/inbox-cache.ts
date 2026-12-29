@@ -159,6 +159,7 @@ export function optimisticMessage(input: OptimisticInput): Message {
     reactions: [],
     replyTo: input.replyTo ?? null,
     replyable: false,
+    templateParts: null,
   };
 }
 

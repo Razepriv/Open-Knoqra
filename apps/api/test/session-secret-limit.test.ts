@@ -18,7 +18,7 @@ const CHECKS: ReadonlyArray<readonly [string, Record<string, string>]> = [
   ['/api/auth/change-password', { currentPassword: WRONG, newPassword: 'another-long-password-1' }],
   ['/api/auth/two-factor/enable', { password: WRONG }],
   ['/api/auth/two-factor/disable', { password: WRONG }],
-  ['/api/auth/two-factor/get-totp-uri', { password: WRONG }],
+  ['/api/v1/me/two-factor/step-up', { action: 'admin-reset', password: WRONG }],
   ['/api/auth/two-factor/generate-backup-codes', { password: WRONG }],
   ['/api/auth/two-factor/verify-totp', { code: '000000' }],
   ['/api/auth/two-factor/verify-backup-code', { code: 'AAAAA-BBBBB' }],

@@ -198,6 +198,7 @@ describe('syncWhatsAppTemplates', () => {
             approvalStatus: 'pending',
             whatsappTemplateName: 'table_ready',
             whatsappLanguage: 'en_US',
+            createdBy: 'user-hand',
           })
           .returning(),
       ),
@@ -228,6 +229,125 @@ describe('syncWhatsAppTemplates', () => {
       approvalStatus: 'approved',
       providerTemplateId: meta.id,
     });
+  });
+
+  it("refreshes an imported template's body when Meta's changes, and keeps a hand-written one", async () => {
+    const { cookie, orgId } = await liveWorkspace();
+    const imported = tpl({ name: 'check_done', components: [{ type: 'BODY', text: 'Hi {{1}}' }] });
+    const linked = tpl({
+      name: 'table_ready',
+      components: [{ type: 'BODY', text: 'Hi {{1}}, your table is ready.' }],
+    });
+    await withAppDb((db) =>
+      withTenant(db, orgId, (tx) =>
+        tx.insert(messageTemplate).values({
+          organizationId: orgId,
+          name: 'Table ready',
+          channel: 'whatsapp',
+          body: 'Hi {{first_name}}, your table is ready.',
+          approvalStatus: 'pending',
+          whatsappTemplateName: 'table_ready',
+          whatsappLanguage: 'en_US',
+          createdBy: 'user-hand',
+        }),
+      ),
+    );
+    await sync(orgId, templatesFetch({ rows: [imported, linked] }).impl);
+
+    // The owner edits both templates in Meta: one blank more in each.
+    const edited = { ...imported, components: [{ type: 'BODY', text: 'Hi {{1}}, on {{2}}' }] };
+    const editedLinked = {
+      ...linked,
+      components: [{ type: 'BODY', text: 'Hi {{1}}, your table for {{2}} is ready.' }],
+    };
+    await sync(orgId, templatesFetch({ rows: [edited, editedLinked] }).impl);
+
+    const byName = new Map((await templatesOf(orgId)).map((r) => [r.name, r]));
+    expect(byName.get('check_done')?.body).toBe('Hi {{1}}, on {{2}}');
+    expect(byName.get('Table ready')?.body).toBe('Hi {{first_name}}, your table is ready.');
+    const r = await get('/api/v1/messaging/templates?channel=whatsapp', cookie);
+    const items = (
+      (await r.json()) as {
+        data: { items: Array<{ name: string; sendFields: Array<{ key: string }> }> };
+      }
+    ).data.items;
+    expect(items.find((t) => t.name === 'check_done')?.sendFields.map((f) => f.key)).toEqual([
+      'body.1',
+      'body.2',
+    ]);
+  });
+
+  it("brings an import that drifted before bodies were refreshed back to Meta's body", async () => {
+    // Before bodies were refreshed, the sync wrote Meta's components on every read but kept the
+    // body it imported: an import Meta edited since holds Meta's new text in its components and
+    // the old text, here with no blanks at all, in its body.
+    const { orgId } = await liveWorkspace();
+    const imported = tpl({
+      name: 'table_ready',
+      components: [{ type: 'BODY', text: 'Your table is ready.' }],
+    });
+    const written = tpl({
+      name: 'visit_soon',
+      components: [{ type: 'BODY', text: 'See you soon.' }],
+    });
+    await withAppDb((db) =>
+      withTenant(db, orgId, (tx) =>
+        tx.insert(messageTemplate).values({
+          organizationId: orgId,
+          name: 'Visit soon',
+          channel: 'whatsapp',
+          body: 'See you soon, {{first_name}}.',
+          approvalStatus: 'pending',
+          whatsappTemplateName: 'visit_soon',
+          whatsappLanguage: 'en_US',
+          createdBy: 'user-hand',
+        }),
+      ),
+    );
+    await sync(orgId, templatesFetch({ rows: [imported, written] }).impl);
+    const editedImport = [{ type: 'BODY', text: 'Hi {{1}}, your table is ready.' }];
+    const editedWritten = [{ type: 'BODY', text: 'See you on {{1}}.' }];
+    await withAppDb((db) =>
+      withTenant(db, orgId, async (tx) => {
+        await tx
+          .update(messageTemplate)
+          .set({ whatsappComponents: editedImport })
+          .where(eq(messageTemplate.name, 'table_ready'));
+        await tx
+          .update(messageTemplate)
+          .set({ whatsappComponents: editedWritten })
+          .where(eq(messageTemplate.name, 'Visit soon'));
+      }),
+    );
+
+    await sync(
+      orgId,
+      templatesFetch({
+        rows: [
+          { ...imported, components: editedImport },
+          { ...written, components: editedWritten },
+        ],
+      }).impl,
+    );
+
+    const byName = new Map((await templatesOf(orgId)).map((r) => [r.name, r]));
+    expect(byName.get('table_ready')?.body).toBe('Hi {{1}}, your table is ready.');
+    expect(byName.get('Visit soon')?.body).toBe('See you soon, {{first_name}}.');
+  });
+
+  it.each([
+    ['empty', ''],
+    ['blank', '   '],
+  ])("never empties a stored body when Meta's body text is %s", async (_label, text) => {
+    const { orgId } = await liveWorkspace();
+    const imported = tpl({ name: 'check_done', components: [{ type: 'BODY', text: 'Hi {{1}}' }] });
+    await sync(orgId, templatesFetch({ rows: [imported] }).impl);
+    await sync(
+      orgId,
+      templatesFetch({ rows: [{ ...imported, components: [{ type: 'BODY', text }] }] }).impl,
+    );
+    const [row] = await templatesOf(orgId);
+    expect(row?.body).toBe('Hi {{1}}');
   });
 
   it('names an import after its language when the name is taken', async () => {
@@ -310,6 +430,28 @@ describe('whatsappTemplateSyncOrg (the cron step)', () => {
     expect(await run(new Date(t0.getTime() + 10 * 60_000 + TEMPLATE_FULL_SYNC_MS))).toMatchObject({
       kind: 'synced',
     });
+  });
+
+  it('is not kept due by a template Meta has no name for', async () => {
+    const { orgId } = await liveWorkspace();
+    await withAppDb((db) =>
+      withTenant(db, orgId, (tx) =>
+        tx.insert(messageTemplate).values({
+          organizationId: orgId,
+          name: 'No Meta name',
+          channel: 'whatsapp',
+          body: 'Hi {{first_name}}',
+          approvalStatus: 'pending',
+        }),
+      ),
+    );
+    const fake = templatesFetch({ rows: [] });
+    const t0 = new Date();
+    const run = (now: Date) =>
+      withAppDb((db) => whatsappTemplateSyncOrg(db, liveEnv, orgId, { fetch: fake.impl, now }));
+    expect(await run(t0)).toMatchObject({ kind: 'synced' });
+    expect(await run(new Date(t0.getTime() + 5 * 60_000))).toBeNull();
+    expect(fake.calls).toHaveLength(1);
   });
 
   it('does nothing on a deployment that is not live on Telnyx', async () => {

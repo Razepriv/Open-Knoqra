@@ -32,6 +32,7 @@ import {
   isReplyable,
   type MessageExtras,
   NO_EXTRAS,
+  TemplatePartsSchema,
   type ThreadItemJson,
   ThreadItemSchema,
 } from '../messaging/json';
@@ -280,6 +281,7 @@ interface ThreadRow extends Record<string, unknown> {
   client_message_id: string | null;
   reply_to_message_id: string | null;
   channel_message_id: string | null;
+  template_parts: unknown;
 }
 
 const toIso = (key: string): string => new Date(key).toISOString();
@@ -320,6 +322,7 @@ function threadItemJson(row: ThreadRow, extras: MessageExtras = NO_EXTRAS): Thre
         direction: row.direction as string,
         channelMessageId: row.channel_message_id,
       }),
+      templateParts: TemplatePartsSchema.safeParse(row.template_parts).data ?? null,
     },
   };
 }
@@ -351,7 +354,7 @@ async function threadPage(
         m.conversation_id, m.channel, m.direction, m.body, m.template_id, t.name as template_name,
         m.status, m.error_code, m.error_message, m.author_user_id, null::text as author_name,
         m.provider_message_id, ${keyed('m.status_updated_at')} as status_updated_key,
-        m.client_message_id, m.reply_to_message_id, m.channel_message_id
+        m.client_message_id, m.reply_to_message_id, m.channel_message_id, m.template_parts
       from message m
       left join message_template t on t.id = m.template_id and t.organization_id = m.organization_id
       where m.conversation_id = ${conversationId} ${before('m')}
@@ -361,7 +364,7 @@ async function threadPage(
       (select 'note'::text, te.id, te.occurred_at, ${keyed('te.occurred_at')},
         null, null, null, te.body, null, null,
         null, null, null, te.actor_user_id, u.name,
-        null, null, null, null, null
+        null, null, null, null, null, null::jsonb
       from timeline_event te
       left join "user" u on u.id = te.actor_user_id
       where te.kind = 'note' and te.ref_type = 'conversation' and te.ref_id = ${conversationId}

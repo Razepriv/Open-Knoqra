@@ -11,6 +11,33 @@ export interface EmailMessage {
   headers?: Record<string, string>;
   /** Files to attach, such as an invoice PDF. `content` is base64. */
   attachments?: EmailAttachment[];
+  /**
+   * Makes the send safe to repeat: Resend sends one email per key in 24 hours (its
+   * `Idempotency-Key` header), so a retry after a timeout never mails twice. At most 256 characters.
+   */
+  idempotencyKey?: string;
+}
+
+/**
+ * A send Resend refused: the HTTP status, and for 429 how many seconds Resend asked to wait (its
+ * `Retry-After`), so a bulk sender can slow down. Never the response body or the message.
+ */
+export class EmailSendError extends Error {
+  constructor(
+    readonly status: number,
+    readonly retryAfterSeconds: number | null = null,
+  ) {
+    super(`Resend request failed with status ${status}`);
+    this.name = 'EmailSendError';
+  }
+}
+
+/** A `Retry-After` in seconds, or null when it is missing or not a small whole number. */
+export function retryAfterOf(response: Response): number | null {
+  const header = response.headers.get('retry-after')?.trim();
+  if (!header || !/^\d{1,4}$/.test(header)) return null;
+  const value = Number(header);
+  return value <= 3600 ? value : null;
 }
 
 export interface EmailAttachment {
@@ -70,12 +97,13 @@ export function resendEmailSender(opts: ResendOptions): EmailSender {
   const doFetch = opts.fetch ?? fetch;
   const replyTo = opts.replyTo?.trim();
   return {
-    async send({ to, subject, text, html, headers, attachments }) {
+    async send({ to, subject, text, html, headers, attachments, idempotencyKey }) {
       const response = await doFetch(RESEND_URL, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${opts.apiKey}`,
           'content-type': 'application/json',
+          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey.slice(0, 256) } : {}),
         },
         body: JSON.stringify({
           from: opts.from,
@@ -93,7 +121,7 @@ export function resendEmailSender(opts: ResendOptions): EmailSender {
       });
       if (!response.ok) {
         await response.body?.cancel();
-        throw new Error(`Resend request failed with status ${response.status}`);
+        throw new EmailSendError(response.status, retryAfterOf(response));
       }
     },
   };

@@ -225,6 +225,34 @@ async function seedPhaseOne(request: APIRequestContext): Promise<void> {
       `Seed step "voicemail" failed with ${voicemail.status()}: ${(await voicemail.text()).slice(0, 300)}`,
     );
   }
+  await waitForWebhookCheck(request);
+}
+
+const WEBHOOK_WAIT_MS = 30_000;
+
+/**
+ * The voicemail is queued: its call events land a moment later. Until they do, the webhook setup
+ * check is pending and offers "Continue", which then vanishes mid-crawl. Wait for it to settle so
+ * every page sees the same account.
+ */
+async function waitForWebhookCheck(request: APIRequestContext): Promise<void> {
+  const deadline = Date.now() + WEBHOOK_WAIT_MS;
+  let last = 'no answer';
+  while (Date.now() < deadline) {
+    const response = await request.get('/api/v1/setup');
+    if (response.ok()) {
+      const body = (await response.json()) as {
+        data: { checks: { id: string; status: string }[] };
+      };
+      const webhook = body.data.checks.find((check) => check.id === 'webhook');
+      last = webhook?.status ?? 'missing';
+      if (webhook === undefined || webhook.status !== 'pending') return;
+    } else {
+      last = `HTTP ${response.status()}`;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 250));
+  }
+  throw new Error(`Seed step "webhook check" still ${last} after ${WEBHOOK_WAIT_MS / 1000} s`);
 }
 
 const THROWAWAY_FIRST = 114;

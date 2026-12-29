@@ -32,7 +32,9 @@ export type IdPrefix =
   | 'ma'
   | 'mr'
   | 'sr'
-  | 'ac';
+  | 'ac'
+  | 'ds'
+  | 'di';
 
 /** `<prefix>_<32 hex>`: a UUIDv4 without dashes. */
 export function newId(prefix: IdPrefix): string {

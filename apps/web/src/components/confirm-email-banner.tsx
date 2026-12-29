@@ -88,18 +88,18 @@ export function ConfirmEmailBanner() {
             {step === 'sent' ? null : (
               <button
                 type="button"
-                className={textPill}
+                className={`${textPill} max-sm:h-11`}
                 disabled={sending}
                 aria-busy={sending}
                 onClick={() => void send(user.email)}
               >
-                Email me a link
+                Send a confirmation email
               </button>
             )}
             <button
               type="button"
               aria-label="Dismiss"
-              className={`inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full ${focusRing}`}
+              className={`relative inline-flex size-6 shrink-0 cursor-pointer items-center justify-center rounded-full after:absolute after:-inset-2.5 ${focusRing}`}
               onClick={() => dismiss(user.id)}
             >
               <X size={14} aria-hidden="true" />

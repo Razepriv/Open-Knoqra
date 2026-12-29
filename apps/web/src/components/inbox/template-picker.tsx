@@ -21,7 +21,11 @@ export interface PreviewPart {
 // `{{First_Name}}` or `{{}}` shows as missing rather than as plain text.
 const PLACEHOLDER = /\{\{([^{}]*)\}\}/g;
 
-function valueFor(name: string, contact: PreviewContact): string {
+/** Typed values for Meta's numbered blanks, by `sendFields` key (`body.1`). */
+export type BlankValues = Readonly<Record<string, string>>;
+
+function valueFor(name: string, contact: PreviewContact, values?: BlankValues): string {
+  if (/^\d+$/.test(name)) return values?.[`body.${Number(name)}`]?.trim() ?? '';
   const displayName = contact.displayName.trim();
   if (name === 'first_name') return displayName.split(/\s+/)[0] ?? '';
   if (name === 'name') return displayName;
@@ -31,9 +35,14 @@ function valueFor(name: string, contact: PreviewContact): string {
 
 /**
  * The template body as this contact would get it, split so placeholders can be highlighted. It
- * mirrors the server's fill rules; the server renders the message that is actually sent.
+ * mirrors the server's fill rules; the server renders the message that is actually sent. Meta's
+ * numbered blanks (`{{1}}`) take the typed `values`, and show as blanks until then.
  */
-export function previewParts(body: string, contact: PreviewContact): PreviewPart[] {
+export function previewParts(
+  body: string,
+  contact: PreviewContact,
+  values?: BlankValues,
+): PreviewPart[] {
   const parts: PreviewPart[] = [];
   let last = 0;
   for (const match of body.matchAll(PLACEHOLDER)) {
@@ -46,7 +55,7 @@ export function previewParts(body: string, contact: PreviewContact): PreviewPart
         offset: last,
       });
     }
-    const value = valueFor((match[1] ?? '').trim(), contact);
+    const value = valueFor((match[1] ?? '').trim(), contact, values);
     parts.push({
       text: value || match[0],
       placeholder: true,
@@ -61,10 +70,18 @@ export function previewParts(body: string, contact: PreviewContact): PreviewPart
   return parts;
 }
 
-export function TemplatePreview({ body, contact }: { body: string; contact: PreviewContact }) {
+export function TemplatePreview({
+  body,
+  contact,
+  values,
+}: {
+  body: string;
+  contact: PreviewContact;
+  values?: BlankValues;
+}) {
   return (
     <span className="whitespace-pre-wrap break-words text-[13px] leading-[1.45]">
-      {previewParts(body, contact).map((part) =>
+      {previewParts(body, contact, values).map((part) =>
         part.placeholder ? (
           <mark
             key={part.offset}
@@ -86,10 +103,18 @@ export interface TemplatePickerProps {
   contact: PreviewContact;
   value: string | null;
   onChange: (templateId: string) => void;
+  /** The values typed for the picked template's blanks, shown in its preview. */
+  values?: BlankValues;
 }
 
 /** A radio list of approved templates, each with the message this contact would receive. */
-export function TemplatePicker({ templates, contact, value, onChange }: TemplatePickerProps) {
+export function TemplatePicker({
+  templates,
+  contact,
+  value,
+  onChange,
+  values,
+}: TemplatePickerProps) {
   const name = useId();
   return (
     <fieldset className="flex min-w-0 flex-col gap-2 border-0 p-0">
@@ -122,7 +147,11 @@ export function TemplatePicker({ templates, contact, value, onChange }: Template
                   {template.name}
                 </span>
               </span>
-              <TemplatePreview body={template.body} contact={contact} />
+              <TemplatePreview
+                body={template.body}
+                contact={contact}
+                {...(checked && values ? { values } : {})}
+              />
             </label>
           );
         })}

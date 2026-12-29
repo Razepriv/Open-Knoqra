@@ -1,4 +1,5 @@
 import { BRAND_NAME } from '@knoqra/brand';
+import type { WelcomeSteps } from '../extensions';
 import type { BlogFeed } from './blog-feed';
 import {
   button,
@@ -56,7 +57,7 @@ function firstName(name: string): string {
 }
 
 /** A long link, shown whole so it can be copied when the button does not work. */
-function rawLink(href: string): Part {
+export function rawLink(href: string): Part {
   return {
     html: `<p class="k-cell k-muted" style="margin:0 0 20px 0;padding:12px 14px;background-color:${palette.cell};border-radius:10px;font-family:'SFMono-Regular',Menlo,Consolas,monospace;font-size:12px;line-height:18px;color:${palette.muted};word-break:break-all;">${escapeHtml(href)}</p>`,
     text: href,
@@ -71,32 +72,25 @@ export interface WelcomeData {
   plan: string | null;
   /** The workspace's first active number, formatted, or null. */
   number: string | null;
+  /** The edition's button and steps; without them, "Open your Desk" and three Desk steps. */
+  steps?: WelcomeSteps | null;
   blog: BlogFeed;
   /** Set when the person opted in to the newsletter at sign-up. */
   unsubscribeUrl: string | null;
 }
 
-/** Sent once, right after sign-up. */
-export function welcomeEmail(ctx: EmailContext, data: WelcomeData): RenderedEmail {
-  const first = firstName(data.name);
-  const subject = `Welcome to ${BRAND_NAME}, ${first}: your workspace is ready`;
-  const rows: Array<readonly [string, string]> = [
-    ['Workspace', data.workspaceName],
-    ['Account email', data.email],
-  ];
-  if (data.plan) rows.push(['Plan', data.plan]);
-  rows.push(['Number', data.number ?? 'None yet']);
+const STEP_COUNTS = ['one', 'two', 'three', 'four', 'five', 'six'];
 
-  const body: Part[] = [
-    heading('Your account'),
-    details(rows),
+/** The Desk's own first steps (every edition without `welcomeSteps`, self-host included). */
+function deskSteps(ctx: EmailContext, number: string | null): Part[] {
+  return [
     button({ label: 'Open your Desk', href: desk(ctx) }),
     heading('Get going in three steps'),
     steps([
-      data.number
+      number
         ? {
             title: 'Set up your number',
-            body: `${data.number} is in your workspace. Choose whether it takes calls, messages or both.`,
+            body: `${number} is in your workspace. Choose whether it takes calls, messages or both.`,
             action: { label: 'Open Numbers', href: desk(ctx, '/numbers') },
           }
         : {
@@ -115,6 +109,41 @@ export function welcomeEmail(ctx: EmailContext, data: WelcomeData): RenderedEmai
         action: { label: 'Open Inbox', href: desk(ctx, '/inbox') },
       },
     ]),
+  ];
+}
+
+/** An edition's button and steps; each link is a Desk path or a full URL. */
+function editionSteps(ctx: EmailContext, own: WelcomeSteps): Part[] {
+  const count = STEP_COUNTS[own.steps.length - 1] ?? String(own.steps.length);
+  return [
+    ...(own.primary
+      ? [button({ label: own.primary.label, href: desk(ctx, own.primary.href) })]
+      : []),
+    heading(own.steps.length === 1 ? 'Get going' : `Get going in ${count} steps`),
+    steps(
+      own.steps.map((step) => ({
+        ...step,
+        action: { label: step.action.label, href: desk(ctx, step.action.href) },
+      })),
+    ),
+  ];
+}
+
+/** Sent once, right after sign-up. */
+export function welcomeEmail(ctx: EmailContext, data: WelcomeData): RenderedEmail {
+  const first = firstName(data.name);
+  const subject = `Welcome to ${BRAND_NAME}, ${first}: your workspace is ready`;
+  const rows: Array<readonly [string, string]> = [
+    ['Workspace', data.workspaceName],
+    ['Account email', data.email],
+  ];
+  if (data.plan) rows.push(['Plan', data.plan]);
+  rows.push(['Number', data.number ?? 'None yet']);
+
+  const body: Part[] = [
+    heading('Your account'),
+    details(rows),
+    ...(data.steps ? editionSteps(ctx, data.steps) : deskSteps(ctx, data.number)),
   ];
 
   if (data.blog.posts.length > 0) {
@@ -187,6 +216,89 @@ export function passwordResetEmail(ctx: EmailContext, data: PasswordResetData): 
     assetOrigin: ctx.assetOrigin ?? ctx.deskOrigin,
     footer: {
       reason: `You’re getting this because a password reset was requested for the ${BRAND_NAME} account ${data.email}.`,
+      postalAddress: ctx.postalAddress,
+    },
+  });
+  return { subject, html, text };
+}
+
+/** A change to an account's two-factor sign-in that its address hears of. */
+export type TwoFactorChange = 'disabled' | 'backup_codes' | 'reset' | 'passkey_added';
+
+export interface TwoFactorChangedData {
+  email: string;
+  change: TwoFactorChange;
+}
+
+const TWO_FACTOR_CHANGE_WORDS: Record<
+  TwoFactorChange,
+  { subject: string; title: string; lede: string; preheader: string }
+> = {
+  disabled: {
+    subject: 'Two-factor sign-in was turned off',
+    title: 'Two-factor sign-in is off',
+    lede: 'Two-factor sign-in was just turned off for {email}. Signing in now needs only the password.',
+    preheader: 'Your account now signs in with the password alone.',
+  },
+  backup_codes: {
+    subject: 'New backup codes were made',
+    title: 'New backup codes',
+    lede: 'A new set of backup codes was just made for {email}. The old codes no longer work.',
+    preheader: 'Your old backup codes no longer work.',
+  },
+  reset: {
+    subject: 'Two-factor sign-in was reset',
+    title: 'Two-factor sign-in was reset',
+    lede: 'At your request, an administrator turned off two-factor sign-in for {email}, removed its passkeys and signed it out everywhere.',
+    preheader: 'Sign in with your password, then set up two-factor again.',
+  },
+  passkey_added: {
+    subject: 'A passkey was added',
+    title: 'New passkey',
+    lede: 'A passkey was just added to {email}. It signs in to the account with Face ID, a fingerprint or the device PIN, without a two-factor code.',
+    preheader: 'A new passkey can now sign in to your account.',
+  },
+};
+
+/**
+ * Tells the account address that two-factor sign-in changed: turned off, new backup codes, reset by
+ * an administrator, or a passkey added (which signs in with two-factor credit). Carries no code and
+ * no link that signs in, so it is safe to forward.
+ */
+export function twoFactorChangedEmail(
+  ctx: EmailContext,
+  data: TwoFactorChangedData,
+): RenderedEmail {
+  const words = TWO_FACTOR_CHANGE_WORDS[data.change];
+  const passkey = data.change === 'passkey_added';
+  const subject = `${words.subject} on your ${BRAND_NAME} account`;
+  const { html, text } = renderLayout({
+    subject,
+    preheader: words.preheader,
+    eyebrow: 'Account security',
+    title: words.title,
+    lede: words.lede.replace('{email}', data.email),
+    body: [
+      paragraph(
+        data.change === 'reset'
+          ? 'Sign in with your password, then turn on two-factor again in Settings, Security.'
+          : 'If this was you, there is nothing to do.',
+      ),
+      passkey
+        ? button({ label: 'Open Settings, Passkeys', href: desk(ctx, '/settings#passkeys') })
+        : button({ label: 'Open Settings, Security', href: desk(ctx, '/settings#security') }),
+      divider(),
+      note(
+        passkey
+          ? 'Was this not you? Remove the passkey in Settings, Passkeys, then reset your password with Forgot password on the sign-in page. A reset signs you out on every other device.'
+          : 'Was this not you? Reset your password now with Forgot password on the sign-in page. A reset signs you out on every other device. Then turn on two-factor again.',
+      ),
+    ],
+    assetOrigin: ctx.assetOrigin ?? ctx.deskOrigin,
+    footer: {
+      reason: passkey
+        ? `You’re getting this because a passkey was added to the ${BRAND_NAME} account ${data.email}.`
+        : `You’re getting this because two-factor sign-in changed for the ${BRAND_NAME} account ${data.email}.`,
       postalAddress: ctx.postalAddress,
     },
   });

@@ -86,3 +86,9 @@ describe('index.html outline fallbacks', () => {
     expect(names[2]).toEqual(names[0]);
   });
 });
+
+describe('index.html auth outline script', () => {
+  it('shows the sign-in outline for invite links, as skeleton-routes does', () => {
+    expect(html).toContain("page.indexOf('invite/') === 0");
+  });
+});

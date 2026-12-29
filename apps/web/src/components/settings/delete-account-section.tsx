@@ -12,11 +12,14 @@ import { FormAlert } from '../form-alert';
 import { SettingsSection } from './section';
 
 const FAILED = 'Your account could not be deleted. Try again in a moment.';
+const CODE_REQUIRED = 'Enter a code from your authenticator app, or a backup code.';
 
 /**
- * Deletes the account after a second, explicit step and the password. The server closes a
- * workspace only this user is in and keeps the payment records the law requires (see
- * apps/api/src/account/delete-account.ts); this section only asks and signs the browser out.
+ * Deletes the account after a second, explicit step and the password. When the server asks for it
+ * (two-factor on, and the server's switch on), a code from the authenticator app or a backup code
+ * too: the code field appears only then, so nothing changes while the server does not ask. The
+ * server closes a workspace only this user is in and keeps the payment records the law requires
+ * (see apps/api/src/account/delete-account.ts); this section only asks and signs the browser out.
  */
 export function DeleteAccountSection() {
   const navigate = useNavigate();
@@ -24,6 +27,10 @@ export function DeleteAccountSection() {
   const [confirming, setConfirming] = useState(false);
   const [password, setPassword] = useState('');
   const [passwordError, setPasswordError] = useState<string | undefined>();
+  const [code, setCode] = useState('');
+  const [codeError, setCodeError] = useState<string | undefined>();
+  // Shown once the server asks for a code (`invalid_two_factor_code`), never before.
+  const [codeAsked, setCodeAsked] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -31,6 +38,10 @@ export function DeleteAccountSection() {
     setConfirming(false);
     setPassword('');
     setPasswordError(undefined);
+    setCode('');
+    setCodeError(undefined);
+    // Asked again on the next try, in case the server no longer asks.
+    setCodeAsked(false);
     setFormError(null);
   }
 
@@ -39,17 +50,30 @@ export function DeleteAccountSection() {
       setPasswordError(copy.passwordRequired);
       return;
     }
+    if (codeAsked && !code.trim()) {
+      setCodeError(CODE_REQUIRED);
+      return;
+    }
     setBusy(true);
     setPasswordError(undefined);
+    setCodeError(undefined);
     setFormError(null);
     const typed = password;
-    setPassword(''); // never keep the password in state longer than the request needs it
+    const typedCode = codeAsked ? code.trim() : undefined;
+    // Never keep the password or the code in state longer than the request needs them, except the
+    // password when only the code is missing or not right, so the next try needs just the code.
+    setPassword('');
+    setCode('');
     try {
-      await deleteAccount(typed);
+      await deleteAccount(typed, typedCode);
     } catch (error) {
       setBusy(false);
       if (error instanceof ApiError && error.code === 'invalid_password') {
         setPasswordError(error.message);
+      } else if (error instanceof ApiError && error.code === 'invalid_two_factor_code') {
+        setPassword(typed);
+        setCodeAsked(true);
+        setCodeError(error.message);
       } else {
         setFormError(error instanceof ApiError ? error.message : FAILED);
       }
@@ -96,6 +120,20 @@ export function DeleteAccountSection() {
               onChange={(event) => setPassword(event.target.value)}
               error={passwordError}
             />
+            {codeAsked ? (
+              <Field
+                id="delete-account-code"
+                name="code"
+                label="Two-factor code"
+                hint="The 6-digit code your app shows now, or a backup code."
+                autoComplete="one-time-code"
+                spellCheck={false}
+                autoCapitalize="none"
+                value={code}
+                onChange={(event) => setCode(event.target.value)}
+                error={codeError}
+              />
+            ) : null}
             <FormAlert message={formError} />
             <div className="flex flex-wrap gap-2">
               <Button type="submit" variant="danger" disabled={busy} aria-busy={busy}>

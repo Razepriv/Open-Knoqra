@@ -1,15 +1,42 @@
 import { Hono } from 'hono';
 import { createMiddleware } from 'hono/factory';
+import { trustedOriginsFor } from '../auth/auth';
+import type { Env } from '../env';
 import type { AppEnv } from '../lib/context';
 import { fail } from '../lib/envelope';
 import {
+  REALTIME_CHECKED_HEADER,
   REALTIME_SESSION_CREATED_HEADER,
   REALTIME_SESSION_EXPIRES_HEADER,
   REALTIME_SESSION_HEADER,
   REALTIME_USER_HEADER,
 } from '../lib/realtime';
+import { isTrustedOrigin } from '../middleware/origin-check';
 
 export const REALTIME_PATH = '/api/v1/realtime';
+
+/**
+ * When each upgrade passed `realtimeGuard`, before the session chain read its membership and seat.
+ * The object refuses an upgrade stamped before the user was removed or paused there.
+ */
+const guardedAt = new WeakMap<Request, number>();
+
+/**
+ * Whether an upgrade's `Origin` may open a realtime socket. A web page must come from the Desk's
+ * own origin (`BETTER_AUTH_URL`), exactly as before: another trusted web origin is not enough. The
+ * mobile app is no web page and sends its app scheme as the origin (`knoqra://`, and `exp://` in
+ * local development), so an app scheme that `trustedOriginsFor` lists passes too. A browser can
+ * never send a non-http origin, so the CSRF defence holds.
+ */
+export function isRealtimeOriginAllowed(
+  origin: string | undefined,
+  env: Pick<Env, 'BETTER_AUTH_URL' | 'APP_ENV'>,
+): boolean {
+  if (origin === undefined) return false;
+  if (origin === new URL(env.BETTER_AUTH_URL).origin) return true;
+  if (/^https?:\/\//i.test(origin)) return false;
+  return isTrustedOrigin(origin, trustedOriginsFor(env));
+}
 
 /**
  * Cheap checks for the realtime upgrade, registered before the `/api/v1/*` session chain so a
@@ -22,9 +49,10 @@ export const realtimeGuard = createMiddleware<AppEnv>(async (c, next) => {
     c.header('upgrade', 'websocket');
     return fail(c, 426, 'validation_error', 'Expected a WebSocket upgrade.');
   }
-  if (c.req.header('origin') !== new URL(c.env.BETTER_AUTH_URL).origin) {
+  if (!isRealtimeOriginAllowed(c.req.header('origin'), c.env)) {
     return fail(c, 403, 'forbidden', 'This origin may not open a realtime connection.');
   }
+  guardedAt.set(c.req.raw, Date.now());
   await next();
 });
 
@@ -45,6 +73,7 @@ export const realtime = new Hono<AppEnv>().get(REALTIME_PATH, (c) => {
         [REALTIME_SESSION_HEADER]: sessionId,
         [REALTIME_SESSION_EXPIRES_HEADER]: String(new Date(expiresAt).getTime()),
         [REALTIME_SESSION_CREATED_HEADER]: String(new Date(createdAt).getTime()),
+        [REALTIME_CHECKED_HEADER]: String(guardedAt.get(c.req.raw) ?? 0),
       },
     }),
   );

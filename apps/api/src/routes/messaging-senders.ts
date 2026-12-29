@@ -5,6 +5,7 @@ import {
   normalizePhone,
   REGISTRATION_STATUSES,
   type RegistrationStatus,
+  SENDER_HOLD_REASONS,
 } from '@knoqra/core';
 import {
   channelConnection,
@@ -24,21 +25,24 @@ import { logger } from '../lib/logger';
 import { canManage } from '../lib/roles';
 import { isValidMasterKey } from '../lib/secret-envelope';
 import { connectionRefused } from '../lib/voice-provider';
+import { adapterFor } from '../lib/webhook-adapter';
 import { auditMessagingAlone, insertMessagingAudit } from '../messaging/audit';
+import { withSendHolds } from '../messaging/composer';
 import { takeOverRoute } from '../messaging/routing';
 import {
   listSenders,
   openTelnyxKey,
+  routeReceiveOnlySmsNumbers,
   SANDBOX_PREFIX,
   syncedTelnyxNumber,
 } from '../messaging/senders';
+import { smsRegistrationRefusal } from '../messaging/sms-registration';
 import { lockNumbers } from '../services/numbers';
 import {
   registrationFor,
   registrationIsSynced,
   sendableFor,
 } from '../services/sender-registration';
-import { adapterFor } from './webhooks';
 
 const SenderSchema = z
   .object({
@@ -49,6 +53,14 @@ const SenderSchema = z
     registrationStatus: z.enum(REGISTRATION_STATUSES),
     sandbox: z.boolean(),
     liveEnabled: z.boolean(),
+    /**
+     * True when no message can go out from this sender now, whoever it is to: the send path would
+     * hold every one back (`holdReason` says why). An SMS sender whose US registration is pending
+     * still texts numbers outside the US, so it is false there; it is true where the workspace may
+     * never register (texts then wait everywhere) or live sending is off. Messages still arrive.
+     */
+    holdsEverySend: z.boolean(),
+    holdReason: z.enum(SENDER_HOLD_REASONS).nullable(),
   })
   .openapi('MessagingSender');
 
@@ -503,7 +515,9 @@ export function messagingSendersRoutes(deps: MessagingSendersDeps = {}) {
   return new OpenAPIHono<AppEnv>()
     .openapi(listRoute, async (c) => {
       const { db, tenant } = c.var;
-      const items = await withTenant(db, tenant.orgId, (tx) => listSenders(tx, c.env));
+      const items = await withTenant(db, tenant.orgId, async (tx) =>
+        withSendHolds(tx, c.env, await listSenders(tx, c.env)),
+      );
       return ok(
         c,
         {
@@ -532,7 +546,7 @@ export function messagingSendersRoutes(deps: MessagingSendersDeps = {}) {
             outcome: 'allowed',
             metadata: { sms: body.sms, whatsapp: body.whatsapp },
           });
-          return listSenders(tx, c.env);
+          return withSendHolds(tx, c.env, await listSenders(tx, c.env));
         });
         return ok(c, { items }, 200);
       } catch (e) {
@@ -588,6 +602,11 @@ export function messagingSendersRoutes(deps: MessagingSendersDeps = {}) {
             body.registrationStatus,
             credential,
           );
+          // A workspace that may never register routes all its numbers to its SMS sender: a new
+          // sender's connection replaced the old one, and the old one's routes went with it.
+          if (channel === 'sms' && (await smsRegistrationRefusal(tx, c.env)) !== null) {
+            await routeReceiveOnlySmsNumbers(tx, tenant.orgId);
+          }
           await insertMessagingAudit(tx, tenant, {
             action: 'sender.update',
             entityType: 'channel_connection',
@@ -595,7 +614,7 @@ export function messagingSendersRoutes(deps: MessagingSendersDeps = {}) {
             entityId: written.connectionId,
             metadata: { channel, registrationStatus: written.registrationStatus },
           });
-          return listSenders(tx, c.env);
+          return withSendHolds(tx, c.env, await listSenders(tx, c.env));
         });
         return ok(c, { items }, 200);
       } catch (e) {

@@ -9,6 +9,7 @@ import { useToast } from '../components/use-toast';
 
 /** Public reference page: every @knoqra/ui component in each state. Flip the theme for dark. */
 export const Route = createFileRoute('/showcase')({
+  staticData: { title: 'Component kit' },
   component: Showcase,
 });
 

@@ -7,8 +7,8 @@ import {
   task,
   timelineEvent,
 } from '@knoqra/db';
-import { and, desc, eq, isNull, lt, ne, or, sql } from 'drizzle-orm';
-import { visibleTimelineBody } from '../lib/timeline-body';
+import { and, desc, eq, isNull, lt, ne, notInArray, or, sql } from 'drizzle-orm';
+import { HIDDEN_BODY_REF_TYPES, visibleTimelineBody } from '../lib/timeline-body';
 
 export interface OttoSource {
   kind: 'contact' | 'timeline' | 'task' | 'notification';
@@ -39,6 +39,16 @@ const CHANNEL_LABELS: Record<Channel, string> = {
   ai_voice: 'AI voice',
   recording: 'Recording',
 };
+
+/**
+ * Entries whose body is never shown say nothing the model can use ("Call transcript", no text), so
+ * they stay out of the sources, in the query, so they do not use up the list limit. A null ref
+ * type is kept (`notInArray` alone would drop it).
+ */
+const notHiddenBody = or(
+  isNull(timelineEvent.refType),
+  notInArray(timelineEvent.refType, [...HIDDEN_BODY_REF_TYPES]),
+);
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
@@ -113,7 +123,7 @@ export async function contactSources(
   const events = await tx
     .select()
     .from(timelineEvent)
-    .where(eq(timelineEvent.contactId, contactId))
+    .where(and(eq(timelineEvent.contactId, contactId), notHiddenBody))
     .orderBy(desc(timelineEvent.occurredAt), desc(timelineEvent.id))
     .limit(TIMELINE_LIMIT);
   sources.push(...events.map((e) => timelineSource(e)));
@@ -153,6 +163,7 @@ export async function digestSources(
         isNull(contact.archivedAt),
         isNull(contact.mergedIntoId),
         or(isNull(timelineEvent.actorUserId), ne(timelineEvent.actorUserId, scope.userId)),
+        notHiddenBody,
       ),
     )
     .orderBy(desc(timelineEvent.occurredAt), desc(timelineEvent.id))

@@ -6,9 +6,9 @@ import { failureMessage } from '../../lib/failure-copy';
 import { formatClock, useFocusTimer } from '../../lib/focus-timer';
 import {
   type TodaySummary,
+  useStepDailyGoal,
   useTodayPrefs,
   useTodaySummary,
-  useUpdateTodayPrefs,
 } from '../../lib/today';
 import { countLabel } from '../../lib/today-format';
 import { focusRing } from '../../lib/ui-classes';
@@ -28,14 +28,14 @@ const KINDS = [
 
 const stepButton = `flex size-[22px] cursor-pointer items-center justify-center rounded-full text-[color:var(--text)] hover:bg-[color:var(--pressed)] disabled:cursor-not-allowed disabled:opacity-40 ${focusRing}`;
 
-function GoalStepper({ goal, onChange }: { goal: number; onChange: (next: number) => void }) {
+function GoalStepper({ goal, onStep }: { goal: number; onStep: (delta: -1 | 1) => void }) {
   return (
     <span className={`${eyebrowClass('light')} gap-[2px] pr-[3px] pl-[3px]`}>
       <button
         type="button"
         aria-label="Lower daily goal"
         disabled={goal <= DAILY_GOAL_MIN}
-        onClick={() => onChange(goal - 1)}
+        onClick={() => onStep(-1)}
         className={stepButton}
       >
         <Minus size={12} strokeWidth={2} aria-hidden="true" />
@@ -45,7 +45,7 @@ function GoalStepper({ goal, onChange }: { goal: number; onChange: (next: number
         type="button"
         aria-label="Raise daily goal"
         disabled={goal >= DAILY_GOAL_MAX}
-        onClick={() => onChange(goal + 1)}
+        onClick={() => onStep(1)}
         className={stepButton}
       >
         <Plus size={12} strokeWidth={2} aria-hidden="true" />
@@ -159,23 +159,20 @@ export function FocusWidget({ controls, notify }: WidgetSlotProps) {
   const summary = useTodaySummary();
   const online = useOnline();
   const prefs = useTodayPrefs();
-  const updatePrefs = useUpdateTodayPrefs();
   const data = summary.data;
+  // The ring shows the summary's goal until the saved layout loads; the stepper waits for it, as
+  // the layout controls do, so every step builds on a saved goal.
   const goal = prefs.data?.dailyGoal ?? data?.goal.target;
-
-  function changeGoal(next: number) {
-    updatePrefs.mutate(
-      { dailyGoal: next },
-      { onError: () => notify('We could not save your goal. Try again.') },
-    );
-  }
+  const stepGoal = useStepDailyGoal({
+    onFailed: () => notify('We could not save your goal. Try again.'),
+  });
 
   return (
     <WidgetFrame
       widget="focus"
       label={LABEL}
       controls={controls}
-      aside={goal === undefined ? null : <GoalStepper goal={goal} onChange={changeGoal} />}
+      aside={prefs.data ? <GoalStepper goal={prefs.data.dailyGoal} onStep={stepGoal} /> : null}
     >
       {summary.isError && !data ? (
         <PanelError

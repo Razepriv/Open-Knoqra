@@ -21,6 +21,7 @@ export interface RateLimitRule {
     | 'dial'
     | 'voice_token'
     | 'message_send'
+    | 'message_search'
     | 'upload_user'
     | 'upload_org'
     | 'device_register'
@@ -28,9 +29,16 @@ export interface RateLimitRule {
     | 'numbers_search'
     | 'number_purchase'
     | 'numbers_assign'
+    | 'template_write'
     | 'balance_refresh'
     | 'usage_ledger'
-    | 'connection_save';
+    | 'connection_save'
+    | 'public_token'
+    | 'invite_send'
+    | 'web_link_user'
+    | 'web_link_address'
+    | 'agent_grant'
+    | 'agent_org';
   binding: (env: Env) => RateLimit | undefined;
   key: (c: Context<AppEnv>) => string;
 }
@@ -47,7 +55,8 @@ export const AUTH_BASE_PATH = '/api/auth';
  * client address. There is no `/forget-password` endpoint in this version (only the email-otp
  * plugin's, which is not installed). `/two-factor/verify-otp` is registered by the two-factor
  * plugin even without an OTP sender, so it is limited like the other verify paths.
- * `/send-verification-email` mails a fresh confirmation link.
+ * `/send-verification-email` mails a fresh confirmation link. `/passkey/verify-authentication`
+ * checks a passkey's signature and signs in.
  */
 export const RATE_LIMITED_AUTH_ROUTES = [
   'sign-in/email',
@@ -58,7 +67,17 @@ export const RATE_LIMITED_AUTH_ROUTES = [
   'two-factor/verify-totp',
   'two-factor/verify-backup-code',
   'two-factor/verify-otp',
+  'passkey/verify-authentication',
+  // An AI agent registering itself as an OAuth client (auth/mcp-oauth.ts): open to anyone.
+  'oauth2/register',
 ] as const;
+
+/**
+ * Better Auth GET endpoints that anyone may call and that write a row each time: a passkey
+ * sign-in's challenge, kept until the answer comes back. Rate limited per client address like the
+ * POST endpoints above.
+ */
+export const RATE_LIMITED_AUTH_GET_ROUTES = ['passkey/generate-authenticate-options'] as const;
 
 /**
  * Better Auth 1.7.28 POST endpoints that check the account password or a two-factor code for a
@@ -67,13 +86,16 @@ export const RATE_LIMITED_AUTH_ROUTES = [
  * counts per isolate and address only. The verify paths are in RATE_LIMITED_AUTH_ROUTES too; while
  * signing in there is no session yet, so only their per-address count applies.
  * `/change-email` is not listed: it checks no password and is off here (no `user.changeEmail`).
+ * `/passkey/confirm-password` is the password typed again before adding a passkey (auth/passkeys.ts).
+ * `/two-factor/get-totp-uri` is not listed: it is blocked (BLOCKED_TWO_FACTOR_PATHS in auth/auth.ts).
+ * `POST /api/v1/me/two-factor/step-up` takes from the same count (app.ts).
  */
 export const SESSION_SECRET_ROUTES = [
   'verify-password',
   'change-password',
+  'passkey/confirm-password',
   'two-factor/enable',
   'two-factor/disable',
-  'two-factor/get-totp-uri',
   'two-factor/generate-backup-codes',
   'two-factor/verify-totp',
   'two-factor/verify-backup-code',
@@ -167,6 +189,15 @@ function authRoute(c: Context<AppEnv>): string {
   return c.req.path.slice(AUTH_BASE_PATH.length + 1);
 }
 
+/** The AI agent making this request: the agent rules run only once its token was checked. */
+function agentOf(c: Context<AppEnv>) {
+  if (!c.var.agent) throw new Error('agent rate limit without an agent');
+  return c.var.agent;
+}
+
+/** Whether an agent's request came to the MCP endpoint or to an API route. */
+const agentSurface = (c: Context<AppEnv>) => (c.req.path.startsWith('/api/v1/') ? 'api' : 'mcp');
+
 /** The rules from the M2b rate limit table. Limits and periods live in wrangler.jsonc. */
 export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
   auth: {
@@ -207,6 +238,14 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     binding: (env) => env.RL_MESSAGE_SEND,
     key: (c) => `send:${c.var.tenant.orgId}`,
   },
+  // Searching message text (routes/message-search.ts) reads the workspace's message index: per
+  // person in the workspace, on the send binding (30 a minute) under its own key. The app and the
+  // Desk wait for a pause in typing before they ask.
+  message_search: {
+    name: 'message_search',
+    binding: (env) => env.RL_MESSAGE_SEND,
+    key: (c) => `message-search:${c.var.tenant.orgId}:${c.var.tenant.userId}`,
+  },
   // File uploads (routes/media.ts) reuse two bindings under their own keys, so a deployment needs
   // no new namespace: per user on the dial binding (10 a minute), per workspace on the send binding
   // (30 a minute, as many as it may send).
@@ -226,6 +265,20 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     name: 'device_register',
     binding: (env) => env.RL_VOICE_TOKEN,
     key: (c) => `device:${c.var.tenant.userId}`,
+  },
+  // A session-free page with a secret in its path (an edition's invitation page): counted per
+  // address group only, never per path, so guesses at other secrets share one bucket.
+  public_token: {
+    name: 'public_token',
+    binding: (env) => env.RL_AUTH,
+    key: (c) => `token-page:${addressGroup(clientIp(c.req.raw.headers))}`,
+  },
+  // An edition's invitation emails: per user, on the voice token's binding (20 a minute) under
+  // its own key. The edition also caps invitations per workspace per day.
+  invite_send: {
+    name: 'invite_send',
+    binding: (env) => env.RL_VOICE_TOKEN,
+    key: (c) => `invite:${c.var.tenant.userId}`,
   },
   // A numbers sync or a messaging channels refresh reads the provider account's numbers: per
   // workspace, both routes together, on the dial binding (10 a minute) under its own key.
@@ -257,6 +310,16 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     binding: (env) => env.RL_MESSAGE_SEND,
     key: (c) => `numbers-assign:${c.var.tenant.orgId}`,
   },
+  // Submitting or changing a WhatsApp template, and adding the starters, each call the provider
+  // account the workspace's numbers sit on: per person in the workspace, the routes together, on the
+  // dial binding (10 a minute) under its own key. Deleting is not in it. The daily cap in
+  // messaging/template-submit.ts is the real limit; this keeps a burst from reaching the provider
+  // before it counts.
+  template_write: {
+    name: 'template_write',
+    binding: (env) => env.RL_DIAL,
+    key: (c) => `template-write:${c.var.tenant.orgId}:${c.var.tenant.userId}`,
+  },
   // A balance refresh reads the provider account's balance now: per workspace, on the dial binding
   // (10 a minute) under its own key.
   balance_refresh: {
@@ -279,6 +342,37 @@ export const RULES: Record<RateLimitRule['name'], RateLimitRule> = {
     name: 'connection_save',
     binding: (env) => env.RL_DIAL,
     key: (c) => `connection-save:${c.var.tenant.orgId}`,
+  },
+  // A sign-in link to the Desk emailed to the signed-in user (an edition's route): it sends mail
+  // and makes a one-time credential, so it counts like the auth routes that email, on the auth
+  // binding (10 a minute) under its own keys. Per user, whatever address asks, and per client
+  // address group, whoever asks.
+  web_link_user: {
+    name: 'web_link_user',
+    binding: (env) => env.RL_AUTH,
+    key: (c) => `web-link:user:${c.var.tenant.userId}`,
+  },
+  web_link_address: {
+    name: 'web_link_address',
+    binding: (env) => env.RL_AUTH,
+    key: (c) => `web-link:address:${addressGroup(clientIp(c.req.raw.headers))}`,
+  },
+  // An AI agent's requests (`agentLimited`): per approval (one person's one app in one workspace)
+  // on the voice token's binding (20 a minute), and per workspace, everyone's apps together, on the
+  // send binding (30 a minute), each under its own keys. The MCP endpoint and the API routes count
+  // apart: one tool call is a request to each.
+  agent_grant: {
+    name: 'agent_grant',
+    binding: (env) => env.RL_VOICE_TOKEN,
+    key: (c) => {
+      const { orgId, userId, clientId } = agentOf(c);
+      return `agent:${agentSurface(c)}:${orgId}:${userId}:${clientId}`;
+    },
+  },
+  agent_org: {
+    name: 'agent_org',
+    binding: (env) => env.RL_MESSAGE_SEND,
+    key: (c) => `agent:${agentSurface(c)}:${agentOf(c).orgId}`,
   },
 };
 
@@ -335,7 +429,12 @@ const TWO_FACTOR_LOCKED = 'ACCOUNT_TEMPORARILY_LOCKED';
  * the lock and the wait this file answers with cannot drift apart.
  */
 export const TWO_FACTOR_LOCK_SECONDS = 15 * 60;
-const TWO_FACTOR_LOCKED_MESSAGE = `Too many wrong codes. Wait ${TWO_FACTOR_LOCK_SECONDS / 60} minutes and try again.`;
+/**
+ * How many wrong codes in a row set that lock (Better Auth's default, stated so the account
+ * deletion check in account/second-factor.ts counts to the same number).
+ */
+export const TWO_FACTOR_MAX_FAILED_CODES = 10;
+export const TWO_FACTOR_LOCKED_MESSAGE = `Too many wrong codes. Wait ${TWO_FACTOR_LOCK_SECONDS / 60} minutes and try again.`;
 
 /**
  * Gives every 429 under `/api/auth` the shape of every other limit: the `rate_limited` envelope
@@ -384,6 +483,16 @@ export function limitTaker(c: Context<AppEnv>, rule: RateLimitRule): () => Promi
     logger.warn('rate_limit.hit', { rule: rule.name, route });
     return false;
   };
+}
+
+/**
+ * Takes one from both counts of the AI agent making this request (`c.var.agent` must be set). True
+ * when either is over its limit: the caller answers with `limitedResponse`. The approval's own
+ * count goes first, so an app over its limit does not use up the workspace's.
+ */
+export async function agentLimited(c: Context<AppEnv>): Promise<boolean> {
+  if (!(await limitTaker(c, RULES.agent_grant)())) return true;
+  return !(await limitTaker(c, RULES.agent_org)());
 }
 
 /**

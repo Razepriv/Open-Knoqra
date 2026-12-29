@@ -58,6 +58,45 @@ describe('401 handler', () => {
     handle(new ApiError(401, 'Nope.'));
     expect(router.navigate).toHaveBeenCalledOnce();
   });
+
+  it('keeps a user whose session is still live and fetches the queries again', async () => {
+    const router = fakeRouter('/settings');
+    const cache = { clear: vi.fn(), invalidateQueries: vi.fn() };
+    const stillSignedIn = vi.fn(() => Promise.resolve(true));
+    const handle = createUnauthorizedHandler(router, cache, stillSignedIn);
+    handle(new ApiError(401, 'Old cookie.'));
+    handle(new ApiError(401, 'Old cookie.'));
+    await vi.waitFor(() => expect(cache.invalidateQueries).toHaveBeenCalledOnce());
+    expect(stillSignedIn).toHaveBeenCalledOnce();
+    expect(router.navigate).not.toHaveBeenCalled();
+    expect(cache.clear).not.toHaveBeenCalled();
+    // The next 401 is checked again.
+    handle(new ApiError(401, 'Old cookie.'));
+    await vi.waitFor(() => expect(stillSignedIn).toHaveBeenCalledTimes(2));
+  });
+
+  it('signs out once the check says the session ended', async () => {
+    const router = fakeRouter('/settings');
+    const cache = { clear: vi.fn(), invalidateQueries: vi.fn() };
+    const handle = createUnauthorizedHandler(router, cache, () => Promise.resolve(false));
+    handle(new ApiError(401, 'Signed out.'));
+    await vi.waitFor(() => expect(router.navigate).toHaveBeenCalledOnce());
+    expect(router.navigate).toHaveBeenCalledWith({
+      to: '/sign-in',
+      search: { next: '/settings', expired: true },
+    });
+    expect(cache.clear).toHaveBeenCalledOnce();
+    expect(cache.invalidateQueries).not.toHaveBeenCalled();
+  });
+
+  it('signs out when the check itself fails', async () => {
+    const router = fakeRouter('/contacts');
+    const handle = createUnauthorizedHandler(router, { clear: vi.fn() }, () =>
+      Promise.reject(new Error('unreachable')),
+    );
+    handle(new ApiError(401, 'Signed out.'));
+    await vi.waitFor(() => expect(router.navigate).toHaveBeenCalledOnce());
+  });
 });
 
 describe('error classification', () => {

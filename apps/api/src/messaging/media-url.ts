@@ -13,6 +13,14 @@ export const DESK_LINK_SECONDS = 3600;
 /** The provider may fetch an outbound file late or retry: its link lasts a day. */
 export const PROVIDER_LINK_SECONDS = 86_400;
 
+/**
+ * The furthest a link's expiry can be from now when it is checked: the longest link signed here
+ * (PROVIDER_LINK_SECONDS), its rounding up to the hour (linkExpiry), and five minutes for clocks
+ * that differ. A link that claims a later expiry was never signed by this code, whatever its
+ * signature, so it is refused: a leaked key or a past mistake cannot make a link that never ends.
+ */
+export const LATEST_LINK_EXPIRY_SECONDS = PROVIDER_LINK_SECONDS + 3600 + 300;
+
 const encoder = new TextEncoder();
 /** Derived keys by secret: deterministic, so sharing them across requests is safe. */
 const keys = new Map<string, Promise<CryptoKey>>();
@@ -98,7 +106,9 @@ export async function verifyMediaUrl(
   if (!o || !e || !s || !/^\d{1,12}$/.test(e) || o.length > 64 || s.length > 64)
     return { ok: false };
   const expires = Number(e);
-  if (expires * 1000 <= (input.nowMs ?? Date.now())) return { ok: false };
+  const now = input.nowMs ?? Date.now();
+  if (expires * 1000 <= now) return { ok: false };
+  if (expires * 1000 > now + LATEST_LINK_EXPIRY_SECONDS * 1000) return { ok: false };
   const expected = await signature(env, input.attachmentId, o, expires);
   return sameText(expected, s) ? { ok: true, orgId: o, expires } : { ok: false };
 }

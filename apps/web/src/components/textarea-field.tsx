@@ -1,4 +1,4 @@
-import type { TextareaHTMLAttributes } from 'react';
+import type { Ref, TextareaHTMLAttributes } from 'react';
 import { focusRing } from '../lib/ui-classes';
 
 export interface TextareaFieldProps
@@ -9,6 +9,7 @@ export interface TextareaFieldProps
   /** Shown under the field, right-aligned, such as "12 / 500". */
   counter?: string;
   error?: string | null;
+  ref?: Ref<HTMLTextAreaElement>;
 }
 
 /** A labelled multi-line input sunk into a cell, matching `Field`, with an optional inline error. */

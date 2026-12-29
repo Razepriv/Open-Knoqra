@@ -269,6 +269,11 @@ export const message = pgTable(
     dispatchPayload: jsonb('dispatch_payload'),
     /** Set by the one worker that hands the message to the provider (exactly once). */
     dispatchClaimedAt: timestamp('dispatch_claimed_at', { withTimezone: true }),
+    /**
+     * A WhatsApp template message's header, footer and buttons as the recipient got them (links
+     * with their filled-in ends), for the thread. Null for every other message.
+     */
+    templateParts: jsonb('template_parts'),
   },
   (table) => [
     foreignKey({
@@ -297,6 +302,20 @@ export const message = pgTable(
       .where(sql`${table.status} = 'queued' and ${table.dispatchPayload} is not null`),
     index('message_conversation_idx').on(
       table.conversationId,
+      table.occurredAt.desc().nullsFirst(),
+      table.id.desc().nullsFirst(),
+    ),
+    // Message text search (knoqra_search_messages in sql/rls.sql): a substring of the body within
+    // one workspace. Trigrams of the body under the workspace's id, so a search never reads
+    // another workspace's entries (pg_trgm and btree_gin, created by migration 0027).
+    index('message_body_search_idx').using(
+      'gin',
+      table.organizationId,
+      table.body.op('gin_trgm_ops'),
+    ),
+    // A workspace's messages newest first: the search's plan for words most messages hold.
+    index('message_organization_recent_idx').on(
+      table.organizationId,
       table.occurredAt.desc().nullsFirst(),
       table.id.desc().nullsFirst(),
     ),

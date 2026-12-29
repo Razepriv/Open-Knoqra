@@ -12,6 +12,7 @@ type VoicemailJson = {
   fromE164: string;
   durationSeconds: number;
   transcript: string | null;
+  audioUrl: string | null;
   listenedAt: string | null;
   createdAt: string;
 };
@@ -98,6 +99,8 @@ describe('GET /api/v1/voicemails', () => {
       fromE164: '+12025550177',
       durationSeconds: 12,
       transcript: 'Call me back.',
+      // The core keeps no voicemail audio: no link without an edition that does.
+      audioUrl: null,
       listenedAt: null,
       createdAt: '2026-01-02T10:00:00.000Z',
     });

@@ -162,11 +162,13 @@ The two-panel auth outline (`authLayout`, as AuthLayout): brand side and the for
 - `fields`: a count, or a `SkeletonFieldProps` per field (for hints).
 - `afterFields`: anything between the fields and the button (a checkbox, a "Forgot password?" link).
 - `afterButton`: anything under the button (a "Use a backup code instead" link).
+- `afterForm`: anything between the form and its footer line (sign-in's passkey option).
 - `titleWraps`: the form title takes a second line below 640px, for a long title in the narrow
   card ("Forgot your password?").
 - `label`: makes it the status.
 
-Other attributes pass through to the `<main>`. Its panels carry the anchors `auth-hero`,
+Under the footer line it always draws the "Powered by KNOQRA" line, as AuthLayout does. Other
+attributes pass through to the `<main>`. Its panels carry the anchors `auth-hero`,
 `auth-form` and `auth-form-column`, and each field `field`.
 
 ```tsx

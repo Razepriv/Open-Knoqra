@@ -4,6 +4,7 @@ import {
   currentPermissions,
   evaluateChannel,
   isEmergencyNumber,
+  isSenderId,
   isTerminal,
   normalizePhone,
   type SpendDecision,
@@ -37,6 +38,7 @@ import {
 } from '../lib/voice-provider';
 import type { CreateBody, DialJson } from '../routes/calls-schemas';
 import { holdFirstBlock } from './call-hold';
+import { bindCallToDialItem } from './dial-items';
 import { ensureWallet } from './ledger';
 import { providerSpendDecision } from './provider-spend';
 
@@ -62,6 +64,8 @@ export type CallTarget =
     }
   | { kind: 'none' }
   | { kind: 'invalid_phone' }
+  /** The contact is a short code or sender ID: it texts in but cannot be called. */
+  | { kind: 'not_callable' }
   | { kind: 'emergency' }
   | { kind: 'contact_not_found' };
 
@@ -215,6 +219,7 @@ export async function resolveTarget(
     if (toE164 === null) {
       const [picked] = await contactsWhere(tx, eq(contact.id, input.contactId ?? ''));
       if (!picked) return { kind: 'contact_not_found' };
+      if (isSenderId(picked.phoneE164)) return { kind: 'not_callable' };
       toE164 = picked.phoneE164;
     }
     const found = await holdersOf(tx, toE164);
@@ -291,7 +296,9 @@ export class CallRefused extends Error {
       | { kind: 'spend'; decision: SpendDecision }
       | { kind: 'rate' }
       | { kind: 'state'; alreadyMine: boolean }
-      | { kind: 'guard'; guard: CallGuardJson },
+      | { kind: 'guard'; guard: CallGuardJson }
+      /** Not the item in progress in the caller's own dial list, or another contact's. */
+      | { kind: 'dial_item' },
   ) {
     super('call refused');
     this.name = 'CallRefused';
@@ -379,6 +386,10 @@ export async function authorizeCall(tx: Tx, input: CreateInput) {
     })
     .returning();
   if (!row) throw new Error('call insert returned no row');
+  if (body.dialItemId !== undefined) {
+    const item = { id: body.dialItemId, contactId: body.contactId, userId: tenant.userId };
+    if (!(await bindCallToDialItem(tx, item, callId))) throw new CallRefused({ kind: 'dial_item' });
+  }
   await tx.insert(callRoute).values({
     clientState: row.clientState,
     organizationId: tenant.orgId,
@@ -419,9 +430,28 @@ export function isAnswerable(row: CallRow): boolean {
   );
 }
 
-/** Re-checks under the row lock, reserves and assigns the call to the answering user. */
+/**
+ * An inbound call this user already answered that has not connected yet: answering it again is a
+ * retry (the Desk's or the app's phone could not pick it up yet), not a second answer.
+ */
+export function isAnsweredBy(row: CallRow, userId: string): boolean {
+  return (
+    row.direction === 'inbound' &&
+    row.state === 'ringing' &&
+    row.userId === userId &&
+    (row.reservationId !== null || row.paidMinutes !== null)
+  );
+}
+
+/**
+ * Re-checks under the row lock, reserves and assigns the call to the answering user. A retry by
+ * the user who answered it (isAnsweredBy) gets the call as it is, holding nothing more (`again`).
+ */
 export async function answerCall(tx: Tx, env: Env, tenant: Tenant, id: string) {
   const [row] = await lockedCall(tx, id);
+  if (row && isAnsweredBy(row, tenant.userId)) {
+    return { row, json: await callJsonById(tx, id), again: true };
+  }
   if (!row || !isAnswerable(row)) {
     const alreadyMine =
       row?.userId === tenant.userId && (row.reservationId !== null || row.paidMinutes !== null);
@@ -459,5 +489,5 @@ export async function answerCall(tx: Tx, env: Env, tenant: Tenant, id: string) {
     entityId: id,
     metadata: { spend: reserved.decision.reason, includedMinutes: reserved.includedMinutes },
   });
-  return { row: updated, json: await callJsonById(tx, id) };
+  return { row: updated, json: await callJsonById(tx, id), again: false };
 }

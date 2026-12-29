@@ -1,4 +1,6 @@
 import { expect, test } from '@playwright/test';
+import { addContact, openFromList } from './contact-helpers';
+import { HAS_EDITION_PAGES } from './edition';
 import { signIn, signUp } from './session';
 
 const primary = (page: import('@playwright/test').Page) =>
@@ -15,6 +17,7 @@ test('every rail link is present, navigates and marks the current page', async (
     { name: 'Contacts', path: '/contacts' },
     { name: 'Usage', path: '/usage' },
     { name: 'Numbers', path: '/numbers' },
+    { name: 'Power dialer', path: '/dialer' },
   ];
   for (const { name, path } of pages) {
     await rail.getByRole('link', { name }).click();
@@ -44,11 +47,35 @@ test('every page in the shell names itself in the tab title', async ({ page }) =
   await expect(page).toHaveTitle('Settings · KNOQRA');
   await page.goto('/contacts/import');
   await expect(page).toHaveTitle('Import contacts · KNOQRA');
-  // Leaving the shell must not leave the last page's name on the sign-in tab.
+  for (const { path, title } of [
+    { path: '/tasks', title: 'Tasks · KNOQRA' },
+    // KNOQRA Cloud's pages name themselves through the Desk extension point. The admin pages
+    // answer 403 to this account, but the tab still says which page it is.
+    ...(HAS_EDITION_PAGES
+      ? [
+          { path: '/companies', title: 'Companies · KNOQRA' },
+          { path: '/deals', title: 'Deals · KNOQRA' },
+          { path: '/rates', title: 'Call rates · KNOQRA' },
+          { path: '/admin', title: 'Admin · KNOQRA' },
+        ]
+      : []),
+    { path: '/no-such-page', title: 'Page not found · KNOQRA' },
+  ]) {
+    await page.goto(path);
+    await expect(page, path).toHaveTitle(title);
+  }
+  // A contact's page names the kind of page, never the person: the tab title is seen by anyone
+  // who looks at the screen, the taskbar or the browser's history.
+  await page.goto('/contacts');
+  await addContact(page, { name: 'Tabitha Private', phone: '+12025550186' });
+  await openFromList(page, 'Tabitha Private');
+  await expect(page).toHaveTitle('Contact · KNOQRA');
+  await page.goto('/settings');
+  // Leaving the shell must not leave the last page's name on the sign-in tab: it names itself.
   await page.getByRole('button', { name: 'Account menu' }).click();
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
   await expect(page).toHaveURL(/sign-in/);
-  await expect(page).toHaveTitle('KNOQRA');
+  await expect(page).toHaveTitle('Sign in · KNOQRA');
 });
 
 test('the pages that were stubs now open their feature', async ({ page }) => {
@@ -81,6 +108,10 @@ test('the user menu shows the account and signs out', async ({ page }) => {
     'href',
     '/settings',
   );
+  // Help opens beside the Desk, so a call or a draft is not lost.
+  const help = page.getByRole('menuitem', { name: 'Help (opens in a new tab)' });
+  await expect(help).toHaveAttribute('href', 'https://knoqra.app/help/');
+  await expect(help).toHaveAttribute('target', '_blank');
   await page.getByRole('menuitem', { name: 'Sign out' }).click();
   await expect(page).toHaveURL(/sign-in/);
 });
@@ -149,6 +180,63 @@ test('at 800px the rail becomes a bottom bar', async ({ page }) => {
   if (!rail || !main) throw new Error('rail or main is not laid out');
   expect(rail.width).toBeGreaterThan(rail.height * 4);
   expect(rail.y).toBeGreaterThanOrEqual(main.y + main.height - 1);
+});
+
+test('on a 320px phone More opens the edition pages and Settings from the keyboard', async ({
+  page,
+}) => {
+  test.skip(!HAS_EDITION_PAGES, 'this edition adds no pages of its own to the rail');
+  await page.setViewportSize({ width: 320, height: 640 });
+  await signUp(page);
+  const rail = primary(page);
+  // The bar keeps seven items: the six core pages, then More in the place of Settings.
+  await expect(rail.getByRole('link', { name: 'Settings' })).toBeHidden();
+  const more = rail.getByRole('button', { name: 'More' });
+  await expect(more).toBeVisible();
+  const box = await more.boundingBox();
+  if (!box) throw new Error('More is not laid out');
+  expect(box.x + box.width).toBeLessThanOrEqual(320);
+  expect(box.width).toBeGreaterThanOrEqual(37);
+
+  // From More on, keys only: open the sheet, close it, open it again and go to Companies.
+  await more.focus();
+  await page.keyboard.press('Enter');
+  const sheet = page.getByRole('dialog', { name: 'More' });
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByRole('button', { name: 'Close More' })).toBeFocused();
+  for (const name of ['Power dialer', 'Companies', 'Deals', 'Settings']) {
+    const link = sheet.getByRole('link', { name });
+    await expect(link).toBeVisible();
+    const size = await link.boundingBox();
+    expect(size?.height, `${name} is a full tap target`).toBeGreaterThanOrEqual(44);
+    expect((size?.x ?? 0) + (size?.width ?? 0)).toBeLessThanOrEqual(320);
+  }
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  await expect(more).toBeFocused();
+
+  await page.keyboard.press('Enter');
+  await expect(sheet.getByRole('button', { name: 'Close More' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(sheet.getByRole('link', { name: 'Power dialer' })).toBeFocused();
+  await page.keyboard.press('Tab');
+  await expect(sheet.getByRole('link', { name: 'Companies' })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page).toHaveURL(/\/companies$/);
+  await expect(page).toHaveTitle('Companies · KNOQRA');
+  await expect(sheet).toHaveCount(0);
+
+  // From 1024px the column lists the pages and has no More. A sheet open as the window grows
+  // closes, and focus moves to the column's link for this page.
+  await more.focus();
+  await page.keyboard.press('Enter');
+  await expect(sheet).toBeVisible();
+  await page.setViewportSize({ width: 1100, height: 800 });
+  await expect(sheet).toHaveCount(0);
+  await expect(more).toBeHidden();
+  const companies = rail.getByRole('link', { name: 'Companies' });
+  await expect(companies).toHaveAttribute('aria-current', 'page');
+  await expect(companies).toBeFocused();
 });
 
 test('signing out clears the cached theme so the next visitor starts from the system', async ({

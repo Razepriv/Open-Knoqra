@@ -17,6 +17,7 @@ import { buildProvider, openConnectionSecret } from '../connectors/registry';
 import type { Env } from '../env';
 import { logger } from '../lib/logger';
 import { workspaceOwnerIds } from '../lib/owners';
+import { ringLegOf } from '../lib/ring-leg';
 import { isValidMasterKey } from '../lib/secret-envelope';
 import { loadConnection } from '../lib/voice-provider';
 import { reportError } from '../observability/report';
@@ -38,7 +39,8 @@ import { attributedTo } from './raw-event';
  * key, and the block is recorded once (an audit row and an in-app notification to each owner),
  * with no call row and no charge. A call the guard cannot trace to any workspace is hung up through
  * the editions' `untracedCallHangUp` (the platform account, in KNOQRA Cloud) and only logged. On a
- * connection an edition shares between workspaces, only the client state traces a call.
+ * connection an edition shares between workspaces, only the client state traces a call. A leg an
+ * edition placed itself to ring a workspace's login for an inbound call is let through (isRingLeg).
  */
 
 const TELNYX = 'telnyx';
@@ -92,6 +94,7 @@ export async function guardOutboundCall(
   const start = telnyxOutboundStart(body);
   if (start === null) return PASS;
   const code = emergencyCode(start.to);
+  if (code === null && isRingLeg(ctx, provider, body)) return PASS;
   if (code === null && start.clientState !== null) {
     const claim = await claimByClientState(ctx, start);
     if (claim.kind === 'authorized') return PASS;
@@ -99,6 +102,18 @@ export async function guardOutboundCall(
   }
   if (code === null && start.clientState === null && (await boundCall(ctx.db, start))) return PASS;
   return block(ctx, start, code);
+}
+
+/**
+ * A leg an edition placed itself, on a shared URL, to ring a workspace's login for an inbound call
+ * (ApiExtension.ringLeg): no one dialed it, and the call it rings for is billed and recorded as an
+ * inbound call (events/ring-leg.ts). Only the edition can place one (in KNOQRA Cloud, on a Voice
+ * API application only KNOQRA's key reaches), so it is let through; it still never reaches an
+ * emergency number (checked first).
+ */
+function isRingLeg(ctx: GuardContext, provider: string, body: unknown): boolean {
+  if (ctx.connectorOrgId !== null) return false;
+  return ringLegOf(ctx.env, provider, body, ctx.fetch ? { fetch: ctx.fetch } : {}) !== null;
 }
 
 /**
@@ -408,8 +423,8 @@ function showsAuthorizedCallerId(
   // The authorized number itself, however Telnyx writes it (with or without `+`, a North American
   // number without its `1`, a URI on a Telnyx host): no number database decides this one.
   if (start.from === null) {
-    // No caller id at all: the call's later events would carry none either, and an event without
-    // one is never applied, so it would run unbilled. The Desk and the app always set one.
+    // No caller id at all: the Desk and the app always show the workspace's number, so the API
+    // authorized no such call. It is refused like any other caller id the API did not authorize.
     logger.warn('call_guard.no_caller_id', { rawEventId: ctx.rawEventId });
     return false;
   }
@@ -604,7 +619,7 @@ async function orgOfNumber(db: Database, from: string | null): Promise<string | 
   return route?.orgId ?? null;
 }
 
-type Hangup =
+export type Hangup =
   | { kind: 'hung_up' }
   | { kind: 'already_ended' }
   | { kind: 'refused'; status: number; code: string };
@@ -639,7 +654,7 @@ async function workspaceEndCall(
  * succeed on retry, so it is returned as refused; anything else (network, 5xx, 408, 429, an
  * unopenable key) throws so the queue retries.
  */
-async function endWith(
+export async function endWith(
   endCall: (callControlId: string) => Promise<void>,
   callControlId: string,
 ): Promise<Hangup> {

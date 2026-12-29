@@ -9,7 +9,9 @@ const SETTLE_MS = 8_000;
 /**
  * No skeleton glyphs or loading status left, fonts loaded: the page is what a person would see.
  * Returns false when it was still loading at the deadline, so the scan can say so instead of
- * passing a loading state.
+ * passing a loading state. A status is read by its label, or its text when it has none: the
+ * outline `index.html` draws before the scripts run says "Loading KNOQRA" as text, and a scan that
+ * took it for a settled page scrolled and ran axe while the app was still drawing.
  */
 async function settle(page: Page): Promise<boolean> {
   const settled = await page
@@ -17,7 +19,9 @@ async function settle(page: Page): Promise<boolean> {
       () =>
         !document.querySelector('[data-ascii-skeleton]') &&
         ![...document.querySelectorAll('[role="status"]')].some((el) =>
-          /^(Loading|Checking)/.test(el.getAttribute('aria-label') ?? ''),
+          /^(Loading|Checking)/.test(
+            (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
+          ),
         ),
       undefined,
       { timeout: SETTLE_MS },
@@ -29,6 +33,23 @@ async function settle(page: Page): Promise<boolean> {
 }
 
 /**
+ * Scrolls to the end of the page, lets late content land, then scrolls to the end again. Content
+ * that arrives after the first scroll (a chart chunk, a list's next page) can grow or redraw the
+ * page and leave the scroll mid-page or at the top, where the phone's bottom bar covers a row and
+ * axe counts it obscured. The scan runs right after the second scroll, as it did after the first.
+ */
+async function scrollToEndOnceLoaded(page: Page): Promise<void> {
+  const scrollToEnd = () =>
+    page.evaluate(() => {
+      const root = document.scrollingElement ?? document.documentElement;
+      root.scrollTo(0, root.scrollHeight);
+    });
+  await scrollToEnd();
+  await settle(page);
+  await scrollToEnd();
+}
+
+/**
  * Everything wrong with the current page, as readable lines; empty when it is accessible. axe
  * serious and critical violations (id, impact, help and the first three targets), plus the two
  * landmark rules axe does not enforce for us: exactly one `<main>` and exactly one visible `<h1>`.
@@ -37,12 +58,16 @@ async function settle(page: Page): Promise<boolean> {
 export async function accessibilityProblems(
   page: Page,
   label: string,
-  options: { landmarks?: boolean; allowLoading?: boolean } = {},
+  options: { landmarks?: boolean; allowLoading?: boolean; scrollToEnd?: boolean } = {},
 ): Promise<string[]> {
   const problems: string[] = [];
   // `allowLoading` is for a page that shows loading placeholders on purpose (the UI showcase).
   if (!(await settle(page)) && !options.allowLoading)
     problems.push(`${label}: still loading after ${SETTLE_MS}ms`);
+  // `scrollToEnd` is for phone widths: the rail is a bar that stays at the bottom of the screen
+  // while the page scrolls, so at the top of a long page a row behind it counts as an obscured
+  // target. At the end of the page the bar sits after the content and covers nothing.
+  if (options.scrollToEnd) await scrollToEndOnceLoaded(page);
   const results = await new AxeBuilder({ page }).withTags(AXE_TAGS).analyze();
   for (const violation of results.violations) {
     if (!BLOCKING.has(violation.impact ?? '')) continue;

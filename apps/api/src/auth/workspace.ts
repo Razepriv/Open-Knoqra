@@ -1,5 +1,5 @@
 import { type Database, member, organization, session, user } from '@knoqra/db';
-import { and, asc, eq, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, isNull } from 'drizzle-orm';
 import { logger } from '../lib/logger';
 
 const ID_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
@@ -84,11 +84,44 @@ export async function ensurePersonalWorkspace(
 }
 
 /**
- * The organization a new session should start in: the user's oldest membership. A user with no
- * membership at all (for example, after a failed sign-up hook) gets their personal workspace back.
- * Null leaves the session without an organization, so requests get 409 no_active_org.
+ * The request header an app build that can switch workspaces sends with its sign-in calls. Only
+ * such a client (and the Desk) may start in the workspace last chosen elsewhere: an older app with
+ * no switcher would be stuck there.
  */
-export async function initialOrganizationId(db: Database, userId: string): Promise<string | null> {
+export const WORKSPACE_SWITCH_HEADER = 'x-knoqra-workspace-switch';
+
+/**
+ * Whether a new session from this request may return to the workspace last chosen on any device:
+ * a sign-in from the Desk's own page (its Origin), or from an app build that says it can switch
+ * (`WORKSPACE_SWITCH_HEADER: 1`). Released app builds without a switcher (their Expo origin is
+ * `knoqra://`) and any request that says neither keep the oldest membership, as before teams.
+ */
+export function canReturnToLastWorkspace(
+  headers: Headers | null | undefined,
+  deskOrigin: string,
+): boolean {
+  if (!headers) return false;
+  if (headers.get(WORKSPACE_SWITCH_HEADER) === '1') return true;
+  if (headers.get('expo-origin')) return false;
+  return headers.get('origin') === deskOrigin;
+}
+
+/**
+ * The organization a new session should start in. A client that can switch workspaces
+ * (`returnToLast`) gets the active organization of the user's most recently updated session whose
+ * membership still exists (Better Auth stores each `set-active` on the session, so the Desk returns
+ * to the workspace last chosen on any device); every other client, and that one when nothing is
+ * remembered, gets the user's oldest membership. A user with no membership at all (for example,
+ * after a failed sign-up hook) gets their personal workspace back. Null leaves the session without
+ * an organization, so requests get 409 no_active_org.
+ */
+export async function initialOrganizationId(
+  db: Database,
+  userId: string,
+  returnToLast = false,
+): Promise<string | null> {
+  const remembered = returnToLast ? await lastActiveOrgId(db, userId) : null;
+  if (remembered) return remembered;
   const existing = await firstMembershipOrgId(db, userId);
   if (existing) return existing;
   const [owner] = await db
@@ -98,6 +131,32 @@ export async function initialOrganizationId(db: Database, userId: string): Promi
     .limit(1);
   if (!owner) throw new Error('session created for an unknown user');
   return ensurePersonalWorkspace(db, owner);
+}
+
+/** The active organization of the user's latest session, when they are still a member of it. */
+export async function lastActiveOrgId(db: Database, userId: string): Promise<string | null> {
+  const [row] = await db
+    .select({ orgId: member.organizationId })
+    .from(session)
+    .innerJoin(
+      member,
+      and(
+        eq(member.organizationId, session.activeOrganizationId),
+        eq(member.userId, session.userId),
+      ),
+    )
+    .where(eq(session.userId, userId))
+    .orderBy(desc(session.updatedAt), desc(session.createdAt))
+    .limit(1);
+  return row?.orgId ?? null;
+}
+
+/** Points the user's sessions that have no workspace yet at `orgId` (a sign-up that joined by invitation). */
+export async function pointNewSessions(db: Database, userId: string, orgId: string): Promise<void> {
+  await db
+    .update(session)
+    .set({ activeOrganizationId: orgId })
+    .where(and(eq(session.userId, userId), isNull(session.activeOrganizationId)));
 }
 
 /** The organization of the user's oldest membership, or null when the user belongs to none. */

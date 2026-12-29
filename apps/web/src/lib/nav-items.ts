@@ -1,4 +1,14 @@
-import { Hash, House, Inbox, type LucideIcon, Phone, Settings, Users, Wallet } from 'lucide-react';
+import {
+  Hash,
+  House,
+  Inbox,
+  ListOrdered,
+  type LucideIcon,
+  Phone,
+  Settings,
+  Users,
+  Wallet,
+} from 'lucide-react';
 
 /**
  * Paths of pages that other branches add. Typed as plain `string` so links to them compile before
@@ -25,6 +35,14 @@ export const NAV_ITEMS: readonly NavItem[] = [
   { label: 'Contacts', to: CONTACTS_PATH, icon: Users },
   { label: 'Usage', to: '/usage', icon: Wallet },
   { label: 'Numbers', to: '/numbers', icon: Hash },
+];
+
+/**
+ * Core pages past the six that fit a phone's bottom bar: in the column from 1024px, and behind More
+ * below that, like an edition's own pages.
+ */
+export const WIDE_NAV_ITEMS: readonly NavItem[] = [
+  { label: 'Power dialer', to: '/dialer', icon: ListOrdered },
 ];
 
 /** Pinned at the bottom of the rail. */

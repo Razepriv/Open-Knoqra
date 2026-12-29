@@ -21,9 +21,10 @@ import { failureMessage } from '../../lib/failure-copy';
 import { CONTACTS_IMPORT_PATH, CONTACTS_PATH } from '../../lib/nav-items';
 import { useEffectiveTimeZone } from '../../lib/time-zone';
 import { type ActivityEntry, type TodayWeekRow, useWeek } from '../../lib/today';
-import { chipText, dayHeader, weekRangeLabel } from '../../lib/today-format';
+import { chipText, dayHeader, shortWeekRangeLabel, weekRangeLabel } from '../../lib/today-format';
 import { focusRing, textPill } from '../../lib/ui-classes';
 import { useOnline } from '../../lib/use-online';
+import { ScrollRegion } from '../scroll-region';
 import { WeekRowsSkeleton } from '../skeletons/today-skeleton';
 import { PanelError } from './widget-frame';
 
@@ -266,36 +267,44 @@ export function WeekGrid({ start, currentStart, today, onStartChange }: WeekGrid
           EVERY CHANNEL, ONE ROW PER PERSON
         </span>
         <span className="flex-1" />
-        <div className="flex items-center gap-[6px]">
+        {/* On the narrowest phones "This week" takes its own line above the arrows. */}
+        <div className="flex flex-wrap items-center gap-[6px]">
           {start !== currentStart ? (
             <button type="button" className={textPill} onClick={() => onStartChange(currentStart)}>
               This week
             </button>
           ) : null}
-          <button
-            type="button"
-            aria-label="Previous week"
-            className={navButton}
-            onClick={() => onStartChange(addDays(start, -7))}
-          >
-            <ChevronLeft size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
-          <span className="flex h-[38px] items-center gap-2 whitespace-nowrap rounded-full border border-[color:var(--pillBorder)] bg-[color:var(--pill)] px-[14px] font-medium text-[13px] leading-none [box-shadow:var(--pillShadow)]">
-            <CalendarDays size={15} strokeWidth={1.75} aria-hidden="true" />
-            <span aria-live="polite">{weekRangeLabel(start)}</span>
-          </span>
-          <button
-            type="button"
-            aria-label="Next week"
-            className={navButton}
-            onClick={() => onStartChange(addDays(start, 7))}
-          >
-            <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
-          </button>
+          <div className="flex items-center gap-[6px]">
+            <button
+              type="button"
+              aria-label="Previous week"
+              className={navButton}
+              onClick={() => onStartChange(addDays(start, -7))}
+            >
+              <ChevronLeft size={16} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+            <span className="flex h-[38px] items-center gap-2 whitespace-nowrap rounded-full border border-[color:var(--pillBorder)] bg-[color:var(--pill)] px-[14px] font-medium text-[13px] leading-none [box-shadow:var(--pillShadow)]">
+              <CalendarDays size={15} strokeWidth={1.75} aria-hidden="true" />
+              <span aria-live="polite">
+                <span className="sm:hidden">{shortWeekRangeLabel(start)}</span>
+                <span className="hidden sm:inline">{weekRangeLabel(start)}</span>
+              </span>
+            </span>
+            <button
+              type="button"
+              aria-label="Next week"
+              className={navButton}
+              onClick={() => onStartChange(addDays(start, 7))}
+            >
+              <ChevronRight size={16} strokeWidth={1.75} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       </div>
 
-      <div className="-mx-1 overflow-x-auto px-1 pb-1">
+      {/* Below 740px the grid scrolls sideways: a focusable region, so keyboards can scroll it
+          too, even while it holds no link (loading, or a week of rows without one). */}
+      <ScrollRegion label="Week grid" className="-mx-1 px-1 pb-1">
         <div className="flex min-w-[740px] flex-col gap-2">
           <DayHeaders days={days} today={today} />
           {week.isError && !week.data ? (
@@ -330,7 +339,7 @@ export function WeekGrid({ start, currentStart, today, onStartChange }: WeekGrid
             </Reveal>
           )}
         </div>
-      </div>
+      </ScrollRegion>
     </section>
   );
 }

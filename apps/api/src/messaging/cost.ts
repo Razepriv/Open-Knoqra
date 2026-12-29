@@ -1,9 +1,10 @@
-import { type MessagingChannel, messageCostMicros, type SpendDecision } from '@knoqra/core';
+import type { MessagingChannel, SpendDecision } from '@knoqra/core';
 import { ledgerEntry, type Tx } from '@knoqra/db';
 import { and, eq } from 'drizzle-orm';
 import type { Env } from '../env';
 import { type IncludedUsage, includedUsageOf } from '../lib/included-usage';
 import { logger } from '../lib/logger';
+import { type MessagePriceCategory, messagePriceMicros } from '../lib/message-pricing';
 import { grantsStarterCredit } from '../lib/voice-provider';
 import { ensureWallet, reserve, settleReservation } from '../services/ledger';
 
@@ -18,13 +19,16 @@ export const messageReleaseKey = (messageId: string): string => `message:${messa
 
 export interface MessageReserveInput {
   orgId: string;
-  actorUserId: string;
+  /** Null for an automatic send (a keyword reply). */
+  actorUserId: string | null;
   channel: MessagingChannel;
   messageId: string;
   /** The sender the message goes out on: decides the development starter credit. */
   provider: 'fake' | 'telnyx';
-  /** The recipient's number: an edition's included texts may depend on it. */
+  /** The recipient's number: an edition's included texts and prices may depend on it. */
   toE164: string;
+  /** What the message is charged as; unset when it is not known (the flat rate applies). */
+  category?: MessagePriceCategory | null;
 }
 
 export type MessageReserveResult =
@@ -54,7 +58,7 @@ export function messageStarterCredit(
  * Holds one of the edition's included texts when there is one (none in the core), else the
  * channel's flat rate on M2's ledger, keyed by the message id.
  */
-export function ledgerMessageCost(env: Pick<Env, 'APP_ENV' | 'EXTENSIONS'>): MessageCostHook {
+export function ledgerMessageCost(env: Env): MessageCostHook {
   const included = includedUsageOf(env);
   return {
     async beforeSend(tx, input) {
@@ -70,7 +74,11 @@ export function ledgerMessageCost(env: Pick<Env, 'APP_ENV' | 'EXTENSIONS'>): Mes
       if (covered) return { ok: true, decision: { outcome: 'ok', reason: 'ok' } };
       const reserved = await reserve(tx, {
         orgId: input.orgId,
-        amountMicros: messageCostMicros(input.channel),
+        amountMicros: messagePriceMicros(env, {
+          channel: input.channel,
+          category: input.category ?? null,
+          toE164: input.toE164,
+        }),
         idempotencyKey: messageReserveKey(input.messageId),
         refType: 'message',
         refId: input.messageId,
@@ -89,7 +97,7 @@ export function ledgerMessageCost(env: Pick<Env, 'APP_ENV' | 'EXTENSIONS'>): Mes
 /** The message's hold on the ledger, if it was sent after message costs began. */
 async function reservationOf(tx: Tx, orgId: string, messageId: string) {
   const [row] = await tx
-    .select({ id: ledgerEntry.id, kind: ledgerEntry.kind })
+    .select({ id: ledgerEntry.id, kind: ledgerEntry.kind, heldMicros: ledgerEntry.heldDeltaMicros })
     .from(ledgerEntry)
     .where(
       and(
@@ -142,7 +150,11 @@ export async function settleMessageCost(
 export interface CloseMessageHoldsInput {
   orgId: string;
   messageId: string;
-  /** Captures at this channel's rate; null releases. */
+  /**
+   * Captures when set (the message's channel), releases when null. A capture charges what the hold
+   * reserved at send, whatever price that was, never a rate looked up again now: a price that
+   * changes between the send and the receipt changes nothing already held.
+   */
   capture: MessagingChannel | null;
 }
 
@@ -165,7 +177,7 @@ export async function closeMessageHolds(
   });
   const hold = await reservationOf(tx, input.orgId, input.messageId);
   if (!hold) return;
-  const costMicros = input.capture === null ? 0 : messageCostMicros(input.capture);
+  const costMicros = input.capture === null ? 0 : hold.heldMicros;
   const entry = await settleReservation(tx, {
     orgId: input.orgId,
     reservationId: hold.id,

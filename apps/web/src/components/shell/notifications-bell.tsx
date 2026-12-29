@@ -1,9 +1,10 @@
 import { Reveal } from '@knoqra/ui';
 import * as Popover from '@radix-ui/react-popover';
-import { Link } from '@tanstack/react-router';
+import { Link, type LinkProps } from '@tanstack/react-router';
 import { Bell } from 'lucide-react';
 import { useState } from 'react';
 import { relativeTime } from '../../lib/format';
+import { notificationTarget } from '../../lib/notification-target';
 import {
   type AppNotification,
   badgeLabel,
@@ -19,7 +20,7 @@ import { useToast } from '../use-toast';
 const NOW_REFRESH_MS = 30_000;
 const UPDATE_FAILED = "Couldn't update notifications. Try again.";
 
-const ROW_CLASS = `flex w-full items-start gap-3 rounded-[14px] px-3 py-2.5 text-left text-[14px] hover:bg-[color:var(--pressed)] ${focusRing}`;
+const ROW_CLASS = 'flex w-full items-start gap-3 rounded-[14px] px-3 py-2.5 text-left text-[14px]';
 
 function Row({
   item,
@@ -46,17 +47,17 @@ function Row({
       </span>
     </>
   );
-  if (item.refType === 'task') {
-    return (
-      <Link to="/tasks" onClick={() => onOpen(item)} className={ROW_CLASS}>
-        {content}
-      </Link>
-    );
-  }
+  const target = notificationTarget(item);
+  // Nothing to open: plain text, so it does not look or read like a control.
+  if (!target) return <div className={ROW_CLASS}>{content}</div>;
   return (
-    <button type="button" onClick={() => onOpen(item)} className={ROW_CLASS}>
+    <Link
+      {...(target as LinkProps)}
+      onClick={() => onOpen(item)}
+      className={`${ROW_CLASS} hover:bg-[color:var(--pressed)] ${focusRing}`}
+    >
       {content}
-    </button>
+    </Link>
   );
 }
 

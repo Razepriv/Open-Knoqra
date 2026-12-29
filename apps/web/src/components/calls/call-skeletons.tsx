@@ -53,6 +53,27 @@ export function SkeletonBlock({
   );
 }
 
+/**
+ * A block whose width is a share of its flex row (`70%`, `min(128px, 38%)`). The flex item carries
+ * the width, so the percentage resolves against the row: on the glyph block alone it resolved
+ * against a shrink-to-fit box of no width and drew nothing.
+ */
+function RowShareBlock({
+  width,
+  height,
+  className,
+}: {
+  width: string;
+  height: number;
+  className?: string;
+}) {
+  return (
+    <span className="block min-w-0" style={{ width }}>
+      <SkeletonBlock width="100%" height={height} className={className} />
+    </span>
+  );
+}
+
 /** Text lines; widths are percentages of the slot. */
 export function SkeletonLines({ widths, className }: { widths: number[]; className?: string }) {
   return (
@@ -166,7 +187,7 @@ export function WalletSkeleton() {
 /** The dialer panel: heading and live-updates pill, the number field, the 4x3 keypad, Call. */
 export function DialerSkeleton() {
   return (
-    <Panel className="flex min-h-0 flex-col p-[18px]">
+    <Panel className="flex min-h-0 min-w-0 flex-col p-[18px]">
       <SkeletonGroup label="Loading the dialer" className="flex min-h-0 flex-col gap-[14px]">
         <div className="flex items-center gap-[10px]">
           <SkeletonLines widths={[30, 45]} className="flex-1" />
@@ -174,7 +195,7 @@ export function DialerSkeleton() {
         </div>
         <div className="flex flex-col gap-[10px] rounded-[22px] bg-[color:var(--cell)] px-4 py-[14px] [box-shadow:var(--cellShadow)]">
           <div className="flex items-center gap-2">
-            <SkeletonBlock width="70%" height={40} />
+            <RowShareBlock width="70%" height={40} />
             <span className="flex-1" />
             <SkeletonBlock width={40} height={40} circle />
           </div>
@@ -192,12 +213,16 @@ export function DialerSkeleton() {
   );
 }
 
-/** The pre-call check while it runs: the two chips an allowed call shows (consent, hold). */
+/**
+ * The pre-call check while it runs: the two chips an allowed call shows (consent, hold). One 28px
+ * row at every width: on a phone the chips shrink instead of wrapping, so the check that usually
+ * lands on page load (the one-line keypad hint) moves the page below as little as on a desktop.
+ */
 export function DialCheckSkeleton() {
   return (
-    <SkeletonGroup label="Checking this number" className="flex flex-wrap justify-center gap-[6px]">
-      <SkeletonBlock width={128} height={28} className="rounded-[14px]" />
-      <SkeletonBlock width={208} height={28} className="rounded-[14px]" />
+    <SkeletonGroup label="Checking this number" className="flex justify-center gap-[6px]">
+      <RowShareBlock width="min(128px, 38%)" height={28} className="rounded-[14px]" />
+      <RowShareBlock width="min(208px, 58%)" height={28} className="rounded-[14px]" />
     </SkeletonGroup>
   );
 }
@@ -257,7 +282,7 @@ export function CallDockSkeleton() {
 /** The whole Calls page while its route loads: dialer, the Calls panel and the Wallet ribbon. */
 export function CallsPageSkeleton() {
   return (
-    <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(320px,430px)_minmax(0,1fr)]">
+    <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[minmax(320px,430px)_minmax(0,1fr)]">
       <DialerSkeleton />
       <Panel className="flex min-h-0 flex-col gap-3 p-[18px]">
         <SkeletonGroup label="Loading calls" className="flex min-h-0 flex-col gap-3">

@@ -19,6 +19,7 @@ import {
   SkeletonShell,
   SkeletonText,
   StatusDot,
+  shellLayout,
   Toast,
 } from './index';
 
@@ -333,9 +334,34 @@ describe('skeleton kit', () => {
     expect(statuses()).toHaveLength(0);
   });
 
+  it('the rail shrinks its items below sm so seven fit 320 and 360 px screens', () => {
+    const { rail } = shellLayout;
+    for (const item of ['a', 'button', '[data-skeleton-part=rail-circle]']) {
+      for (const rule of ['size-auto', 'aspect-square', 'min-w-0', 'max-w-11', 'flex-1']) {
+        expect(rail).toContain(`max-sm:[&>${item}]:${rule}`);
+      }
+    }
+    expect(rail).toContain('max-[374px]:gap-0.5');
+    expect(rail).toContain('max-[374px]:p-1.5');
+    // The loading outline draws the same rail, so it shrinks the same way.
+    const { container } = render(<SkeletonShell />);
+    const outline = container.querySelector('[data-skeleton-part="rail"]');
+    expect(outline?.className).toBe(rail);
+  });
+
   it('SkeletonShell defaults to the Desk rail: six pages plus Settings', () => {
     const { container } = render(<SkeletonShell />);
     expect(container.querySelectorAll('[data-skeleton-part="rail-circle"]')).toHaveLength(7);
+  });
+
+  it('SkeletonShell draws edition circles only from lg, as the app leaves them off the bottom bar', () => {
+    const { container } = render(<SkeletonShell railItems={7} wideRailItems={2} />);
+    const circles = [...container.querySelectorAll('[data-skeleton-part="rail-circle"]')];
+    expect(circles).toHaveLength(9);
+    const wideOnly = circles.filter((circle) => circle.className.includes('max-lg:hidden'));
+    expect(wideOnly).toHaveLength(2);
+    // They sit with the pages, before the spacer and Settings.
+    expect(circles.slice(6, 8)).toEqual(wideOnly);
   });
 
   it('SkeletonShell adds the ribbon column when asked', () => {

@@ -17,9 +17,9 @@ import { fakeProviderEnabled } from '../lib/fake-provider';
 import { logger } from '../lib/logger';
 import { isValidMasterKey, openSecret, telnyxKeyAad } from '../lib/secret-envelope';
 import { connectionRefused } from '../lib/voice-provider';
-import { adapterFor } from '../routes/webhooks';
+import { adapterFor } from '../lib/webhook-adapter';
 import { isActiveSynced, registrationFor, sendableFor } from '../services/sender-registration';
-import { takeOverRoute } from './routing';
+import { dropReleasedRoute, takeOverRoute } from './routing';
 
 export interface Sender {
   id: string;
@@ -247,13 +247,22 @@ export async function syncedTelnyxNumber(
  * left as they are, unless their number is no longer an active synced number. A channel with no
  * sender at all gets one when a number qualifies: the account's WhatsApp number (approved first,
  * then the caller id), and for SMS the number the SMS Enable flow registered.
+ *
+ * `receiveOnlySms` is for a workspace that may never register for US texting (an edition's
+ * `smsRegistrationRefusal`, for example numbers on a provider account it shares): with no
+ * registration, its caller id, or else its first SMS number, becomes the SMS sender with the
+ * registration status the number gives (not started), and every other SMS number it holds routes
+ * to that sender, so texts to any of them reach the Inbox. The composer
+ * keeps SMS to US numbers paused until a registration is approved, which here never happens.
  */
 export async function refreshTelnyxSenders(
   tx: Tx,
-  opts: { orgId?: string; whatsappSynced?: boolean } = {},
+  opts: { orgId?: string; whatsappSynced?: boolean; receiveOnlySms?: boolean } = {},
 ): Promise<void> {
   const whatsappSynced = opts.whatsappSynced !== false;
   const senders = await tx.select().from(channelConnection).for('update');
+  /** Senders this refresh deleted: their channels may take another number below. */
+  const dropped = new Set<string>();
   const numbers = await tx.select().from(phoneNumber).where(eq(phoneNumber.provider, 'telnyx'));
   const byE164 = new Map(numbers.map((n) => [n.e164, n]));
   for (const sender of senders.filter((s) => s.provider === 'telnyx')) {
@@ -263,11 +272,13 @@ export async function refreshTelnyxSenders(
       // account no longer lists as active has left the workspace whatever WhatsApp says.
       if (!isActiveSynced(row)) {
         await tx.delete(channelConnection).where(eq(channelConnection.id, sender.id));
+        dropped.add(sender.id);
       }
       continue;
     }
     if (!row || sendableFor(row, sender.channel) !== 'ok') {
       await tx.delete(channelConnection).where(eq(channelConnection.id, sender.id));
+      dropped.add(sender.id);
       continue;
     }
     const registrationStatus = registrationFor(row, sender.channel);
@@ -280,7 +291,8 @@ export async function refreshTelnyxSenders(
   }
   const orgId = opts.orgId ?? numbers[0]?.organizationId;
   if (!orgId) return;
-  const taken = new Set(senders.map((s) => s.channel));
+  // A channel whose sender was just deleted takes another number now, not at the next sync.
+  const taken = new Set(senders.filter((s) => !dropped.has(s.id)).map((s) => s.channel));
   if (!taken.has('whatsapp') && whatsappSynced) {
     const candidate = await whatsappCandidate(tx, numbers);
     if (candidate) await adoptSender(tx, orgId, 'whatsapp', candidate);
@@ -290,9 +302,97 @@ export async function refreshTelnyxSenders(
       .select({ phone: smsRegistration.phoneE164 })
       .from(smsRegistration)
       .limit(1);
-    const row = registration ? byE164.get(registration.phone) : undefined;
-    if (row && sendableFor(row, 'sms') === 'ok') await adoptSender(tx, orgId, 'sms', row);
+    const registered = registration ? byE164.get(registration.phone) : undefined;
+    if (registered && sendableFor(registered, 'sms') === 'ok') {
+      await adoptSender(tx, orgId, 'sms', registered);
+    } else if (opts.receiveOnlySms === true) {
+      // Also past a registration whose number the workspace no longer has (one made before it
+      // moved to a shared account): it can never register again, so it would never get one.
+      const candidate = await receiveOnlySmsCandidate(tx, numbers);
+      if (candidate) await adoptSender(tx, orgId, 'sms', candidate);
+    }
   }
+  if (opts.receiveOnlySms === true) await routeEverySmsNumber(tx, orgId, numbers);
+}
+
+/**
+ * A workspace that may never register has one SMS sender but may hold several numbers: each of
+ * them routes to that sender, so a text to any of them reaches the Inbox (replies go out from the
+ * sender's number). A number another workspace still holds keeps its route there; a route of a
+ * workspace that no longer holds the number is taken over (only that route: its sender stays). The
+ * route of a number this workspace no longer holds is dropped.
+ */
+async function routeEverySmsNumber(
+  tx: Tx,
+  orgId: string,
+  numbers: PhoneNumberRow[],
+): Promise<void> {
+  const [sender] = await tx
+    .select({ id: channelConnection.id, address: channelConnection.address })
+    .from(channelConnection)
+    .where(and(eq(channelConnection.channel, 'sms'), eq(channelConnection.provider, 'telnyx')))
+    .limit(1);
+  if (!sender) return;
+  const usable = new Set(numbers.filter((n) => sendableFor(n, 'sms') === 'ok').map((n) => n.e164));
+  // Routes are readable across workspaces (route_lookup), so these are filtered to this one.
+  const routed = await tx
+    .select({ address: channelRoute.address })
+    .from(channelRoute)
+    .where(
+      and(
+        eq(channelRoute.organizationId, orgId),
+        eq(channelRoute.provider, 'telnyx'),
+        eq(channelRoute.channel, 'sms'),
+      ),
+    );
+  const mine = new Set(routed.map((r) => r.address));
+  for (const address of [...usable].sort()) {
+    if (mine.has(address)) continue;
+    if (!(await takeOverRoute(tx, orgId, 'telnyx', 'sms', address))) continue;
+    await tx
+      .insert(channelRoute)
+      .values({
+        organizationId: orgId,
+        provider: 'telnyx',
+        channel: 'sms',
+        address,
+        connectionId: sender.id,
+      })
+      .onConflictDoNothing({
+        target: [channelRoute.provider, channelRoute.channel, channelRoute.address],
+      });
+  }
+  for (const address of mine) {
+    if (address !== sender.address && !usable.has(address)) {
+      await dropReleasedRoute(tx, orgId, 'telnyx', 'sms', address);
+    }
+  }
+}
+
+/**
+ * Routes every SMS number of a workspace that may never register to its SMS sender, after a write
+ * that replaced the sender (its routes went with the old connection). Inside the number lock.
+ */
+export async function routeReceiveOnlySmsNumbers(tx: Tx, orgId: string): Promise<void> {
+  const numbers = await tx.select().from(phoneNumber).where(eq(phoneNumber.provider, 'telnyx'));
+  await routeEverySmsNumber(tx, orgId, numbers);
+}
+
+/** The number to make a receive-only SMS sender: the caller id, else the first SMS number. */
+async function receiveOnlySmsCandidate(
+  tx: Tx,
+  numbers: PhoneNumberRow[],
+): Promise<PhoneNumberRow | undefined> {
+  const usable = numbers
+    .filter((n) => sendableFor(n, 'sms') === 'ok')
+    .sort((a, b) => a.e164.localeCompare(b.e164));
+  if (usable.length === 0) return undefined;
+  const [credential] = await tx
+    .select({ callerId: providerCredential.callerIdE164 })
+    .from(providerCredential)
+    .where(eq(providerCredential.provider, 'telnyx'))
+    .limit(1);
+  return usable.find((n) => n.e164 === credential?.callerId) ?? usable[0];
 }
 
 /** The number to make the WhatsApp sender: approved before pending, the caller id first. */

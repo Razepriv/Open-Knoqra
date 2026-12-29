@@ -10,8 +10,14 @@ export interface Env {
   ASSETS: Fetcher;
 }
 
+/**
+ * `/.well-known/oauth-*` is how an AI agent (an MCP client) finds where to sign in: the API
+ * answers those on this origin too (apps/api/src/mcp/routes.ts).
+ */
+const OAUTH_DISCOVERY_PREFIX = '/.well-known/oauth-';
+
 export function isApiPath(pathname: string): boolean {
-  return pathname.startsWith('/api/');
+  return pathname.startsWith('/api/') || pathname.startsWith(OAUTH_DISCOVERY_PREFIX);
 }
 
 /**

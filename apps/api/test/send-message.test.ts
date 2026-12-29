@@ -1,5 +1,5 @@
 import { env } from 'cloudflare:workers';
-import { auditEvent, message, messageTemplate, withTenant } from '@knoqra/db';
+import { auditEvent, contact, message, messageTemplate, withTenant } from '@knoqra/db';
 import {
   FakeProvider,
   fakeMessageEvent,
@@ -9,6 +9,7 @@ import {
 } from '@knoqra/providers';
 import { and, eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { app, createApp } from '../src/app';
 import type { Env } from '../src/env';
 import type { MessageCostHook } from '../src/messaging/cost';
 import { sendMessage } from '../src/messaging/send';
@@ -115,10 +116,12 @@ async function thread(
     company?: string;
     channel?: 'sms' | 'whatsapp';
     consent?: boolean;
+    /** The contact's number; a US 555-01xx number by default. */
+    phone?: string;
   } = {},
 ): Promise<Thread> {
   const channel = opts.channel ?? 'sms';
-  const phone = nextPhone(org);
+  const phone = opts.phone ?? nextPhone(org);
   const created = await post('/api/v1/contacts', org.cookie, {
     displayName: opts.nameIsPhone ? phone : (opts.name ?? 'Sam Rivera'),
     phone,
@@ -427,6 +430,45 @@ describe('gating', () => {
     ).toHaveLength(0);
   });
 
+  it('refuses a short code thread with not_textable, even with consent on file', async () => {
+    const [ct] = await tenant(orgA, (tx) =>
+      tx
+        .insert(contact)
+        .values({
+          organizationId: orgA.orgId,
+          displayName: '22395',
+          phoneE164: '22395',
+          source: 'inbound',
+          sourceDetail: 'Inbound SMS',
+        })
+        .returning(),
+    );
+    const contactId = ct?.id as string;
+    const granted = await put(`/api/v1/contacts/${contactId}/permissions/sms`, orgA.cookie, {
+      status: 'granted',
+      evidence: 'Agreed in person',
+    });
+    expect(granted.status).toBe(200);
+    const conv = await post('/api/v1/conversations', orgA.cookie, { contactId, channel: 'sms' });
+    const opened = (await conv.json()) as Envelope<{ id: string; composer: { reason: string } }>;
+    expect(opened.data?.composer).toMatchObject({ mode: 'blocked', reason: 'sender_id' });
+    const conversationId = opened.data?.id as string;
+
+    const r = await sendText(orgA, conversationId, 'Hello');
+    expect(r.status).toBe(422);
+    expect(r.body.error?.code).toBe('not_textable');
+    expect(r.body.error?.message).toMatch(/short codes or sender IDs/);
+    const denied = await auditsOf(orgA, 'message.send', 'denied');
+    expect(denied.some((a) => (a.metadata as { reason?: string }).reason === 'sender_id')).toBe(
+      true,
+    );
+    expect(
+      await tenant(orgA, (tx) =>
+        tx.select().from(message).where(eq(message.conversationId, conversationId)),
+      ),
+    ).toHaveLength(0);
+  });
+
   it('refuses a pending sandbox with send_paused', async () => {
     const t = await thread(pausedOrg);
     const r = await sendText(pausedOrg, t.conversationId, 'Hello');
@@ -436,6 +478,131 @@ describe('gating', () => {
     expect(denied.map((a) => (a.metadata as { reason?: string }).reason)).toContain(
       'registration_pending',
     );
+  });
+
+  describe('US texting registration applies to US numbers only', () => {
+    const UK = '+442079460958';
+    const CANADA = '+14165550123';
+
+    const composerOf = async (org: Org, conversationId: string) =>
+      (
+        (await (
+          await get(`/api/v1/conversations/${conversationId}`, org.cookie)
+        ).json()) as Envelope<{
+          composer: { mode: string; reason: string };
+        }>
+      ).data?.composer;
+
+    it('keeps a US number paused while the registration is not approved', async () => {
+      const t = await thread(pausedOrg);
+      expect(await composerOf(pausedOrg, t.conversationId)).toMatchObject({
+        mode: 'paused',
+        reason: 'registration_pending',
+      });
+      const r = await sendText(pausedOrg, t.conversationId, 'Hello');
+      expect(r.status).toBe(422);
+      expect(r.body.error?.code).toBe('send_paused');
+    });
+
+    it('sends to a number outside the US while the registration is pending', async () => {
+      const t = await thread(pausedOrg, { phone: UK });
+      expect(await composerOf(pausedOrg, t.conversationId)).toMatchObject({
+        mode: 'free',
+        reason: 'ok',
+      });
+      const r = await sendText(pausedOrg, t.conversationId, 'Hello from abroad');
+      expect(r.status).toBe(201);
+      expect(r.body.data?.status).toBe('queued');
+    });
+
+    it('does not treat a Canadian number as a US one', async () => {
+      const t = await thread(pausedOrg, { phone: CANADA });
+      const r = await sendText(pausedOrg, t.conversationId, 'Hello Canada');
+      expect(r.status).toBe(201);
+    });
+
+    it('still refuses a number outside the US without consent, or after an opt-out', async () => {
+      const unknown = await thread(pausedOrg, { phone: '+442079460959', consent: false });
+      const refused = await sendText(pausedOrg, unknown.conversationId, 'Hello');
+      expect(refused.status).toBe(422);
+      expect(refused.body.error?.code).toBe('send_blocked');
+      const t = await thread(pausedOrg, { phone: '+442079460960' });
+      const out = await put(`/api/v1/contacts/${t.contactId}/permissions/sms`, pausedOrg.cookie, {
+        status: 'opted_out',
+        evidence: 'Asked to stop',
+      });
+      expect(out.status).toBe(200);
+      const r = await sendText(pausedOrg, t.conversationId, 'Hello');
+      expect(r.status).toBe(422);
+      expect(r.body.error?.code).toBe('send_blocked');
+    });
+
+    it('keeps WhatsApp on Meta’s approval for a number outside the US', async () => {
+      const t = await thread(pausedOrg, { phone: '+442079460961', channel: 'whatsapp' });
+      const r = await send(pausedOrg, t.conversationId, {
+        clientMessageId: crypto.randomUUID(),
+        body: 'Hello',
+      });
+      expect(r.status).toBe(422);
+      expect(r.body.error?.code).toBe('send_paused');
+    });
+
+    it('agrees with the senders list: every text held there is refused here, abroad too', async () => {
+      const executionContext = {
+        waitUntil: () => {},
+        passThroughOnException: () => {},
+      } as unknown as ExecutionContext;
+      // An edition that refuses US texting registration (KNOQRA numbers), and one that does not.
+      const refusing = createApp([
+        {
+          name: 'refusing-edition',
+          smsRegistrationRefusal: async () => 'Not available on these numbers.',
+        },
+      ]);
+      const bindings = env as unknown as Env;
+      const cases: Array<[typeof app, string, boolean]> = [
+        [app, '+442079460963', false],
+        [refusing, '+442079460964', true],
+      ];
+      for (const [server, phone, heldEverywhere] of cases) {
+        const listed = await server.request(
+          '/api/v1/messaging/senders',
+          { headers: { cookie: pausedOrg.cookie } },
+          bindings,
+          executionContext,
+        );
+        const items =
+          (
+            (await listed.json()) as Envelope<{
+              items: Array<{ channel: string; holdsEverySend: boolean }>;
+            }>
+          ).data?.items ?? [];
+        const sms = items.find((s) => s.channel === 'sms');
+        expect(sms?.holdsEverySend).toBe(heldEverywhere);
+        const t = await thread(pausedOrg, { phone });
+        const r = await server.request(
+          `/api/v1/conversations/${t.conversationId}/messages`,
+          {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', cookie: pausedOrg.cookie },
+            body: JSON.stringify({ clientMessageId: crypto.randomUUID(), body: 'Hello abroad' }),
+          },
+          bindings,
+          executionContext,
+        );
+        expect(r.status).toBe(heldEverywhere ? 422 : 201);
+        if (heldEverywhere) {
+          expect(((await r.json()) as Envelope<unknown>).error?.code).toBe('send_paused');
+        }
+      }
+    });
+
+    it('leaves an approved sender sending to US numbers and abroad', async () => {
+      const us = await thread(orgA);
+      expect((await sendText(orgA, us.conversationId, 'Hello')).status).toBe(201);
+      const abroad = await thread(orgA, { phone: '+442079460962' });
+      expect((await sendText(orgA, abroad.conversationId, 'Hello')).status).toBe(201);
+    });
   });
 
   it('requires a template on WhatsApp without a recent inbound', async () => {

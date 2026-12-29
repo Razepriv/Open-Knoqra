@@ -1,0 +1,1 @@
+ALTER TABLE "message" ADD COLUMN "template_parts" jsonb;

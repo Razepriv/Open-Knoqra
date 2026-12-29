@@ -169,6 +169,48 @@
       "when": 1795090000000,
       "tag": "0024_whatsapp_template_sync",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "7",
+      "when": 1795110000000,
+      "tag": "0025_passkeys",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "7",
+      "when": 1795120000000,
+      "tag": "0026_message_template_parts",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "7",
+      "when": 1795140000000,
+      "tag": "0021_teams_foundation",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "7",
+      "when": 1795300000000,
+      "tag": "0027_message_search",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "7",
+      "when": 1797892395746,
+      "tag": "0028_mcp_oauth",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "7",
+      "when": 1797892583075,
+      "tag": "0029_dial_sessions",
+      "breakpoints": true
     }
   ]
 }

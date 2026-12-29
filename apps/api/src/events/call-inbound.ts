@@ -23,12 +23,13 @@ export const CALL_ROUTE_PROVIDER_ID_UNIQUE = 'call_route_provider_provider_call_
  * only) wins; otherwise the dialed number's provider_number_route. A Telnyx route counts only while
  * the number is still an active number of that workspace's last sync: a route claimed without that
  * proof, or kept after the number left (to another customer on the shared account, say), never
- * hands a call to a workspace that does not own the number. Such a call is parked.
+ * hands a call to a workspace that does not own the number. Such a call is parked. Editions ask it
+ * too, for the workspace whose login an inbound call should ring (ApiExtension.ringLeg).
  */
 export async function inboundOrg(
   db: Database,
   env: Pick<Env, 'APP_ENV'>,
-  event: NormalizedCallEvent,
+  event: Pick<NormalizedCallEvent, 'provider' | 'to' | 'orgHint'>,
 ): Promise<string | null> {
   const hintAllowed = event.provider === 'fake' && env.APP_ENV !== 'production';
   if (hintAllowed && event.orgHint) return event.orgHint;
@@ -91,10 +92,38 @@ async function contactFor(tx: Tx, orgId: string, phoneE164: string): Promise<str
 }
 
 /**
+ * What a caller id that is no phone number says when the caller withheld it. Providers send these
+ * words (or a SIP address with one as its user) in place of a number.
+ */
+const WITHHELD_CALLER_IDS = new Set([
+  'anonymous',
+  'restricted',
+  'private',
+  'unknown',
+  'unavailable',
+  'withheld',
+]);
+
+/**
+ * The caller id an inbound call stores: the number in E.164 when it is one, an empty string when
+ * the caller shows none (missing, blank or withheld: the Desk and the app say "No caller ID"), and
+ * otherwise the caller id as given (a SIP address, say).
+ */
+export function storedCallerId(from: string): string {
+  const phone = normalizePhone(from);
+  if (phone.ok) return phone.value;
+  const trimmed = from.trim();
+  const user = trimmed.replace(/^(?:sips?|tel):/i, '').split('@')[0] ?? '';
+  const bare = user.replace(/^\+/, '').trim().toLowerCase();
+  return bare === '' || WITHHELD_CALLER_IDS.has(bare) ? '' : trimmed;
+}
+
+/**
  * Creates an inbound call and its route, ringing the organization's owner and matched to a contact
  * by the caller's number. No reservation: answering reserves. Returns null when the organization
  * has no owner. A concurrent create for the same provider call id fails on
- * CALL_ROUTE_PROVIDER_ID_UNIQUE; the caller then resolves the winner's route.
+ * CALL_ROUTE_PROVIDER_ID_UNIQUE; the caller then resolves the winner's route. A call that shows no
+ * caller id is created all the same, with an empty caller and no contact.
  */
 export async function createInboundCall(
   tx: Tx,
@@ -103,7 +132,8 @@ export async function createInboundCall(
 ): Promise<string | null> {
   const ownerId = await ownerOf(tx, orgId);
   if (ownerId === null) return null;
-  const phone = normalizePhone(event.from);
+  const fromE164 = storedCallerId(event.from);
+  const phone = normalizePhone(fromE164);
   const contactId = phone.ok ? await contactFor(tx, orgId, phone.value) : null;
   const id = newId('cl');
   const clientState = randomHex(16);
@@ -114,7 +144,7 @@ export async function createInboundCall(
     contactId,
     direction: 'inbound',
     state: 'queued',
-    fromE164: phone.ok ? phone.value : event.from,
+    fromE164,
     toE164: event.to,
     provider: event.provider,
     providerCallId: event.providerCallId,

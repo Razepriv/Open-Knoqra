@@ -1,4 +1,5 @@
 import type { components } from '@knoqra/api-client';
+import { isSenderId } from '@knoqra/core';
 import { CHANNEL_ORDER, type Channel } from './contact360-channels';
 import { formatDayLabel } from './format';
 
@@ -129,12 +130,13 @@ export function blockedPillText(
 }
 
 /**
- * Why an archived or merged contact cannot be messaged (the API refuses to open a conversation
- * with one), as a short pill label and a full sentence; null when it can be messaged.
+ * Why an archived or merged contact, or a short code or sender ID, cannot be messaged (the API
+ * refuses), as a short pill label and a full sentence; null when it can be messaged.
  */
 export function readOnlyMessageReason(contact: {
   archivedAt: string | null;
   mergedIntoId: string | null;
+  phoneE164?: string;
 }): { short: string; full: string } | null {
   if (contact.mergedIntoId !== null) {
     return {
@@ -146,6 +148,12 @@ export function readOnlyMessageReason(contact: {
     return {
       short: 'Archived',
       full: "Archived contacts can't be messaged. Restore the contact first.",
+    };
+  }
+  if (contact.phoneE164 !== undefined && isSenderId(contact.phoneE164)) {
+    return {
+      short: 'Receive only',
+      full: "Short codes and sender IDs can't be texted back. Their texts still arrive in the Inbox.",
     };
   }
   return null;

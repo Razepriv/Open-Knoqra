@@ -38,7 +38,7 @@ const WIZARD_STEPS = PROVIDES_NUMBERS
 
 /**
  * Where the edition provides numbers, the wizard has no connect or number step: the test call still
- * needs a provider and a number, so the workspace connects its own in Settings and assigns one of
+ * needs a provider and a number, so the workspace saves its own (connectOwnTelnyx) and assigns one of
  * its numbers on the Numbers page.
  */
 async function connectAndAssignOutsideTheWizard(page: Page): Promise<void> {

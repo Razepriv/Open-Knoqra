@@ -10,6 +10,10 @@ import { ApiError, api, throwIfFailed } from './api';
 import { callsRoot } from './calls';
 import { setupKey } from './setup';
 
+import { notifyVoiceDisconnected } from './voice-events';
+
+export { notifyVoiceDisconnected, onVoiceDisconnected } from './voice-events';
+
 export type VoiceConnection = NonNullable<components['schemas']['VoiceConnection']>;
 export type VoiceConnectionInput = components['schemas']['PutVoiceConnection'];
 export type VoiceStatus = components['schemas']['VoiceStatus'];
@@ -76,25 +80,6 @@ export function invalidateVoiceQueries(queryClient: QueryClient): void {
   for (const queryKey of [voiceConnectionKey, voiceStatusKey, preflightRoot, setupKey]) {
     void queryClient.invalidateQueries({ queryKey });
   }
-}
-
-type DisconnectListener = () => void;
-const disconnectListeners = new Set<DisconnectListener>();
-
-/**
- * Runs `listener` each time this tab disconnects Telnyx (the call session drops its voice client).
- * Returns the unsubscribe function.
- */
-export function onVoiceDisconnected(listener: DisconnectListener): () => void {
-  disconnectListeners.add(listener);
-  return () => {
-    disconnectListeners.delete(listener);
-  };
-}
-
-/** Tells every `onVoiceDisconnected` subscriber that this tab disconnected the provider. */
-export function notifyVoiceDisconnected(): void {
-  for (const listener of [...disconnectListeners]) listener();
 }
 
 /**

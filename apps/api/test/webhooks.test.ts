@@ -81,12 +81,18 @@ async function countAllRaw(): Promise<number> {
   return rows[0]?.n ?? 0;
 }
 
-function ingest(spyEnv: Env, body: string, signature: string) {
+function ingest(
+  spyEnv: Env,
+  body: string,
+  signature: string,
+  opts: Parameters<typeof ingestWebhook>[4] = {},
+) {
   return ingestWebhook(
     spyEnv,
     fake,
     new Headers({ 'x-fake-signature': signature }),
     new TextEncoder().encode(body),
+    opts,
   );
 }
 
@@ -307,12 +313,16 @@ describe('ingestWebhook queueing', () => {
     expect(await rowsFor(id)).toHaveLength(1);
     expect(flaky.sent).toHaveLength(0);
 
-    // Inside the 60 s window the first attempt may still be in flight: do not send again.
+    // The row says its send failed, so the provider's quick retry sends it at once, and only once.
+    expect(await rowsFor(id)).toMatchObject([{ status: 'parked', parkReason: 'enqueue_failed' }]);
     const early = await ingest(flaky.env, body, sig);
     expect(early).toMatchObject({ status: 200, duplicate: true });
-    expect(flaky.sent).toHaveLength(0);
+    expect(flaky.sent).toHaveLength(1);
+    expect(await rowsFor(id)).toMatchObject([{ status: 'pending', parkReason: null }]);
+    await ingest(flaky.env, body, sig);
+    expect(flaky.sent).toHaveLength(1);
 
-    // Past the window the row is treated as orphaned and re-enqueued.
+    // A row with no such mark that is still unprocessed past the window is sent again too.
     await withAdminDb((db) =>
       db
         .update(providerEventRaw)
@@ -321,7 +331,42 @@ describe('ingestWebhook queueing', () => {
     );
     const retry = await ingest(flaky.env, body, sig);
     expect(retry).toMatchObject({ status: 200, duplicate: true });
-    expect(flaky.sent).toHaveLength(1);
+    expect(flaky.sent).toHaveLength(2);
+  });
+
+  it('offers every duplicate to afterDuplicate, never to afterStore', async () => {
+    const id = uid('ev_after_dup');
+    const body = fakeEventBody(id);
+    const sig = await fake.signWebhook(body);
+    const stored: string[] = [];
+    const duplicates: string[] = [];
+    const hooks = {
+      afterStore: (s: { rawEventId: string }) => void stored.push(s.rawEventId),
+      afterDuplicate: (s: { rawEventId: string; body: unknown }) => {
+        expect(s.body).toEqual(JSON.parse(body));
+        duplicates.push(s.rawEventId);
+      },
+    };
+    // The queue send fails: neither hook runs for the delivery that stored the row.
+    const flaky = newSpy({ failFirst: true });
+    await expect(ingest(flaky.env, body, sig, hooks)).rejects.toThrow('queue unavailable');
+    expect(stored).toEqual([]);
+    const [row] = await rowsFor(id);
+    // The provider delivers it again: a duplicate of a row still unprocessed.
+    expect(await ingest(flaky.env, body, sig, hooks)).toMatchObject({ duplicate: true });
+    expect(duplicates).toEqual([row?.id]);
+    expect(stored).toEqual([]);
+    // The failed send may still have queued it, so the queue can apply the row before the repeat
+    // arrives: that repeat is offered to afterDuplicate too (its hook keeps its work to one run).
+    await withAdminDb((db) =>
+      db
+        .update(providerEventRaw)
+        .set({ processedAt: sql`now()`, status: 'processed' })
+        .where(eq(providerEventRaw.externalEventId, id)),
+    );
+    expect(await ingest(flaky.env, body, sig, hooks)).toMatchObject({ duplicate: true });
+    expect(duplicates).toEqual([row?.id, row?.id]);
+    expect(stored).toEqual([]);
   });
 
   it('does not re-send an old duplicate that was already processed', async () => {

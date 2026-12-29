@@ -672,6 +672,109 @@ describe('meter backstop', () => {
   });
 });
 
+describe('a call whose hangup event was lost', () => {
+  /** A Telnyx that answers the call status with `data` and refuses everything else. */
+  const telnyxStatus = (data: object, status = 200) =>
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const { pathname } = new URL(input instanceof Request ? input.url : String(input));
+      const isStatus = (init?.method ?? 'GET') === 'GET' && /^\/v2\/calls\/[^/]+$/.test(pathname);
+      return isStatus ? Response.json({ data }, { status }) : new Response('{}', { status: 500 });
+    }) as typeof fetch;
+  const agoIso = (now: Date, minutes: number) =>
+    new Date(now.getTime() - minutes * MINUTE).toISOString();
+
+  async function telnyxCall(label: string, now: Date, minutesAgo: number, paidMinutes = 10) {
+    const u = await newUser(label);
+    const callId = await dial(u);
+    await saveTelnyxCredential(u.orgId, `+1202555${Math.floor(1000 + Math.random() * 9000)}`);
+    await answered(callId, now, minutesAgo, `v3:${crypto.randomUUID()}`);
+    await withAdminDb((db) =>
+      db.update(call).set({ provider: 'telnyx', paidMinutes }).where(eq(call.id, callId)),
+    );
+    return { u, callId };
+  }
+
+  it('ends it at the provider end time, bills to then, and frees the hold and the person', async () => {
+    const now = new Date();
+    const { u, callId } = await telnyxCall('meter-lost', now, 8);
+    const deps = { now, fetch: telnyxStatus({ is_alive: false, end_time: agoIso(now, 5) }) };
+    const run = () => withAppDb((db) => meterLiveCalls(db, spyEnv().env, u.orgId, deps));
+    expect(await run()).toEqual({ checked: 1, failed: 0 });
+    expect(await callRow(callId)).toMatchObject({
+      state: 'completed',
+      billableSeconds: 180,
+      costMicros: 3 * RATE,
+      paidMinutes: 10,
+    });
+    expect((await totalsOf(u.orgId)).held).toBe(0);
+    expect(await lockHolder(u.userId)).toBeNull();
+    expect(await cutoffNotices(callId)).toHaveLength(0);
+    // Nothing left to do on the next run.
+    expect(await run()).toEqual({ checked: 0, failed: 0 });
+  });
+
+  it('is found by the queued step too, which then holds nothing more', async () => {
+    const now = new Date();
+    const { u, callId } = await telnyxCall('meter-lost-step', now, 9);
+    const fetchImpl = telnyxStatus({ is_alive: false, end_time: agoIso(now, 7) });
+    const spy = spyEnv();
+    const step = meter(u, callId, 'extend', 10);
+    expect(
+      await withAppDb((db) => runCallMeter(db, spy.env, step, { now, fetch: fetchImpl })),
+    ).toBe('ended');
+    expect(await callRow(callId)).toMatchObject({ billableSeconds: 120, paidMinutes: 10 });
+    expect(spy.sent).toEqual([]);
+  });
+
+  it('gives a hangup that just happened time to report itself', async () => {
+    const now = new Date();
+    const { u, callId } = await telnyxCall('meter-ending', now, 9);
+    const fetchImpl = telnyxStatus({ is_alive: false, end_time: agoIso(now, 0.2) });
+    const step = meter(u, callId, 'extend', 10);
+    expect(
+      await withAppDb((db) => runCallMeter(db, spyEnv().env, step, { now, fetch: fetchImpl })),
+    ).toBe('noop');
+    expect(await callRow(callId)).toMatchObject({ state: 'connected', paidMinutes: 10 });
+  });
+
+  it('keeps extending a call the provider says is live, however long it runs', async () => {
+    const now = new Date();
+    const { u, callId } = await telnyxCall('meter-long', now, 299, 300);
+    const deps = { now, fetch: telnyxStatus({ is_alive: true }) };
+    await withAppDb((db) => meterLiveCalls(db, spyEnv().env, u.orgId, deps));
+    expect((await callRow(callId))?.paidMinutes).toBe(310);
+  });
+
+  it('extends a call the provider cannot confirm, but not past 4 hours', async () => {
+    const now = new Date();
+    const deps = { now, fetch: telnyxStatus({}, 404) };
+    const short = await telnyxCall('meter-unknown', now, 9);
+    await withAppDb((db) => meterLiveCalls(db, spyEnv().env, short.u.orgId, deps));
+    expect((await callRow(short.callId))?.paidMinutes).toBe(20);
+
+    const long = await telnyxCall('meter-unknown-long', now, 249, 250);
+    await withAppDb((db) => meterLiveCalls(db, spyEnv().env, long.u.orgId, deps));
+    expect(await callRow(long.callId)).toMatchObject({ state: 'connected', paidMinutes: 250 });
+  });
+
+  it('keeps the reason of a cut-off already planned when it runs past 4 hours', async () => {
+    const now = new Date();
+    const { u, callId } = await telnyxCall('meter-unknown-reason', now, 250, 250);
+    await withAdminDb((db) =>
+      db
+        .update(call)
+        .set({ provider: 'fake', cutoffReason: 'insufficient_funds', cutoffAt: now })
+        .where(eq(call.id, callId)),
+    );
+    const step = meter(u, callId, 'cutoff', 250);
+    expect(await withAppDb((db) => runCallMeter(db, spyEnv().env, step, { now }))).toBe('cut_off');
+    expect(await callRow(callId)).toMatchObject({
+      state: 'completed',
+      cutoffReason: 'insufficient_funds',
+    });
+  });
+});
+
 describe('queue handlers', () => {
   function batch<T>(queue: string, bodies: T[]) {
     const acked: number[] = [];

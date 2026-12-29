@@ -6,6 +6,7 @@ import {
   member,
   numberOrder,
   numberQuote,
+  phoneNumber,
   providerBalanceSnapshot,
   wallet,
   withTenant,
@@ -701,6 +702,119 @@ describe('purchase', () => {
       .filter((e) => e.refType === 'number_order')
       .map((e) => e.kind);
     expect(kinds).toEqual(['reserve', 'capture']);
+  });
+
+  /** Buys a number whose order the provider takes as pending, and answers its later reads. */
+  async function buyPending(label: string, read: () => Promise<NumberOrderResult['status']>) {
+    const org = await newOrg(label);
+    const before = await available(org.cookie);
+    const q = await newQuote(org.cookie);
+    vi.spyOn(FakeProvider.prototype, 'orderNumber').mockResolvedValueOnce({
+      providerOrderId: 'po_later',
+      status: 'pending',
+      e164: '+12025550150',
+    });
+    const asked = vi.fn((_id: string) => read());
+    Object.defineProperty(FakeProvider.prototype, 'orderStatus', {
+      value: asked,
+      configurable: true,
+    });
+    expect((await buy(org.cookie, q.id, key())).status).toBe(201);
+    const sync = () =>
+      withAppDb((db) => syncNumbersAndOrders(db, env as unknown as Env, org.orgId, null));
+    return { org, before, asked, sync };
+  }
+  afterEach(() => {
+    Reflect.deleteProperty(FakeProvider.prototype, 'orderStatus');
+  });
+
+  it('refunds a charged order once when the provider later reports it failed', async () => {
+    let status: NumberOrderResult['status'] = 'pending';
+    const { org, before, asked, sync } = await buyPending('np-late-fail', async () => status);
+    expect(before - (await available(org.cookie))).toBe(2_000_000);
+    await sync();
+    expect(await ordersOf(org.orgId)).toMatchObject([{ status: 'pending' }]);
+
+    status = 'failed';
+    await Promise.all([sync(), sync()]);
+    await sync();
+    expect(asked).toHaveBeenCalledWith('po_later');
+    expect(await ordersOf(org.orgId)).toMatchObject([
+      { status: 'failed', failureCode: 'order_failed' },
+    ]);
+    expect(await available(org.cookie)).toBe(before);
+    expect(await heldOf(org.cookie)).toBe(0);
+    const entries = (await ledgerOf(org.orgId)).filter((e) => e.refType === 'number_order');
+    expect(entries.map((e) => [e.kind, e.balanceDeltaMicros])).toEqual([
+      ['reserve', 0],
+      ['capture', -2_000_000],
+      ['adjust', 2_000_000],
+    ]);
+    // The number is free to buy again.
+    expect((await quoteOf(org.cookie, '+12025550150')).status).toBe(201);
+  });
+
+  it('refunds nothing on an unknown answer, or once the number is active', async () => {
+    const lost = await buyPending('np-late-unknown', async () => {
+      throw new TelnyxApiError(503, 'service_unavailable');
+    });
+    expect(await lost.sync()).toBe(0);
+    expect(await ordersOf(lost.org.orgId)).toMatchObject([{ status: 'pending' }]);
+    expect(lost.before - (await available(lost.org.cookie))).toBe(2_000_000);
+
+    let status: NumberOrderResult['status'] = 'pending';
+    const active = await buyPending('np-late-active', async () => status);
+    listAlso('+12025550150', 'active');
+    status = 'failed';
+    expect(await active.sync()).toBe(1);
+    expect(await ordersOf(active.org.orgId)).toMatchObject([{ status: 'completed' }]);
+    expect(active.before - (await available(active.org.cookie))).toBe(2_000_000);
+  });
+
+  it('buys a number again after the workspace released it', async () => {
+    const { cookie, orgId } = await newOrg('np-rebuy');
+    const first = await newQuote(cookie);
+    expect((await buy(cookie, first.id, key())).status).toBe(201);
+    expect(await ordersOf(orgId)).toMatchObject([{ status: 'completed' }]);
+    // Still held: not for sale to itself.
+    expect((await quoteOf(cookie, '+12025550150')).status).toBe(409);
+
+    // Released: the number is inactive here and the provider sells it again.
+    await withAdminDb((db) =>
+      db
+        .update(phoneNumber)
+        .set({ status: 'inactive', assignedUse: 'unassigned' })
+        .where(and(eq(phoneNumber.organizationId, orgId), eq(phoneNumber.e164, '+12025550150'))),
+    );
+    vi.spyOn(FakeProvider.prototype, 'quoteNumber').mockResolvedValue({
+      e164: '+12025550150',
+      locality: null,
+      region: null,
+      capabilities: { voice: true, sms: true, mms: true },
+      upfrontMicros: 1_000_000,
+      monthlyMicros: 1_000_000,
+      currency: 'USD',
+    });
+    vi.spyOn(FakeProvider.prototype, 'orderNumber').mockResolvedValueOnce({
+      providerOrderId: 'fake_order_again',
+      status: 'completed',
+      e164: '+12025550150',
+    });
+    const second = await newQuote(cookie);
+    const bought = await buy(cookie, second.id, key());
+    expect(bought.status).toBe(201);
+    const body = ((await bought.json()) as Envelope<PurchaseJson>).data as PurchaseJson;
+    expect(body.order.status).toBe('completed');
+    expect(body.number?.assignedUse).toBe('calls_and_messages');
+    const captures = (await ledgerOf(orgId)).filter(
+      (e) => e.refType === 'number_order' && e.kind === 'capture',
+    );
+    expect(captures).toHaveLength(2);
+    const orders = await ordersOf(orgId);
+    expect(orders.map((o) => [o.status, o.failureCode]).sort()).toEqual([
+      ['completed', null],
+      ['failed', 'released'],
+    ]);
   });
 
   it('lists a provider-pending number as pending in Numbers right after the purchase', async () => {

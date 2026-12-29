@@ -1,5 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import { expect, type Page, test } from '@playwright/test';
+import { SIGNED_UP } from './session';
 
 const fixture = fileURLToPath(new URL('./fixtures/contacts.csv', import.meta.url));
 
@@ -14,7 +15,7 @@ async function signUp(page: Page) {
   await page.getByRole('button', { name: 'Create account' }).click();
   await expect(
     page.getByRole('heading', { name: /Good (morning|afternoon|evening), Ana/ }),
-  ).toBeVisible();
+  ).toBeVisible(SIGNED_UP);
 }
 
 async function upload(page: Page, file: string | { name: string; buffer: Buffer }) {
@@ -124,7 +125,7 @@ test('First Name and Last Name columns are joined into the name', async ({ page 
 test('mapping one column to two fields shows a warning', async ({ page }) => {
   await signUp(page);
   await upload(page, fixture);
-  await page.getByRole('textbox', { name: 'Email', exact: true }).selectOption({ label: 'Name' });
+  await page.getByRole('combobox', { name: 'Email', exact: true }).selectOption({ label: 'Name' });
   await expect(
     page.getByRole('status').filter({ hasText: 'is used for Name and Email' }),
   ).toBeVisible();
@@ -243,12 +244,17 @@ test('a session that ends mid-import sends the user to sign-in instead of stalli
 }) => {
   await signUp(page);
   await upload(page, fixture);
+  // The session ends: the import answers 401, and so does the session check the Desk makes
+  // before it signs anyone out (a 401 alone may be a replaced cookie, not an ended session).
   await page.route('**/api/v1/contacts/import', (route) =>
     route.fulfill({
       status: 401,
       contentType: 'application/json',
       body: JSON.stringify({ data: null, error: { code: 'unauthenticated', message: 'Sign in.' } }),
     }),
+  );
+  await page.route('**/api/auth/get-session', (route) =>
+    route.fulfill({ status: 200, contentType: 'application/json', body: 'null' }),
   );
   await importFromMapStep(page);
   await expect(page).toHaveURL(/sign-in/);

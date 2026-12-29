@@ -1,4 +1,4 @@
-import { TODAY_WIDGET_LABELS } from '@knoqra/core';
+import { cleanOttoText, TODAY_WIDGET_LABELS } from '@knoqra/core';
 import { Reveal } from '@knoqra/ui';
 import { Link } from '@tanstack/react-router';
 import { FileText, History, PenLine } from 'lucide-react';
@@ -83,7 +83,9 @@ function ResultCard({ result, onCopy, onDiscard }: ResultCardProps) {
       className="flex flex-col gap-2 rounded-[16px] bg-[color:var(--cell)] px-[14px] py-3"
     >
       <span className={`${mono} leading-none`}>{ottoEyebrow(result)}</span>
-      <p className="whitespace-pre-line break-words text-[13px] leading-[1.45]">{result.text}</p>
+      <p className="whitespace-pre-line break-words text-[13px] leading-[1.45]">
+        {cleanOttoText(result.text)}
+      </p>
       <Citations citations={result.citations} contactId={result.contactId} />
       <div className="flex gap-[6px]">
         <button
@@ -137,6 +139,8 @@ export function OttoWidget({ controls, notify }: WidgetSlotProps) {
   const hintId = useId();
   const actions = useRef<HTMLDivElement>(null);
   const focusAfter = useRef<FocusAfter | null>(null);
+  // A ref or an asterisk that is still being written must not flash on screen.
+  const cleanedLive = cleanOttoText(live, { partial: true });
   const announcement = result ? `${ottoEyebrow(result)} ready.` : '';
 
   // The buttons are disabled while Otto works, so focus returns once they are back.
@@ -201,9 +205,13 @@ export function OttoWidget({ controls, notify }: WidgetSlotProps) {
       label={LABEL}
       controls={controls}
       aside={
-        <span className="inline-flex flex-wrap items-center justify-end gap-[6px]">
+        // The long pill shrinks and truncates rather than overflow: in Customize mode the header
+        // also holds the move and hide buttons, and it must never cover them.
+        <span className="inline-flex min-w-0 flex-wrap items-center justify-end gap-[6px]">
           {earlyAccess ? <EarlyAccessTag /> : null}
-          <span className={eyebrowClass('light')}>OTTO · DRAFTS ONLY · METERED</span>
+          <span className={eyebrowClass('light', { shrinks: true })}>
+            <span className="truncate">OTTO · DRAFTS ONLY · METERED</span>
+          </span>
         </span>
       }
     >
@@ -272,17 +280,23 @@ export function OttoWidget({ controls, notify }: WidgetSlotProps) {
         {announcement}
       </p>
       {busy || result ? (
-        <Reveal loading={busy && live === ''}>
+        <Reveal loading={busy && cleanedLive === ''}>
           {result ? (
-            <ResultCard result={result} onCopy={() => void copy(result.text)} onDiscard={discard} />
-          ) : live ? (
+            <ResultCard
+              result={result}
+              onCopy={() => void copy(cleanOttoText(result.text))}
+              onDiscard={discard}
+            />
+          ) : cleanedLive ? (
             <article
               aria-label="Otto is writing"
               aria-busy="true"
               className="flex flex-col gap-2 rounded-[16px] bg-[color:var(--cell)] px-[14px] py-3"
             >
               <span className={`${mono} leading-none`}>WRITING…</span>
-              <p className="whitespace-pre-line break-words text-[13px] leading-[1.45]">{live}</p>
+              <p className="whitespace-pre-line break-words text-[13px] leading-[1.45]">
+                {cleanedLive}
+              </p>
             </article>
           ) : (
             <OttoResultSkeleton label="Otto is thinking" />

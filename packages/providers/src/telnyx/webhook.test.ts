@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { runAdapterContract } from '../contract.test-helpers';
 import type { NormalizedEvent } from '../events';
-import { telnyxOutboundStart } from './normalize';
+import { telnyxCallLeg, telnyxOutboundStart, telnyxRecordingSaved, voicemailOf } from './normalize';
 import { TelnyxWebhookAdapter } from './webhook';
 
 /** Narrows to a call event. */
@@ -281,7 +281,7 @@ describe('TelnyxWebhookAdapter.normalize', () => {
     expect(out?.billableSeconds).toBeNull();
   });
 
-  it('still normalizes a hangup missing from, to and direction, but not other events', () => {
+  it('still normalizes a hangup missing from, to and direction, but not other events without to', () => {
     const hangup = fixtureJson('call-hangup-normal');
     hangup.data.payload.from = undefined;
     hangup.data.payload.to = undefined;
@@ -294,8 +294,31 @@ describe('TelnyxWebhookAdapter.normalize', () => {
       direction: 'outbound',
     });
     const answered = fixtureJson('call-answered');
-    answered.data.payload.from = undefined;
+    answered.data.payload.to = undefined;
     expect(adapter().normalize(answered)).toBeNull();
+  });
+
+  it.each([
+    ['missing', undefined],
+    ['null', null],
+    ['blank', '  '],
+  ])('rings an inbound call whose caller id is %s, with no caller', (_, from) => {
+    const body = fixtureJson('call-initiated-incoming');
+    body.data.payload.from = from;
+    expect(adapter().normalize(body)).toMatchObject({
+      kind: 'call',
+      providerCallId: 'v3:incoming-call-1',
+      signal: { type: 'ringing' },
+      direction: 'inbound',
+      from: '',
+      to: '+12025550101',
+    });
+  });
+
+  it('applies the answer of a call with no caller id', () => {
+    const answered = fixtureJson('call-answered');
+    answered.data.payload.from = undefined;
+    expect(adapter().normalize(answered)).toMatchObject({ signal: { type: 'answered' }, from: '' });
   });
 
   it('decodes an invalid client_state as null', () => {
@@ -516,5 +539,109 @@ describe('telnyxOutboundStart', () => {
     body.data.payload.connection_id = { nested: true };
     expect(telnyxOutboundStart(body)?.connectionId).toBeNull();
     expect(callOf(adapter().normalize(body))?.signal).toEqual({ type: 'dialing' });
+  });
+});
+
+describe('telnyxCallLeg', () => {
+  it('reads any call event of one leg, its client state decoded', () => {
+    expect(telnyxCallLeg(fixtureJson('call-hangup-busy'))).toEqual({
+      eventType: 'call.hangup',
+      callControlId: 'v3:outgoing-call-2',
+      direction: 'outgoing',
+      from: '+12025550101',
+      to: '+12025550190',
+      clientState: 'idem_key_2',
+      connectionId: 'conn-1',
+    });
+  });
+
+  it('reads an inbound call, which carries no client state', () => {
+    expect(telnyxCallLeg(fixtureJson('call-initiated-incoming'))).toMatchObject({
+      eventType: 'call.initiated',
+      direction: 'incoming',
+      clientState: null,
+      to: '+12025550101',
+    });
+  });
+
+  it('reads what an event leaves out as unknown', () => {
+    const body = fixtureJson('call-answered');
+    body.data.payload.direction = undefined;
+    body.data.payload.connection_id = JSON.parse('1234567890123456789');
+    expect(telnyxCallLeg(body)).toMatchObject({ direction: null, connectionId: null });
+    body.data.payload.connection_id = 1234567890;
+    expect(telnyxCallLeg(body)?.connectionId).toBe('1234567890');
+  });
+
+  it('reads nothing from another event or an unreadable one', () => {
+    const message = fixtureJson('call-answered');
+    message.data.event_type = 'message.received';
+    expect(telnyxCallLeg(message)).toBeNull();
+    const noId = fixtureJson('call-answered');
+    noId.data.payload.call_control_id = undefined;
+    expect(telnyxCallLeg(noId)).toBeNull();
+    expect(telnyxCallLeg({ data: {} })).toBeNull();
+    expect(telnyxCallLeg(null)).toBeNull();
+  });
+});
+
+describe('telnyxRecordingSaved and voicemailOf', () => {
+  const saved = (payload: Record<string, unknown>, type = 'call.recording.saved') => ({
+    data: {
+      id: 'b0e7f1d2-0000-4000-8000-000000000001',
+      event_type: type,
+      occurred_at: '2026-12-14T10:00:20.000Z',
+      record_type: 'event',
+      payload: {
+        call_control_id: 'v3:caller-leg',
+        client_state: btoa('knoqra-vm:v3:caller-leg'),
+        connection_id: '2850000000000000001',
+        recording_started_at: '2026-12-14T10:00:05.000Z',
+        recording_ended_at: '2026-12-14T10:00:19.600Z',
+        recording_urls: { mp3: 'https://files.example/a.mp3', wav: null },
+        public_recording_urls: null,
+        ...payload,
+      },
+    },
+  });
+
+  it('reads a saved recording: its leg, its client state, its times and its links', () => {
+    expect(telnyxRecordingSaved(saved({}))).toEqual({
+      eventId: 'b0e7f1d2-0000-4000-8000-000000000001',
+      occurredAt: '2026-12-14T10:00:20.000Z',
+      callControlId: 'v3:caller-leg',
+      clientState: 'knoqra-vm:v3:caller-leg',
+      connectionId: '2850000000000000001',
+      recordingId: null,
+      startedAt: '2026-12-14T10:00:05.000Z',
+      endedAt: '2026-12-14T10:00:19.600Z',
+      urls: [
+        { mp3: 'https://files.example/a.mp3', wav: null },
+        { mp3: null, wav: null },
+      ],
+    });
+  });
+
+  it('fills a voicemail from it: whole seconds, no transcript, the copy kept', () => {
+    const event = telnyxRecordingSaved(saved({}));
+    expect(event && voicemailOf(event, 'org/o/voicemails/c/e')).toEqual({
+      durationSeconds: 15,
+      transcript: null,
+      recordingKey: 'org/o/voicemails/c/e',
+    });
+    const noTimes = telnyxRecordingSaved(
+      saved({ recording_started_at: null, recording_ended_at: null }),
+    );
+    expect(noTimes && voicemailOf(noTimes, null)).toEqual({
+      durationSeconds: 0,
+      transcript: null,
+      recordingKey: null,
+    });
+  });
+
+  it('is null for any other event, and for one without a leg', () => {
+    expect(telnyxRecordingSaved(saved({}, 'call.recording.error'))).toBeNull();
+    expect(telnyxRecordingSaved(saved({ call_control_id: '' }))).toBeNull();
+    expect(telnyxRecordingSaved({ data: {} })).toBeNull();
   });
 });

@@ -14,6 +14,7 @@ import { configureLogging, logger } from './lib/logger';
 import {
   AUTH_BASE_PATH,
   authLimitedShape,
+  RATE_LIMITED_AUTH_GET_ROUTES,
   RATE_LIMITED_AUTH_ROUTES,
   RULES,
   rateLimit,
@@ -22,7 +23,9 @@ import {
 } from './lib/rate-limit';
 import { redactPath } from './lib/redact-path';
 import { createLicenseChecker } from './license/status';
+import { mountMcp } from './mcp/routes';
 import { authBodyLimit } from './middleware/auth-body-limit';
+import { healthCors } from './middleware/health-cors';
 import { originCheck } from './middleware/origin-check';
 import { requestId } from './middleware/request-id';
 import { securityHeaders } from './middleware/security-headers';
@@ -38,12 +41,14 @@ import { contacts } from './routes/contacts';
 import { conversations } from './routes/conversations';
 import { devFakeProvider } from './routes/dev-fake-provider';
 import { devFakeVoice } from './routes/dev-fake-voice';
+import { dialSessions } from './routes/dial-sessions';
 import { emailUnsubscribe } from './routes/email-unsubscribe';
 import { health } from './routes/health';
 import { healthDeep } from './routes/health-deep';
 import { licenseGate, licenseRoutes } from './routes/license';
 import { me } from './routes/me';
 import { media, mediaFile } from './routes/media';
+import { messageSearch } from './routes/message-search';
 import { messageTemplates } from './routes/message-templates';
 import { messages } from './routes/messages';
 import { messagingChannels } from './routes/messaging-channels';
@@ -55,6 +60,7 @@ import { otto } from './routes/otto';
 import { ottoConnectionRoutes } from './routes/otto-connection';
 import { plivoAnswer } from './routes/plivo-answer';
 import { prefs } from './routes/prefs';
+import { queue } from './routes/queue';
 import { REALTIME_PATH, realtime, realtimeGuard } from './routes/realtime';
 import { reconciliationRoutes } from './routes/reconciliations';
 import { setupRoutes } from './routes/setup';
@@ -133,11 +139,17 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
       'Better Auth session cookie, set by /api/auth/sign-in/email. Over HTTPS the cookie is named __Secure-better-auth.session_token.',
   });
 
+  // The site's status page reads this answer from the browser (middleware/health-cors.ts).
+  app.use('/api/health', healthCors);
   app.route('/', health);
 
   // Session-gated: owners and admins of the active organization (SYSTEM_STATUS_ROLES).
   app.use('/api/health/deep', requestDb, requestAuth, tenant());
   app.route('/', healthDeep);
+
+  // Sign in from AI agents: the MCP endpoint and its discovery documents (mcp/routes.ts). Before
+  // the /api/auth/* catch-all below, which would answer the fallback document's path.
+  mountMcp(app);
 
   app.route('/', plivoAnswer);
   // Extension webhooks go before the generic /webhooks/:provider route, which would answer them 404.
@@ -167,6 +179,11 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
     RATE_LIMITED_AUTH_ROUTES.map((route) => `${AUTH_BASE_PATH}/${route}`),
     rateLimit(RULES.auth),
   );
+  app.on(
+    'GET',
+    RATE_LIMITED_AUTH_GET_ROUTES.map((route) => `${AUTH_BASE_PATH}/${route}`),
+    rateLimit(RULES.auth),
+  );
   app.use('/api/auth/*', requestDb, requestAuth);
   // Durable per-user limit on the password and two-factor code checks a signed-in user can make.
   // After requestAuth, which reads the session; before the handler, so a limited check does none.
@@ -192,7 +209,11 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   app.on('POST', ['/api/v1/calls', '/api/v1/calls/:id/answer'], rateLimit(RULES.dial));
   app.on('POST', '/api/v1/voice/token', rateLimit(RULES.voice_token));
   app.on('DELETE', '/api/v1/me', rateLimit(RULES.account_delete));
+  // The two-factor step-up checks the password and a code: the same per-user count as the
+  // password and code checks under /api/auth (SESSION_SECRET_ROUTES).
+  app.on('POST', '/api/v1/me/two-factor/step-up', rateLimit(RULES.secret_check));
   app.on('POST', '/api/v1/conversations/:id/messages', rateLimit(RULES.message_send));
+  app.on('GET', '/api/v1/search/messages', rateLimit(RULES.message_search));
   // A WhatsApp reaction is a message to the provider too: it shares the workspace's send limit,
   // taken in its handler only once it is about to be sent (messaging/reactions.ts).
   app.on(
@@ -217,6 +238,15 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   app.on('POST', '/api/v1/numbers/quotes', rateLimit(RULES.numbers_search));
   app.on('POST', '/api/v1/numbers/purchase', rateLimit(RULES.number_purchase));
   app.on('PATCH', '/api/v1/numbers/:id', rateLimit(RULES.numbers_assign));
+  app.on(
+    ['POST', 'PUT'],
+    [
+      '/api/v1/messaging/templates/whatsapp',
+      '/api/v1/messaging/templates/whatsapp/starters',
+      '/api/v1/messaging/templates/:id/whatsapp',
+    ],
+    rateLimit(RULES.template_write),
+  );
   app.on('POST', '/api/v1/usage/balance/refresh', rateLimit(RULES.balance_refresh));
   app.on('GET', '/api/v1/usage/ledger', rateLimit(RULES.usage_ledger));
   // Extension guards on core session routes: after the limits above, before the routes below.
@@ -233,12 +263,15 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   app.route('/', notifications);
   app.route('/', otto);
   app.route('/', ottoConnectionRoutes());
+  app.route('/', queue);
+  app.route('/', dialSessions);
   app.route('/', today);
   app.route('/', todayPrefs);
   app.route('/', messagingSenders);
   app.route('/', messagingChannels);
   app.route('/', messageTemplates);
   app.route('/', conversations);
+  app.route('/', messageSearch);
   app.route('/', messages);
   app.route('/', media);
   app.route('/', voice);

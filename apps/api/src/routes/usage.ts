@@ -10,7 +10,13 @@ import {
   UsageSummarySchema,
 } from '../lib/m4-schemas';
 import { platformFeeRate } from '../lib/pricing';
-import { checkRange, parseUtcDay, usageLedgerPage, usageSummary } from '../services/usage-ledger';
+import {
+  checkRange,
+  ledgerDescriptionsOf,
+  parseUtcDay,
+  usageLedgerPage,
+  usageSummary,
+} from '../services/usage-ledger';
 
 const security = [{ session: [] }];
 const json = <T extends z.ZodType>(schema: T) => ({ 'application/json': { schema } });
@@ -85,7 +91,13 @@ usageRoutes
       cursor = decoded.value;
     }
     const result = await withTenant(db, tenant.orgId, (tx) =>
-      usageLedgerPage(tx, tenant.orgId, { query, start, endExclusive, cursor }),
+      usageLedgerPage(tx, tenant.orgId, {
+        query,
+        start,
+        endExclusive,
+        cursor,
+        descriptions: ledgerDescriptionsOf(c.env),
+      }),
     );
     const nextCursor = result.hasMore && result.last ? encodeTimelineCursor(result.last) : null;
     return ok(c, { items: result.items, nextCursor }, 200);

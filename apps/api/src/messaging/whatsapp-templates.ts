@@ -30,6 +30,8 @@ export const TEMPLATE_PAUSED_SYNC_MS = 60 * 60 * 1000;
 export const TEMPLATE_MANUAL_SYNC_MS = 30 * 1000;
 /** KNOQRA's status for an account that has no template with this name and language. */
 export const NOT_FOUND_STATUS = 'NOT_FOUND';
+/** KNOQRA's status for a template it deleted at Meta (archived; Meta keeps the name 30 days). */
+export const DELETED_STATUS = 'DELETED';
 
 /** What KNOQRA acts on, from Meta's status. Anything unknown is not sendable. */
 export function approvalOf(status: string): ApprovalStatus {
@@ -55,6 +57,31 @@ export function approvalOf(status: string): ApprovalStatus {
 function bodyTextOf(components: readonly Record<string, unknown>[]): string | null {
   const body = components.find((c) => String(c.type ?? '').toUpperCase() === 'BODY');
   return typeof body?.text === 'string' ? body.text : null;
+}
+
+/** Meta's numbered blanks (`{{1}}`). */
+const NUMBERED_BLANKS = /\{\{\s*\d+\s*\}\}/g;
+
+/**
+ * Whether a row's body mirrors Meta's BODY text, so the sync keeps it in step when the owner edits
+ * the template in Meta. A row the sync imported itself (no author, linked to Meta) always follows
+ * Meta: before bodies were refreshed, the sync kept the body it imported while it wrote Meta's
+ * newer components, so such a body can differ from both. Any other row follows Meta when its body
+ * equals Meta's text as last read, whoever wrote it, or holds only Meta's numbered blanks. A body
+ * written in KNOQRA with named fields (`{{first_name}}`) is the owner's own text and is never
+ * replaced.
+ */
+function mirrorsMetaBody(row: MessageTemplate): boolean {
+  // Only the sync's insert leaves createdBy empty: the create route always sets it.
+  if (row.createdBy === null && row.providerTemplateId) return true;
+  const components = Array.isArray(row.whatsappComponents)
+    ? (row.whatsappComponents as unknown[]).filter(
+        (c): c is Record<string, unknown> => typeof c === 'object' && c !== null,
+      )
+    : [];
+  if (bodyTextOf(components) === row.body) return true;
+  const rest = row.body.replace(NUMBERED_BLANKS, '');
+  return rest !== row.body && !rest.includes('{{');
 }
 
 /** The sync's view of a workspace: its live Telnyx WhatsApp sender and that number's account. */
@@ -97,6 +124,9 @@ export async function templateSyncDue(
       and(
         eq(messageTemplate.channel, 'whatsapp'),
         sql`${messageTemplate.archivedAt} is null`,
+        // Only a template Meta knows by name can be read: one without its Meta name never is, so
+        // it must not keep the workspace due on every run.
+        sql`(${messageTemplate.providerTemplateId} is not null or ${messageTemplate.whatsappTemplateName} is not null)`,
         sql`(
           (${messageTemplate.approvalStatus} = 'pending'
             and coalesce(${messageTemplate.whatsappStatus}, 'PENDING') in ('PENDING', 'IN_APPEAL', 'UNKNOWN'))
@@ -128,7 +158,8 @@ function importName(record: WhatsAppTemplateRecord, taken: ReadonlySet<string>):
  * Writes one listing into the workspace's templates (inside its tenant transaction):
  * - a row already linked to a listed template (by the provider's id), or a WhatsApp row with the
  *   same Meta name and language and no link yet, takes Meta's status, category, rejection reason,
- *   quality and components; an archived row stays archived;
+ *   quality and components, and Meta's body text when its body mirrors Meta's (mirrorsMetaBody),
+ *   so its blanks follow an edit made in Meta; an archived row stays archived;
  * - a listed template with no row is imported (its Meta body, read-only), named after it;
  * - when the listing is complete, a linked or named row the account no longer has becomes
  *   `NOT_FOUND` and stops being sendable.
@@ -180,9 +211,17 @@ async function applyListing(
     const row = byProviderId.get(t.providerTemplateId) ?? byName.get(key(t.name, t.language));
     if (row) {
       seen.add(row.id);
+      // Deleted here and on its way out at Meta: the listing may still show it for a while.
+      if (row.whatsappStatus === DELETED_STATUS) continue;
+      const metaBody = bodyTextOf(t.components);
+      // Never empty a stored body for a Meta answer without body text.
+      const body =
+        metaBody !== null && metaBody.trim() !== '' && mirrorsMetaBody(row)
+          ? { body: metaBody }
+          : {};
       await tx
         .update(messageTemplate)
-        .set({ ...facts, whatsappTemplateName: t.name, whatsappLanguage: t.language })
+        .set({ ...facts, ...body, whatsappTemplateName: t.name, whatsappLanguage: t.language })
         .where(eq(messageTemplate.id, row.id));
       updated += 1;
       continue;

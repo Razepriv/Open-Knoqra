@@ -15,6 +15,7 @@ import type {
   NumbersProvider,
   ProviderBalance,
   ProviderCall,
+  ProviderCallStatus,
   ProviderNumber,
   ProviderUsage,
   SessionInput,
@@ -38,8 +39,15 @@ const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const SAFE_CODE = /^[\w.-]{1,40}$/;
 
 const credentialSchema = z.object({ data: z.object({ id: z.string().min(1) }) });
+// Read for its SIP user name only: the rest of the credential (its SIP password included) is dropped.
+const telephonyCredentialSchema = z.object({
+  data: z.object({ id: z.string().min(1), sip_username: z.string().min(1) }),
+});
 const credentialConnectionSchema = z.object({ data: z.object({ id: z.string().min(1) }) });
 const callSchema = z.object({ data: z.object({ call_control_id: z.string().min(1) }) });
+const callStatusSchema = z.object({
+  data: z.object({ is_alive: z.boolean(), end_time: z.string().nullish() }),
+});
 const PAGE_SIZE = '250';
 const DEFAULT_MAX_PAGES = 200;
 
@@ -135,6 +143,23 @@ const errorSchema = z.object({
   errors: z.array(z.object({ code: z.union([z.string(), z.number()]) })),
 });
 
+/** Telnyx's `reject` causes: what the caller of a refused call is told. */
+export type TelnyxRejectCause = 'CALL_REJECTED' | 'USER_BUSY';
+
+/** A `transfer` of a call Telnyx holds: a new leg that rings `to` and is bridged on its answer. */
+export interface TelnyxTransfer {
+  /** What to ring: a number (E.164) or a SIP URI. */
+  to: string;
+  /** The caller id the new leg shows. Null: Telnyx shows the original call's `to`. */
+  from: string | null;
+  /** How long Telnyx rings `to` before it ends the new leg (5 to 600 seconds). */
+  timeoutSecs: number;
+  /** Set (base64) on every event of the new leg, so its events can be told apart. */
+  targetLegClientState: string;
+  /** Telnyx ignores a command whose id it already took for the same call. */
+  commandId: string;
+}
+
 export interface TelnyxProviderOptions {
   apiKey: string;
   connectionId: string;
@@ -215,6 +240,22 @@ export class TelnyxProvider
       status: mapOrderStatus(data.status),
       e164: data.phone_numbers?.[0]?.phone_number ?? input.e164,
     };
+  }
+
+  /**
+   * An order's status now: `GET /v2/number_orders/{id}`. An order Telnyx does not know (404) proves
+   * nothing, so it reads as still pending; so does an answer about another order.
+   */
+  async orderStatus(providerOrderId: string): Promise<NumberOrderResult['status']> {
+    let res: Response;
+    try {
+      res = await this.get(`/number_orders/${encodeURIComponent(providerOrderId)}`);
+    } catch (error) {
+      if (error instanceof TelnyxApiError && error.status === 404) return 'pending';
+      throw error;
+    }
+    const { data } = await this.readJson(res, orderSchema);
+    return data.id === providerOrderId ? mapOrderStatus(data.status) : 'pending';
   }
 
   /**
@@ -512,6 +553,91 @@ export class TelnyxProvider
 
   async endCall(callControlId: string): Promise<void> {
     await this.post(`/calls/${encodeURIComponent(callControlId)}/actions/hangup`, {});
+  }
+
+  /**
+   * Whether a call is still up: `GET /v2/calls/{id}`. Telnyx keeps the answer for 10 minutes after
+   * the call ends, and gives `end_time` only once it has. A call it no longer knows (404) or a
+   * "not alive" without an end time proves nothing, so both are `unknown`.
+   */
+  async callStatus(callControlId: string): Promise<ProviderCallStatus> {
+    let res: Response;
+    try {
+      res = await this.get(`/calls/${encodeURIComponent(callControlId)}`);
+    } catch (error) {
+      if (error instanceof TelnyxApiError && error.status === 404) return { state: 'unknown' };
+      throw error;
+    }
+    const { data } = await this.readJson(res, callStatusSchema);
+    if (data.is_alive) return { state: 'live' };
+    const endedAt = data.end_time ?? '';
+    return Number.isNaN(Date.parse(endedAt)) ? { state: 'unknown' } : { state: 'ended', endedAt };
+  }
+
+  /**
+   * Rings `input.to` for a call Telnyx holds, such as an inbound call on a Voice API application
+   * before any answer: `POST /v2/calls/{id}/actions/transfer`. Telnyx places a new leg and bridges
+   * the call to it once it answers. When the new leg ends unanswered (its timeout, a decline),
+   * Telnyx keeps the original call, which waits for another command.
+   */
+  async transferCall(callControlId: string, input: TelnyxTransfer): Promise<void> {
+    await this.post(`/calls/${encodeURIComponent(callControlId)}/actions/transfer`, {
+      to: input.to,
+      ...(input.from === null ? {} : { from: input.from }),
+      timeout_secs: clampTimeLimit(input.timeoutSecs, 5, 600),
+      target_leg_client_state: utf8ToBase64(input.targetLegClientState),
+      command_id: input.commandId,
+    });
+  }
+
+  /** Refuses a call Telnyx holds, before any answer: `POST /v2/calls/{id}/actions/reject`. */
+  async rejectCall(
+    callControlId: string,
+    cause: TelnyxRejectCause,
+    commandId: string,
+  ): Promise<void> {
+    await this.post(`/calls/${encodeURIComponent(callControlId)}/actions/reject`, {
+      cause,
+      command_id: commandId,
+    });
+  }
+
+  /**
+   * The SIP user name of a telephony credential (a browser login): Telnyx rings that login when
+   * `sip:<name>@sip.telnyx.com` is dialed. Null when the account has no such credential (404).
+   */
+  async telephonyCredentialSipUsername(credentialId: string): Promise<string | null> {
+    let res: Response;
+    try {
+      res = await this.get(`/telephony_credentials/${encodeURIComponent(credentialId)}`);
+    } catch (error) {
+      if (error instanceof TelnyxApiError && error.status === 404) return null;
+      throw error;
+    }
+    const { data } = await this.readJson(res, telephonyCredentialSchema);
+    return data.id === credentialId ? data.sip_username : null;
+  }
+
+  /**
+   * Deletes a telephony credential (a browser login): `DELETE /v2/telephony_credentials/{id}`, which
+   * revokes the access it gave, so a token minted from it signs in no more. A 404 means Telnyx no
+   * longer has it, so it is `not_found`, not an error.
+   */
+  async deleteTelephonyCredential(credentialId: string): Promise<'deleted' | 'not_found'> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(credentialId)) {
+      throw new TelnyxApiError(400, 'invalid_credential_id');
+    }
+    const res = await this.fetchImpl(
+      `${this.apiBase}/telephony_credentials/${encodeURIComponent(credentialId)}`,
+      { method: 'DELETE', headers: { authorization: `Bearer ${this.#apiKey}` } },
+    );
+    if (res.status === 404) {
+      await res.body?.cancel();
+      return 'not_found';
+    }
+    if (!res.ok) throw new TelnyxApiError(res.status, await errorCode(res));
+    await res.body?.cancel();
+    return 'deleted';
   }
 
   private async readJson<T>(res: Response, schema: z.ZodType<T>): Promise<T> {

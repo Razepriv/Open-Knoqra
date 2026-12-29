@@ -272,6 +272,9 @@ test('a contact that is not there, or not yours, says so without saying which', 
   page,
   browser,
 }) => {
+  // Two sign-ups and six pages: on a busy machine that outlasts the 30 s default (it reached its
+  // last check at 29.4 s), as the other specs that sign up twice allow for.
+  test.setTimeout(60_000);
   await signUp(page, { name: 'Owner One' });
   await page.goto('/contacts');
   await addContact(page, { name: 'Private Person', phone: '+1 202 555 0199' });

@@ -3,13 +3,12 @@ import { CircleAlert, CircleCheck, Clock } from 'lucide-react';
 import { useState } from 'react';
 import { useMe } from '../../lib/api';
 import { formatPhone } from '../../lib/contacts';
+import { isOwnerOrAdmin } from '../../lib/roles';
 import { isFakeProvider, type Setup } from '../../lib/setup';
 import { useVoiceConnection, useVoiceStatus } from '../../lib/voice-connection';
 import { FormAlert } from '../form-alert';
 import { ConnectStepSkeleton } from './setup-skeletons';
 import { TelnyxConnectForm } from './telnyx-connect-form';
-
-const MANAGER_ROLES = new Set(['owner', 'admin']);
 
 function CredentialCheck({ setup }: { setup: Setup }) {
   const check = setup.checks.find((item) => item.id === 'credential');
@@ -43,7 +42,7 @@ export function ConnectStep({ setup, onDone }: { setup: Setup; onDone: () => voi
   if (me.data === undefined || connection.data === undefined) {
     return <FormAlert message="We could not load your phone connection. Try again." />;
   }
-  const canManage = MANAGER_ROLES.has(me.data.organization.role);
+  const canManage = isOwnerOrAdmin(me.data.organization.role);
   if (!canManage) {
     return (
       <p className="max-w-[46ch] text-[15px] text-[color:var(--muted)] leading-relaxed">

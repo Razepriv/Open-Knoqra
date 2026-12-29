@@ -13,7 +13,8 @@ import { expandRoutes, type RouteTarget, readRoutePatterns } from './completenes
 import { createThrowaway, seedWorkspace } from './completeness/seed';
 import { connectOwnTelnyx, PROVIDES_NUMBERS } from './edition';
 import { createContactApi, openInbox } from './inbox-helpers';
-import { TEST_PASSWORD, uniqueEmail } from './session';
+import { noteSignInWaitingForCode, TEST_PASSWORD, uniqueEmail } from './session';
+import { PROMPT_ANSWERED_STORAGE } from './storage';
 import { saveWithFreeCallerId } from './voice-helpers';
 
 /**
@@ -34,7 +35,7 @@ let seededId: string;
 
 test.beforeAll(async ({ browser }) => {
   test.setTimeout(180_000);
-  const context = await browser.newContext();
+  const context = await browser.newContext({ storageState: PROMPT_ANSWERED_STORAGE });
   const page = await context.newPage();
   await page.goto('/sign-up');
   await page.getByLabel('Name').fill('Ana Silva');
@@ -44,10 +45,11 @@ test.beforeAll(async ({ browser }) => {
   await page.getByRole('button', { name: 'Create account' }).click();
   await expect(page.getByRole('navigation', { name: 'Primary' })).toBeVisible({ timeout: 60_000 });
   const seed = await seedWorkspace(page.request);
-  const throwaway = await createThrowaway(page.request, 'a11y');
-  // Two people with the same name, so the second one shows a suggested match to review.
+  // Two people with the same name, so the second one shows a suggested match to review. Their
+  // fixed numbers come first: the throwaway takes a random free number from the same range.
   await createContactApi(page, 'Maya Okafor', '+1 202 555 0191');
   twinId = (await createContactApi(page, 'Maya Okafor', '+1 202 555 0192')).id;
+  const throwaway = await createThrowaway(page.request, 'a11y');
   seededId = seed.full;
   const pending = readPendingRoutes();
   targets = expandRoutes(readRoutePatterns(), seed, throwaway).filter(
@@ -62,7 +64,7 @@ async function frame(
   options: { theme: Theme; width: number; height?: number; signedIn: boolean },
 ): Promise<{ context: BrowserContext; page: Page }> {
   const context = await browser.newContext({
-    ...(options.signedIn ? { storageState } : {}),
+    storageState: options.signedIn ? storageState : PROMPT_ANSWERED_STORAGE,
     viewport: { width: options.width, height: options.height ?? 900 },
     colorScheme: options.theme,
   });
@@ -82,6 +84,8 @@ for (const { theme, width } of MATRIX) {
   for (const auth of ['public', 'app'] as const) {
     test(`${auth} routes at ${width} in ${theme}`, async ({ browser }) => {
       const { context, page } = await frame(browser, { theme, width, signedIn: auth === 'app' });
+      // /two-factor sends a visit with no sign-in waiting for its code to sign in: scan the step.
+      if (auth === 'public') await noteSignInWaitingForCode(page);
       const problems: string[] = [];
       const pages = targets.filter((target) => target.auth === auth);
       // Pages that also have a state worth scanning without a session or token.
@@ -97,6 +101,8 @@ for (const { theme, width } of MATRIX) {
           ...(await accessibilityProblems(page, `${label} @${width} ${theme}`, {
             // The showcase draws every skeleton state on purpose, so it never finishes loading.
             allowLoading: url === '/showcase',
+            // On a phone the signed-in rail is a bar kept at the bottom of the screen.
+            scrollToEnd: auth === 'app' && width < 1024,
           })),
         );
       }
@@ -235,7 +241,8 @@ for (const theme of THEMES) {
 
 test('an inbox conversation and its composer', async ({ browser }) => {
   const { context, page } = await frame(browser, { theme: 'light', width: 1440, signedIn: true });
-  const contact = await createContactApi(page, 'Inbox Iris', '+1 202 555 0193');
+  // Outside the throwaway range (0114 to 0199), which the seeded workspace may already use.
+  const contact = await createContactApi(page, 'Inbox Iris', '+1 202 555 0109');
   await openInbox(page, contact.id, 'sms');
   const problems = await accessibilityProblems(page, 'inbox conversation');
   await context.close();
@@ -264,8 +271,8 @@ for (const theme of THEMES) {
       });
 
       if (PROVIDES_NUMBERS) {
-        // No connect or number step in the wizard there: the workspace's own provider connects in
-        // Settings, and its number is synced and assigned on Numbers.
+        // No connect or number step in the wizard there: the workspace saves its own provider (through
+        // the API; Settings then shows it), and its number is synced and assigned on Numbers.
         await page.goto('/numbers');
         await expect(page.getByRole('heading', { level: 1, name: 'Numbers' })).toBeVisible();
         await scan('numbers, no provider of its own');
@@ -425,7 +432,7 @@ test.describe('keyboard and focus', () => {
       signedIn: false,
     });
     await page.goto('/sign-in');
-    await page.getByRole('button', { name: 'Sign in' }).click();
+    await page.getByRole('button', { name: 'Sign in', exact: true }).click();
     await expect(page.locator('[aria-invalid="true"]').first()).toBeVisible();
     expect(await invalidFieldsAreAnnounced(page.locator('main'))).toEqual([]);
     await context.close();

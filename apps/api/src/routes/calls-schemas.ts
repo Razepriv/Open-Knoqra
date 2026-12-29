@@ -4,6 +4,7 @@ import { CallContactSchema, CallSchema } from '../lib/call-json';
 import { ERROR_CODES, errorResponse, okEnvelope } from '../lib/envelope';
 import { CallGuardSchema } from '../lib/outbound-call-guard';
 import { safeText } from '../lib/schemas';
+import { DIAL_ITEM_ID_PATTERN } from '../services/dial-items';
 import { SpendDecisionSchema } from './wallet';
 
 /** Request and response schemas and the OpenAPI route definitions of `/api/v1/calls`. */
@@ -58,7 +59,14 @@ const PreflightSchema = z
       .object({
         country: z.string(),
         countryName: z.string(),
-        numberType: z.enum(['landline', 'mobile', 'mobile_or_landline', 'toll_free', 'special']),
+        numberType: z.enum([
+          'landline',
+          'mobile',
+          'mobile_or_landline',
+          'toll_free',
+          'special',
+          'high_cost',
+        ]),
         priceMicrosPerMinute: z.number().int(),
       })
       .nullable(),
@@ -93,6 +101,12 @@ export const CreateBody = z
      * 409 `needs_review` before the guard sees the reason.
      */
     attestation: z.enum(CALL_ATTESTATIONS).optional(),
+    /**
+     * The power dialer item this call is for (routes/dial-sessions.ts). It must be the item in
+     * progress in the caller's own list and hold `contactId`, else 409 `invalid_state`; the item
+     * then keeps this call's id, and only this call can finish it.
+     */
+    dialItemId: z.string().regex(DIAL_ITEM_ID_PATTERN).optional(),
     idempotencyKey: safeText({ min: 8, max: 80 }),
   })
   .openapi('CreateCall');
@@ -205,6 +219,27 @@ export const activeRoute = createRoute({
   },
 });
 
+export const ringingRoute = createRoute({
+  method: 'get',
+  path: '/api/v1/calls/ringing',
+  tags: ['calls'],
+  summary: "The workspace's inbound calls that still ring and nobody else answered",
+  description:
+    "Every member's phone line rings for the workspace's inbound calls, but the call's record names " +
+    'one member until someone answers it. A line that rings looks up the record here before it ' +
+    'answers through `POST /calls/{id}/answer`, and picks the one whose caller rings on it: two ' +
+    'calls can ring at once. Only calls from the last two minutes count, newest first, at most 10.',
+  security,
+  responses: {
+    200: {
+      description: 'The ringing calls, newest first (empty when none rings)',
+      content: json(okEnvelope(z.array(CallSchema))),
+    },
+    401: noSession,
+    409: errorResponse('No active organization'),
+  },
+});
+
 export const getCallRoute = createRoute({
   method: 'get',
   path: '/api/v1/calls/{id}',
@@ -245,12 +280,16 @@ export const answerRoute = createRoute({
   security,
   request: { params: CallIdParam },
   responses: {
-    200: { description: 'Answered call', content: json(okEnvelope(AnsweredSchema)) },
+    200: {
+      description:
+        'Answered call. Answering again before it connects (the same user) returns it unchanged',
+      content: json(okEnvelope(AnsweredSchema)),
+    },
     401: noSession,
     402: errorResponse('The spend cap or the balance does not allow the call'),
     404: notFoundResponse,
     409: errorResponse(
-      'Not a ringing inbound call, another call is active, or no active organization',
+      'Not a ringing inbound call, answered by someone else, another call is active, or no active organization',
     ),
     429: errorResponse('Too many requests'),
   },

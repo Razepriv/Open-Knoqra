@@ -19,3 +19,12 @@ describe('Field errors', () => {
     expect(html).toContain('aria-invalid="true"');
   });
 });
+
+describe('Field text size', () => {
+  it('is 16 px on a phone, so iPhone Safari does not zoom in, and 15 px from sm up', () => {
+    const html = render({});
+    expect(html).toContain('text-base');
+    expect(html).toContain('sm:text-[15px]');
+    expect(html).not.toMatch(/(?<![:\w-])text-\[15px\]/);
+  });
+});

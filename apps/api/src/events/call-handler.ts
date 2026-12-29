@@ -1,4 +1,4 @@
-import { callRoute, withTenant } from '@knoqra/db';
+import { callRoute, type Database, withTenant } from '@knoqra/db';
 import type { NormalizedCallEvent } from '@knoqra/providers';
 import { and, eq } from 'drizzle-orm';
 import type { Env } from '../env';
@@ -62,7 +62,10 @@ async function applyRoute(
   });
   if (applied.kind === 'parked') return { status: 'parked', reason: applied.reason };
   if (applied.kind === 'replay') return { status: 'processed', after: async () => undefined };
-  return { status: 'processed', after: () => fanOutApplied(ctx.env, route.orgId, applied) };
+  return {
+    status: 'processed',
+    after: () => fanOutApplied(ctx.env, route.orgId, applied, ctx.db),
+  };
 }
 
 /**
@@ -103,12 +106,14 @@ async function resolveRoute(
 
 /**
  * Best effort, after commit: no step throws (each logs and swallows). Shared with the stale-call
- * sweep and the mid-call cut-off.
+ * sweep and the mid-call cut-off. `db`, when given, is lent to the editions' hooks so they open no
+ * connection of their own.
  */
 export async function fanOutApplied(
   env: Env,
   orgId: string,
   applied: Extract<Applied, { kind: 'applied' }>,
+  db?: Database,
 ): Promise<void> {
   if (applied.ended) await releaseCallLock(env, applied.userId, applied.callId);
   await publish(env, orgId, { type: 'call.updated', data: applied.call });
@@ -120,7 +125,7 @@ export async function fanOutApplied(
   }
   // Answered: plan the first mid-call extension (events/call-meter.ts). Never throws.
   if (applied.transition?.to === 'connected') await startCallMeter(env, orgId, applied.call);
-  await runAfterCallApplied(env, orgId, applied);
+  await runAfterCallApplied(env, orgId, applied, db);
 }
 
 /** The editions' `afterCallApplied` hooks, one after another; an error is logged, never thrown. */
@@ -128,19 +133,24 @@ async function runAfterCallApplied(
   env: Env,
   orgId: string,
   applied: Extract<Applied, { kind: 'applied' }>,
+  db: Database | undefined,
 ): Promise<void> {
   for (const extension of env.EXTENSIONS ?? []) {
     if (!extension.afterCallApplied) continue;
     try {
-      await extension.afterCallApplied(env, {
-        orgId,
-        call: applied.call,
-        provider: applied.provider,
-        providerCallId: applied.providerCallId,
-        transition: applied.transition,
-        ended: applied.ended,
-        voicemailId: applied.voicemail?.id ?? null,
-      });
+      await extension.afterCallApplied(
+        env,
+        {
+          orgId,
+          call: applied.call,
+          provider: applied.provider,
+          providerCallId: applied.providerCallId,
+          transition: applied.transition,
+          ended: applied.ended,
+          voicemailId: applied.voicemail?.id ?? null,
+        },
+        db ? { db } : undefined,
+      );
     } catch (error) {
       logger.error('call.after_applied_failed', {
         extension: extension.name,

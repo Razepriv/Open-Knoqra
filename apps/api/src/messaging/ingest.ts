@@ -4,6 +4,7 @@ import {
   type MessageStatus,
   type MessagingChannel,
   normalizePhone,
+  parseSenderId,
 } from '@knoqra/core';
 import {
   type Contact,
@@ -33,6 +34,7 @@ import { logger } from '../lib/logger';
 import { latestPermissionEvents } from '../lib/permissions';
 import { publish } from '../lib/realtime';
 import { downloadInbound, recordDownload } from './attachments';
+import { answersHelp, sendHelpReply } from './help-reply';
 import { resolveRoute, routeHoldsNumber } from './routing';
 import { loadMessageJson, publishMessage } from './send';
 import { telnyxMessagingClient } from './senders';
@@ -69,11 +71,14 @@ interface Changes {
   conversationIds: Set<string>;
   downloads: { attachment: MessageAttachment; businessNumber: string }[];
   received: Omit<ReceivedMessageEvent, 'orgId'>[];
+  /** HELP texts to answer (`sendHelpReply`), by the number they were sent to. */
+  helpReplies: { conversationId: string; inboundMessageId: string; businessNumber: string }[];
 }
 
 /**
- * After commit: download new inbound files into storage, then publish every changed message and
- * conversation to the organization's realtime sockets. Best effort; failures are logged.
+ * After commit: download new inbound files into storage, publish every changed message and
+ * conversation to the organization's realtime sockets, then answer HELP texts. Best effort;
+ * failures are logged.
  */
 function afterCommit(
   db: Database,
@@ -100,17 +105,25 @@ function afterCommit(
       await publish(env, orgId, { type: 'conversation.updated', data: { conversationId } });
     }
     for (const received of changes.received) {
-      await runAfterMessageReceived(env, { orgId, ...received });
+      await runAfterMessageReceived(env, { orgId, ...received }, db);
+    }
+    for (const { businessNumber, ...help } of changes.helpReplies) {
+      // Only KNOQRA's own numbers answer HELP, never a customer workspace's.
+      if (answersHelp(env, businessNumber)) await sendHelpReply(db, env, orgId, help, fetchImpl);
     }
   };
 }
 
 /** The editions' `afterMessageReceived` hooks, one after another; an error is logged, never thrown. */
-async function runAfterMessageReceived(env: Env, event: ReceivedMessageEvent): Promise<void> {
+async function runAfterMessageReceived(
+  env: Env,
+  event: ReceivedMessageEvent,
+  db: Database,
+): Promise<void> {
   for (const extension of env.EXTENSIONS ?? []) {
     if (!extension.afterMessageReceived) continue;
     try {
-      await extension.afterMessageReceived(env, event);
+      await extension.afterMessageReceived(env, event, { db });
     } catch (error) {
       logger.error('messaging.after_received_failed', {
         extension: extension.name,
@@ -176,6 +189,7 @@ export const handleMessageEvent: EventHandler<'message'> = async (ctx, normalize
       conversationIds: new Set(),
       downloads: [],
       received: [],
+      helpReplies: [],
     };
     const ctxIn: EventContext = {
       tx,
@@ -260,14 +274,30 @@ async function applyInboundReaction(
   ctx.changes.messageIds.add(target.id);
 }
 
+/**
+ * Who sent an inbound message: a phone number in E.164, or, for SMS and MMS, a short code or an
+ * alphanumeric sender ID, where most one-time codes come from. A sender ID is kept as it came in
+ * the contact's `phone_e164` (never a made-up number): it never starts with `+`, so it cannot
+ * collide with a real number, and the composer and calls refuse it (`isSenderId`). Null for
+ * anything else, which is dropped.
+ */
+function inboundSender(payload: MessageEventPayload): { address: string; phone: boolean } | null {
+  const phone = normalizePhone(payload.from);
+  if (phone.ok) return { address: phone.value, phone: true };
+  // WhatsApp senders are always phone numbers.
+  if (payload.channel !== 'sms') return null;
+  const sender = parseSenderId(payload.from);
+  return sender.ok ? { address: sender.value, phone: false } : null;
+}
+
 async function ingestInbound(ctx: EventContext): Promise<void> {
   const { tx, orgId, rawEventId, event, payload } = ctx;
-  const phone = normalizePhone(payload.from);
-  if (!phone.ok) {
+  const sender = inboundSender(payload);
+  if (!sender) {
     logger.warn('messaging.invalid_sender', { rawEventId, orgId });
     return;
   }
-  const found = await inboundContact(tx, orgId, phone.value, payload.channel);
+  const found = await inboundContact(tx, orgId, sender.address, payload.channel);
   const contactRow = await lockLiveContact(tx, found.id);
   const conv = await ensureConversation(tx, orgId, contactRow.id, payload.channel);
 
@@ -334,37 +364,59 @@ async function ingestInbound(ctx: EventContext): Promise<void> {
     if (attachment) ctx.changes.downloads.push({ attachment, businessNumber: payload.to });
   }
 
-  // Keywords count only in text the contact typed, never in a file's caption.
-  const keyword = payload.media ? null : classifyKeyword(body);
-  if (keyword) await applyKeyword(tx, orgId, conv.contactId, payload.channel, keyword, body);
+  // Keywords count only in text the contact typed, never in a file's caption. A short code or
+  // sender ID cannot be texted, so its STOP or START (say "Reply STOP to opt out" in a code text)
+  // changes no consent, also when its contact was merged into a phone contact.
+  const keyword = payload.media || !sender.phone ? null : classifyKeyword(body);
+  if (keyword === 'help') {
+    // HELP changes no consent. It is answered after commit, by SMS only (the carriers' rule),
+    // and only on KNOQRA's own numbers (`answersHelp`).
+    if (payload.channel === 'sms') {
+      ctx.changes.helpReplies.push({
+        conversationId: conv.id,
+        inboundMessageId: inserted.id,
+        businessNumber: payload.to,
+      });
+    }
+  } else if (keyword) {
+    await applyKeyword(
+      tx,
+      orgId,
+      conv.contactId,
+      payload.channel,
+      keyword,
+      body,
+      new Date(event.occurredAt),
+    );
+  }
 }
 
 /**
- * The contact for an inbound number, created on first contact, following merges. Works under both
- * a full UNIQUE(organization_id, phone_e164) and a partial unique index over unmerged contacts
- * only: lookups never rely on a conflict target, and the insert uses an untargeted
- * ON CONFLICT DO NOTHING, which any unique constraint or partial unique index satisfies.
+ * The contact for an inbound number or sender ID, created on first contact, following merges.
+ * Works under both a full UNIQUE(organization_id, phone_e164) and a partial unique index over
+ * unmerged contacts only: lookups never rely on a conflict target, and the insert uses an
+ * untargeted ON CONFLICT DO NOTHING, which any unique constraint or partial unique index satisfies.
  */
 async function inboundContact(
   tx: Tx,
   orgId: string,
-  e164: string,
+  address: string,
   channel: MessagingChannel,
 ): Promise<Contact> {
-  const existing = await contactForPhone(tx, orgId, e164);
+  const existing = await contactForPhone(tx, orgId, address);
   if (existing) return existing;
   await tx
     .insert(contact)
     .values({
       organizationId: orgId,
-      displayName: e164,
-      phoneE164: e164,
+      displayName: address,
+      phoneE164: address,
       source: 'inbound',
       sourceDetail: `Inbound ${CHANNEL_LABELS[channel]}`,
     })
     .onConflictDoNothing();
   // A concurrent inbound may have won the insert; either way the row is now committed or ours.
-  const created = await contactForPhone(tx, orgId, e164);
+  const created = await contactForPhone(tx, orgId, address);
   if (!created) throw new Error('inbound contact not found after insert');
   return created;
 }
@@ -416,6 +468,9 @@ async function lockLiveContact(tx: Tx, contactId: string): Promise<Contact> {
   return row;
 }
 
+/** A START older than the opt-out it would undo by more than this came late, not in reply to it. */
+const LATE_START_MS = 60 * 1000;
+
 async function applyKeyword(
   tx: Tx,
   orgId: string,
@@ -423,6 +478,7 @@ async function applyKeyword(
   channel: MessagingChannel,
   keyword: 'stop' | 'start',
   body: string,
+  sentAt: Date,
 ): Promise<void> {
   // Consent writers hold the contact row lock and timestamp with clock_timestamp().
   await findContact(tx, contactId, true);
@@ -441,10 +497,23 @@ async function applyKeyword(
 
   // Do not contact is sticky: neither keyword may replace it (a STOP would record opted_out, which
   // a later START could then grant). Record the reply on the timeline only.
-  const current = currentPermissions(await latestPermissionEvents(tx, contactId))[channel];
+  const latest = await latestPermissionEvents(tx, contactId);
+  const current = currentPermissions(latest)[channel];
   if (current === 'do_not_contact') {
     const word = keyword === 'stop' ? 'STOP' : 'START';
     await consentTimeline(`${word} received · contact stays Do not contact`, null);
+    return;
+  }
+  // An event can be applied hours late (the provider-event-recovery job). A START the contact sent
+  // well before they opted out must not opt them back in; a STOP always counts.
+  const last = latest.find((e) => e.channel === channel);
+  if (
+    keyword === 'start' &&
+    current === 'opted_out' &&
+    last !== undefined &&
+    last.createdAt.getTime() - sentAt.getTime() > LATE_START_MS
+  ) {
+    await consentTimeline(`Late START received · contact stays opted out of ${label}`, null);
     return;
   }
   const [event] = await tx

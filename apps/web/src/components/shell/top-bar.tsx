@@ -1,8 +1,9 @@
 import { Reveal, Skeleton, shellLayout } from '@knoqra/ui';
 import { useMatches } from '@tanstack/react-router';
 import { PanelRight } from 'lucide-react';
-import { type Ref, useEffect } from 'react';
+import type { Ref } from 'react';
 import { useMe } from '../../lib/api';
+import { routeTitle } from '../../lib/page-title';
 import { iconPill } from '../../lib/ui-classes';
 import { BrandMark } from '../brand';
 import { NotificationsBell } from './notifications-bell';
@@ -37,17 +38,12 @@ function WorkspaceChip() {
   );
 }
 
-/** Page title, workspace label, theme toggle and the account menu. */
+/**
+ * Page title, workspace label, theme toggle and the account menu. The title is the route's, as in
+ * the browser tab, which the root route sets (lib/page-title.ts).
+ */
 export function TopBar({ user, onOpenContext, contextButtonRef }: TopBarProps) {
-  const title = useMatches({ select: (ms) => ms.at(-1)?.staticData?.title });
-
-  useEffect(() => {
-    document.title = title ? `${title} · KNOQRA` : 'KNOQRA';
-    // Signing out leaves the shell: the auth pages set no title of their own.
-    return () => {
-      document.title = 'KNOQRA';
-    };
-  }, [title]);
+  const title = useMatches({ select: routeTitle });
 
   return (
     <header className={shellLayout.topBar}>

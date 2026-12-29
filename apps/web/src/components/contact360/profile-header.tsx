@@ -1,3 +1,4 @@
+import { isSenderId } from '@knoqra/core';
 import { Avatar, Button, ButtonLink, Panel } from '@knoqra/ui';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { createLink, Link } from '@tanstack/react-router';
@@ -71,14 +72,39 @@ function BlockedLabel({ text }: { text: string }) {
   );
 }
 
-/** Call opens the dialer for this contact. A blocked channel says so, from the server. */
+const NOT_CALLABLE = "Short codes and sender IDs can't be called. They only send texts.";
+
+/**
+ * Call opens the dialer for this contact. A blocked channel says so, from the server. A short code
+ * or sender ID has no number to call, so its pill stays disabled and says why.
+ */
 function CallPill({
   contactId,
   permission,
+  senderId,
 }: {
   contactId: string;
   permission?: ChannelPermission;
+  senderId: boolean;
 }) {
+  if (senderId) {
+    return (
+      <>
+        <button
+          type="button"
+          aria-disabled="true"
+          aria-describedby="pill-call-sender-id"
+          title={NOT_CALLABLE}
+          className={`${blockedPill(CALL_PILL.channel)} cursor-not-allowed ${focusRing}`}
+        >
+          <BlockedLabel text="Can't call" />
+        </button>
+        <span id="pill-call-sender-id" className="sr-only">
+          {NOT_CALLABLE}
+        </span>
+      </>
+    );
+  }
   const blocked = blockedPillText(CALL_PILL.channel, permission);
   if (blocked) {
     return (
@@ -285,7 +311,12 @@ export function ProfileHeader({ contact, permissions }: ProfileHeaderProps) {
           {time && contact.timezone ? (
             <span className={chip}>
               <Clock size={12} strokeWidth={1.75} aria-hidden="true" />
-              {`Local time ${time} · ${contact.timezone}`}
+              {/* The time keeps the width of its longest form ("12:00 PM"), so the chips never
+                  wrap differently as the clock moves on and push the timeline up or down. */}
+              <span>
+                Local time <span className="inline-block min-w-[8ch] text-right">{time}</span>
+                {` · ${contact.timezone}`}
+              </span>
             </span>
           ) : null}
           {contact.tags.map((tag) => (
@@ -302,6 +333,7 @@ export function ProfileHeader({ contact, permissions }: ProfileHeaderProps) {
         <CallPill
           contactId={contact.id}
           permission={permissionFor(permissions, CALL_PILL.channel)}
+          senderId={isSenderId(contact.phoneE164)}
         />
         {MESSAGE_PILLS.map((spec) => {
           const readOnly = readOnlyMessageReason(contact);

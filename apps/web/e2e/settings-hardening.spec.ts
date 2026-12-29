@@ -79,6 +79,9 @@ test.describe('reset link', () => {
 });
 
 test.describe('two-factor backup codes', () => {
+  // Each sets two-factor up and signs in twice or more: more than 30 s of work on a busy machine.
+  test.describe.configure({ timeout: 90_000 });
+
   test('a backup code works only once', async ({ page, context }) => {
     const account = newAccount();
     await signUp(page, account);
@@ -128,6 +131,8 @@ test('"Trust this device" lets the next sign-in on this browser skip the challen
   page,
   context,
 }) => {
+  // Two-factor set up, then three sign-ins: more than 30 s of work on a busy machine.
+  test.setTimeout(90_000);
   const account = newAccount();
   await signUp(page, account);
   const { secret } = await enableTwoFactor(page);
@@ -147,7 +152,7 @@ test('"Trust this device" lets the next sign-in on this browser skip the challen
   await page.goto('/sign-in');
   await page.getByRole('textbox', { name: 'Email', exact: true }).fill(account.email);
   await page.getByLabel('Password').fill(PASSWORD);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page).toHaveURL(/\/$/);
 });
 
@@ -198,11 +203,14 @@ test.describe('settings error handling', () => {
     page,
   }) => {
     await signUp(page, newAccount());
+    // A plain failed request. Not 409 no_active_org, which now means "you left this workspace"
+    // and moves the Desk on to the next workspace or signs out, and not a 5xx, which the Desk
+    // shows as an outage screen in place of the page.
     await page.route('**/api/v1/me', (route) =>
       route.fulfill({
-        status: 409,
+        status: 400,
         contentType: 'application/json',
-        body: JSON.stringify({ data: null, error: { code: 'no_active_org', message: 'No org.' } }),
+        body: JSON.stringify({ data: null, error: { code: 'bad_request', message: 'x' } }),
       }),
     );
     await page.goto('/settings');
@@ -211,7 +219,7 @@ test.describe('settings error handling', () => {
 
     await page.unroute('**/api/v1/me');
     await page.getByRole('button', { name: 'Try again' }).click();
-    await expect(page.getByLabel('Name')).toBeVisible();
+    await expect(page.getByRole('region', { name: 'Profile' }).getByLabel('Name')).toBeVisible();
   });
 
   test('a half-failed profile save says which part failed and reloads from the server', async ({
@@ -228,7 +236,7 @@ test.describe('settings error handling', () => {
           })
         : route.continue(),
     );
-    await page.getByLabel('Name').fill('Ana Maria Silva');
+    await page.getByRole('region', { name: 'Profile' }).getByLabel('Name').fill('Ana Maria Silva');
     await page.getByLabel('Time zone').selectOption('Europe/Lisbon');
     await page.getByRole('button', { name: 'Save profile' }).click();
     await expect(page.getByRole('alert')).toContainText(
@@ -237,7 +245,9 @@ test.describe('settings error handling', () => {
 
     await page.unroute('**/api/v1/me/prefs');
     await page.reload();
-    await expect(page.getByLabel('Name')).toHaveValue('Ana Maria Silva');
+    await expect(page.getByRole('region', { name: 'Profile' }).getByLabel('Name')).toHaveValue(
+      'Ana Maria Silva',
+    );
     await expect(page.getByLabel('Time zone')).toHaveValue('');
   });
 });

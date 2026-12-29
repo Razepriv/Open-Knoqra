@@ -201,7 +201,7 @@ function ComposerSkeleton() {
 /** The open conversation while it loads: header, day label, bubbles and composer outline. */
 export function ThreadViewSkeleton() {
   return (
-    <Panel className="flex min-h-[560px] min-w-0 flex-col overflow-hidden lg:max-h-[calc(100dvh_-_2_*_var(--page-pad,0px)_-_6rem)]">
+    <Panel className="flex min-h-[420px] min-w-0 flex-col overflow-hidden max-lg:max-h-[calc(100dvh_-_2_*_var(--page-pad,0px)_-_15rem)] lg:min-h-[560px] lg:max-h-[calc(100dvh_-_2_*_var(--page-pad,0px)_-_6rem)]">
       <Region label="Loading conversation" className="flex min-h-0 flex-1 flex-col">
         <ThreadHeaderSkeleton />
         <div className="flex min-h-0 flex-1 flex-col gap-[10px] overflow-hidden px-[18px] py-4">
@@ -279,18 +279,26 @@ export function TemplateRowsSkeleton({ label = 'Loading templates' }: { label?: 
   );
 }
 
-/** The whole Inbox: list panel (header, filters, search, rows) beside the middle pane. */
-export function InboxPageSkeleton() {
+/**
+ * The whole Inbox: list panel (header, filters, search, rows) beside the middle pane. With a thread
+ * open, a narrow screen shows only that, under its way back.
+ */
+export function InboxPageSkeleton({ thread = false }: { thread?: boolean }) {
   return (
-    <div className="grid min-h-0 flex-1 gap-4 lg:grid-cols-[330px_minmax(0,1fr)]">
-      <Panel className="flex min-h-0 flex-col gap-3 overflow-hidden px-3 pt-[18px] pb-3">
+    <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 lg:grid-cols-[330px_minmax(0,1fr)]">
+      <Panel
+        className={`flex min-h-0 flex-col gap-3 overflow-hidden px-3 pt-[18px] pb-3 ${thread ? 'max-lg:hidden' : ''}`}
+      >
         <ListHeaderSkeleton />
         <ListControlsSkeleton />
         <div className="min-h-0 flex-1 overflow-auto">
           <ThreadRowsSkeleton />
         </div>
       </Panel>
-      <ThreadViewSkeleton />
+      <div className="flex min-w-0 flex-col gap-2 lg:contents">
+        {thread ? <div className="h-9 lg:hidden" /> : null}
+        <ThreadViewSkeleton />
+      </div>
     </div>
   );
 }

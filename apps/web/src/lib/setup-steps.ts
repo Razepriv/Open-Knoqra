@@ -34,6 +34,36 @@ export function editionProvidesNumbers(): boolean {
   return deskExtensions().some((extension) => extension.providesNumbers === true);
 }
 
+/** Whose provider account the workspace's connection is on (`GET /api/v1/setup`), or null for none. */
+export type CredentialSource = components['schemas']['Setup']['credentialSource'];
+
+/**
+ * How the Desk talks about a workspace's phone line:
+ * - `own_provider`: it connects (or has connected) a phone provider account of its own, so the
+ *   Desk offers the connector forms and "connect your phone provider" links. Always in the
+ *   open-source build, and where the edition provides numbers, for a workspace whose connection is
+ *   already its own (it keeps everything as before).
+ * - `get_number`: the edition provides numbers and the workspace has none yet: the Desk never asks
+ *   it to connect a provider and points to getting a number from the edition instead.
+ * - `edition_number`: the edition provides numbers and the workspace runs on one (a managed
+ *   connection): nothing to connect, and nothing to get first.
+ * A source not known yet (still loading, or failed) counts as having none.
+ */
+export type PhoneLine = 'own_provider' | 'get_number' | 'edition_number';
+
+export function phoneLine(source: CredentialSource | undefined): PhoneLine {
+  if (!editionProvidesNumbers() || source === 'own') return 'own_provider';
+  return source === 'managed' ? 'edition_number' : 'get_number';
+}
+
+/** Whether the Desk may ask this workspace to connect a phone provider account of its own. */
+export function offersOwnProvider(source: CredentialSource | undefined): boolean {
+  return phoneLine(source) === 'own_provider';
+}
+
+/** The words of every link that takes a workspace without a number to get one from the edition. */
+export const GET_NUMBER_LABEL = 'Get a KNOQRA number';
+
 /** Whether `step` is done on the Numbers page in this build, instead of in the wizard. */
 export function stepOnNumbersPage(step: SetupStep): boolean {
   return NUMBERS_PAGE_STEPS.includes(step) && editionProvidesNumbers();

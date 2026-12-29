@@ -1,15 +1,16 @@
-import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
-import { OpenAPIHono } from '@hono/zod-openapi';
 import {
   auditEvent,
   call,
+  callEvent,
   callRoute,
+  ledgerEntry,
   member,
   type NewCall,
   notification,
   providerEventRaw,
   providerNumberRoute,
+  withTenant,
 } from '@knoqra/db';
 import { TelnyxWebhookAdapter } from '@knoqra/providers';
 import { and, eq } from 'drizzle-orm';
@@ -22,20 +23,18 @@ import {
   sameDestination,
 } from '../src/events/call-guard';
 import { type ApiExtension, withExtensions } from '../src/extensions';
-import { requestAuth } from '../src/lib/auth-context';
-import type { AppEnv } from '../src/lib/context';
-import { requestDb } from '../src/lib/db';
 import { logger } from '../src/lib/logger';
-import { tenant } from '../src/middleware/tenant';
 import { handleProviderEvents } from '../src/queue/consumer';
-import { callsRoutes } from '../src/routes/calls';
 import { emergencyFastPath, ingestWebhook } from '../src/routes/webhooks';
+import { ensureWallet, reserve } from '../src/services/ledger';
 import {
+  cancelThroughRoutes,
   get,
   saveTelnyxCredential,
   seedSyncedNumber,
   signUp,
   uniqueEmail,
+  usNumber,
   withAdminDb,
   withAppDb,
 } from './helpers';
@@ -78,9 +77,6 @@ async function signedHeaders(body: Uint8Array): Promise<Headers> {
   });
 }
 
-const randomDigits = (n: number) =>
-  Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
-const usNumber = () => `+1202555${randomDigits(4)}`;
 const callControlId = () => `v3:${crypto.randomUUID()}`;
 
 async function workspace(label: string, opts: { synced?: boolean } = {}): Promise<Workspace> {
@@ -929,20 +925,43 @@ describe('call guard: an authorization that is no longer waiting for its dial', 
 });
 
 describe('canceling a call Telnyx already started', () => {
-  const cancelVia = async (ws: Workspace, callId: string, fetchImpl: typeof fetch) => {
-    const app = new OpenAPIHono<AppEnv>();
-    app.use('/api/v1/*', requestDb, requestAuth, tenant());
-    app.route('/', callsRoutes({ fetch: fetchImpl }));
-    const ctx = createExecutionContext();
-    const response = await app.request(
-      `/api/v1/calls/${callId}/cancel`,
-      { method: 'POST', headers: { cookie: ws.cookie, 'content-type': 'application/json' } },
-      env as unknown as Env,
-      ctx,
-    );
-    await waitOnExecutionContext(ctx);
-    return response;
+  const cancelVia = (
+    ws: Workspace,
+    callId: string,
+    fetchImpl: typeof fetch,
+    afterLegCheck?: () => Promise<void>,
+  ) => cancelThroughRoutes(ws.cookie, callId, { fetch: fetchImpl, afterLegCheck });
+
+  /** Telnyx's call.answered for the call `initiated(spec)` starts, with its own event id. */
+  const answeredEvent = (spec: Initiated): string => {
+    const body = JSON.parse(initiated(spec)) as { data: { event_type: string } };
+    body.data.event_type = 'call.answered';
+    return JSON.stringify(body);
   };
+
+  /** Logged once when the cancel's locked read finds a leg bound since its first read. */
+  const RETRY = 'calls.cancel.leg_bound_meanwhile';
+  const retriesOf = (info: { mock: { calls: unknown[][] } }) =>
+    info.mock.calls.filter(([message]) => message === RETRY);
+
+  /** Holds the call's first minutes on the wallet (the starter credit pays), as POST /calls does. */
+  const holdFor = (ws: Workspace, callId: string) =>
+    withAppDb((db) =>
+      withTenant(db, ws.orgId, async (tx) => {
+        await ensureWallet(tx, ws.orgId, { starterCredit: true });
+        const held = await reserve(tx, {
+          orgId: ws.orgId,
+          amountMicros: 100_000,
+          idempotencyKey: `test-hold-${callId}`,
+          refType: 'call',
+          refId: callId,
+          actorUserId: ws.userId,
+        });
+        if (!('entry' in held)) throw new Error('the test hold was refused');
+        await tx.update(call).set({ reservationId: held.entry.id }).where(eq(call.id, callId));
+        return held.entry.id;
+      }),
+    );
 
   it('ends the ringing leg at Telnyx before it cancels the call', async () => {
     // Otherwise the person called could answer a call that no event bills or meters any more.
@@ -997,6 +1016,113 @@ describe('canceling a call Telnyx already started', () => {
     expect(telnyx.other).toEqual([]);
     expect(await callRow(authorized.id)).toMatchObject({ state: 'canceled' });
   });
+
+  it('ends a leg the start event bound after the cancel read the call, then cancels it', async () => {
+    // The queued call.initiated lands between the cancel's read and its locked read. Refused, the
+    // call kept ringing whenever the browser's own hang-up had failed.
+    const ws = await workspace('cancel-bound-meanwhile');
+    const authorized = await authorizedCall(ws, '+12025550123');
+    const id = callControlId();
+    const started = await ingest(
+      initiated({ id, to: '+12025550123', from: ws.number, clientState: authorized.clientState }),
+    );
+    const telnyx = telnyxHangups();
+    const info = vi.spyOn(logger, 'info');
+    let meanwhile: Awaited<ReturnType<typeof callRow>>;
+    const response = await cancelVia(ws, authorized.id, telnyx.impl, async () => {
+      await consume(started, telnyx.impl);
+      meanwhile = await callRow(authorized.id);
+    });
+    expect(meanwhile).toMatchObject({ state: 'initiating', providerCallId: id });
+    expect(response.status).toBe(200);
+    // The leg was ended by the retry, not by a first read that already saw it.
+    expect(retriesOf(info)).toEqual([[RETRY, { orgId: ws.orgId, callId: authorized.id }]]);
+    expect(telnyx.hungUp).toEqual([id]);
+    expect(await callRow(authorized.id)).toMatchObject({
+      state: 'canceled',
+      providerCallId: id,
+      costMicros: 0,
+    });
+  });
+
+  it.each([
+    { telnyx: 'will not end the leg', answer: { status: 401 } },
+    { telnyx: 'says the leg already ended', answer: { status: 422, code: '90018' } },
+  ])('refuses, changing nothing, when Telnyx $telnyx on the retry', async ({ answer }) => {
+    // As when the first hang-up is refused: the call's own events settle it.
+    const ws = await workspace('cancel-bound-refused');
+    const authorized = await authorizedCall(ws, '+12025550123');
+    const reservationId = await holdFor(ws, authorized.id);
+    const id = callControlId();
+    const started = await ingest(
+      initiated({ id, to: '+12025550123', from: ws.number, clientState: authorized.clientState }),
+    );
+    const telnyx = telnyxHangups(answer);
+    const info = vi.spyOn(logger, 'info');
+    const response = await cancelVia(ws, authorized.id, telnyx.impl, async () => {
+      await consume(started, telnyx.impl);
+    });
+    expect(response.status).toBe(409);
+    expect(((await response.json()) as { error: unknown }).error).toEqual({
+      code: 'invalid_state',
+      message: 'This call is already on the line. Hang it up instead.',
+    });
+    expect(retriesOf(info)).toHaveLength(1);
+    expect(telnyx.hungUp).toEqual([id]);
+    expect(await callRow(authorized.id)).toMatchObject({
+      state: 'initiating',
+      providerCallId: id,
+      endedAt: null,
+      reservationId,
+    });
+    // Only the start event's row: no app:cancel.
+    const events = await withAdminDb((db) =>
+      db.select().from(callEvent).where(eq(callEvent.callId, authorized.id)),
+    );
+    expect(events.map((e) => e.rawEventId)).toEqual([started]);
+    // The hold stays open: no release, no capture.
+    const entries = await withAdminDb((db) =>
+      db.select().from(ledgerEntry).where(eq(ledgerEntry.organizationId, ws.orgId)),
+    );
+    expect(entries.map((e) => e.kind).sort()).toEqual(['credit', 'reserve']);
+    const allowed = await withAdminDb((db) =>
+      db
+        .select()
+        .from(auditEvent)
+        .where(
+          and(
+            eq(auditEvent.organizationId, ws.orgId),
+            eq(auditEvent.action, 'call.cancel'),
+            eq(auditEvent.outcome, 'allowed'),
+          ),
+        ),
+    );
+    expect(allowed).toEqual([]);
+  });
+
+  it('still refuses a call answered after the cancel read it, and leaves its leg alone', async () => {
+    const ws = await workspace('cancel-answered-meanwhile');
+    const authorized = await authorizedCall(ws, '+12025550123');
+    const spec = {
+      id: callControlId(),
+      to: '+12025550123',
+      from: ws.number,
+      clientState: authorized.clientState,
+    };
+    const started = await ingest(initiated(spec));
+    const answered = await ingest(answeredEvent(spec));
+    const telnyx = telnyxHangups();
+    const response = await cancelVia(ws, authorized.id, telnyx.impl, async () => {
+      await consume(started, telnyx.impl);
+      await consume(answered, telnyx.impl);
+    });
+    expect(response.status).toBe(409);
+    expect(telnyx.hungUp).toEqual([]);
+    expect(await callRow(authorized.id)).toMatchObject({
+      state: 'connected',
+      providerCallId: spec.id,
+    });
+  });
 });
 
 describe('call guard: a hang-up the workspace key cannot do', () => {
@@ -1030,7 +1156,7 @@ describe('call guard: a hang-up the workspace key cannot do', () => {
 
 describe('call guard: no caller id', () => {
   it('hangs up a call that shows no caller id at all, even with its client state', async () => {
-    // Its later events would carry none either and are never applied: it would run unbilled.
+    // The Desk and the app always show the workspace's number: the API authorized no such call.
     const ws = await workspace('guard-no-caller-id');
     const authorized = await authorizedCall(ws, '+12025550123');
     const id = callControlId();

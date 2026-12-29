@@ -129,6 +129,7 @@ describe('threadState', () => {
     ['do_not_contact', 'Do not contact'],
     ['revoked', 'Consent revoked'],
     ['consent_required', 'Needs consent'],
+    ['sender_id', 'Receive only'],
   ] as const)('blocked for %s reads %s', (reason, label) => {
     expect(threadState('sms', composer('blocked', reason), NOW)).toEqual({ label, tone: 'bad' });
   });
@@ -137,9 +138,50 @@ describe('threadState', () => {
 describe('composerCopy', () => {
   it('explains a pending SMS registration', () => {
     expect(composerCopy('sms', composer('paused', 'registration_pending'))).toEqual({
-      title: 'SMS sending paused · registration',
-      body: 'Inbound SMS is received and kept. Sending starts when your US texting registration is approved. Check it under Channels.',
+      title: 'Texts to US phones are on hold',
+      body: 'Texts to Canada and other countries send. Texts to US phones send once your US registration is approved. Check it under Channels.',
     });
+  });
+
+  it('says only texts to US phones wait on KNOQRA numbers, which have no US registration yet', () => {
+    const receiveOnly = {
+      title: 'Texts to US phones are on hold',
+      body: 'Texts to Canada and other countries send. Texts to US phones need US registration, which KNOQRA numbers do not have yet. Replies still arrive.',
+    };
+    for (const reason of ['registration_pending', 'registration_rejected'] as const) {
+      expect(composerCopy('sms', composer('paused', reason), 'edition_number')).toEqual(
+        receiveOnly,
+      );
+    }
+    // A workspace on its own provider, or yet to get a number, still registers.
+    for (const line of ['own_provider', 'get_number'] as const) {
+      expect(composerCopy('sms', composer('paused', 'registration_pending'), line).body).toContain(
+        'Texts to Canada and other countries send.',
+      );
+    }
+    // WhatsApp on a KNOQRA number still waits for Meta.
+    expect(
+      composerCopy('whatsapp', composer('paused', 'registration_pending'), 'edition_number').title,
+    ).toBe('WhatsApp sending paused · approval');
+  });
+
+  it('says texts only arrive when the server holds back every text, whatever the line', () => {
+    for (const line of ['own_provider', 'get_number', 'edition_number'] as const) {
+      for (const reason of ['registration_pending', 'registration_rejected'] as const) {
+        expect(composerCopy('sms', composer('paused', reason), line, true)).toEqual({
+          title: "Texts can't be sent from this number yet",
+          body: 'Texts people send you still arrive and are kept here. You can call them instead.',
+        });
+      }
+    }
+    // Live sending off keeps its own words, and WhatsApp is not about texts.
+    expect(
+      composerCopy('sms', composer('paused', 'live_disabled'), 'own_provider', true).title,
+    ).toBe('Live sending is off');
+    expect(
+      composerCopy('whatsapp', composer('paused', 'registration_pending'), 'edition_number', true)
+        .title,
+    ).toBe('WhatsApp sending paused · approval');
   });
 
   it('explains a pending WhatsApp registration', () => {
@@ -197,6 +239,10 @@ describe('composerCopy', () => {
     expect(composerCopy('sms', composer('blocked', 'consent_required')).body).toBe(
       'Record that this contact agreed to receive SMS before you send.',
     );
+    expect(composerCopy('sms', composer('blocked', 'sender_id'))).toEqual({
+      title: 'Receive only · short code or sender ID',
+      body: "KNOQRA can't text short codes or sender IDs. Messages from this sender still arrive here.",
+    });
   });
 
   it('has no copy for a free composer', () => {
@@ -233,12 +279,32 @@ describe('threadDayGroups', () => {
 });
 
 describe('composerLink', () => {
-  it('links live_disabled to the Voice section of Settings, where the provider is connected', () => {
+  it('links live_disabled to Settings › Connectors, where the provider is connected', () => {
     expect(composerLink(composer('paused', 'live_disabled'))).toEqual({
       label: 'Connect your phone provider',
       to: '/settings',
-      hash: 'voice-heading',
+      hash: 'connectors',
     });
+    expect(composerLink(composer('paused', 'live_disabled'), 'own_provider')?.hash).toBe(
+      'connectors',
+    );
+  });
+
+  it('sends a workspace without a number to get one, never to connect a provider', () => {
+    expect(composerLink(composer('paused', 'live_disabled'), 'get_number')).toEqual({
+      label: 'Get a KNOQRA number',
+      to: '/numbers',
+      hash: 'get-a-number',
+    });
+    expect(composerLink(composer('paused', 'live_disabled'), 'edition_number')).toBeNull();
+    for (const line of ['get_number', 'edition_number'] as const) {
+      const copy = composerCopy('sms', composer('paused', 'live_disabled'), line);
+      expect(copy.title).toBe('Live sending is off');
+      expect(copy.body).not.toMatch(/provider|Settings/);
+    }
+    expect(composerCopy('sms', composer('paused', 'live_disabled'), 'get_number').body).toBe(
+      'Get a KNOQRA number to send for real. Replies still arrive.',
+    );
   });
 
   it('has no link for other states', () => {
@@ -328,6 +394,12 @@ describe('canMarkApproved', () => {
     whatsappQuality: null,
     whatsappSyncedAt: null,
     needsFields: false,
+    sendFields: [],
+    unsupportedFields: false,
+    parts: null,
+    draft: null,
+    canEdit: false,
+    onWhatsApp: false,
     ...over,
   });
 
@@ -366,11 +438,16 @@ describe('canMarkApproved', () => {
     expect(rejectionReasonText(null)).toBeNull();
   });
 
-  it('offers only approved templates with nothing left to fill in', () => {
+  it('offers approved templates, blanks to fill in included, but none KNOQRA cannot fill', () => {
     expect(isSendableTemplate(template({ approvalStatus: 'approved' }))).toBe(true);
     expect(isSendableTemplate(template({ approvalStatus: 'approved', needsFields: true }))).toBe(
-      false,
+      true,
     );
+    expect(
+      isSendableTemplate(
+        template({ approvalStatus: 'approved', needsFields: true, unsupportedFields: true }),
+      ),
+    ).toBe(false);
     expect(isSendableTemplate(template({ approvalStatus: 'paused' }))).toBe(false);
   });
 });

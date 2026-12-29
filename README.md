@@ -7,17 +7,17 @@
 
 A calm communications workspace: one place to call, message on SMS and WhatsApp, keep the full history with every contact, and stay in control of spend. Consent, do-not-call, WhatsApp windows and spend caps are enforced by the server, not left to the person dialing.
 
-> Status: early development (Phase 1, personal communications). Phase 1 milestones M0 to M6 are done, except the paused security audit. Read the [self-host guide](docs/self-host.md) and [Running on a live Telnyx account](docs/live-telnyx.md) before you rely on it.
+> **Status, December 2026.** The core for one person (calls, SMS and WhatsApp, contacts, numbers and spend control) is built, and KNOQRA's [hosted service](https://knoqra.app) runs on it with paid features added. Self-hosting has two limits today. We aren't issuing the free license keys yet, so a new install stays at the license screen. We also haven't tested a self-hosted install from start to finish against a live Telnyx or Plivo account. See [Not proven or not built yet](#not-proven-or-not-built-yet).
 
 ## What KNOQRA is
 
 KNOQRA starts as a personal communications desk: calls and messages on one number, a contact record with a full timeline, and a wallet that shows what you spend. Tenant-owned tables (`contact`, `audit_event` and the contact history tables) carry an `organization_id` and are isolated by Postgres forced row-level security; auth and system tables are protected by application checks. The same core can grow into teams, an AI go-to-market toolkit and revenue operations later. See the [roadmap](ROADMAP.md).
 
-This repository is KNOQRA's open-source edition. Product news, pricing for the hosted service and the documentation site live at [knoqra.app](https://knoqra.app).
+This repository is KNOQRA's open-source edition. Product news, plus pricing and the help center for the hosted service, are at [knoqra.app](https://knoqra.app).
 
 ## What works today
 
-What works today, by milestone.
+The features are grouped by the milestone that added them. Automated tests run against a fake provider and hand-written fixtures, never a live account. The hosted service shares the Telnyx adapter and webhook pipeline, but it runs on its own accounts and added code, so it doesn't prove that your setup will work.
 
 Shipped in M0 (foundation):
 
@@ -35,7 +35,7 @@ Built in M1 (Desk shell and contacts):
 - Consent per channel (calls, SMS, WhatsApp, AI voice, recording) as an append-only log. The server answers allowed, needs review or blocked for each channel, and "do not contact" sets every channel at once
 - Duplicate suggestions by name and email, a merge that keeps the history, and a permanent "not duplicates" dismissal
 - CSV import in the browser: preview, column mapping, skip or update for existing numbers, a per-row report and a download of the rejected rows
-- Settings: profile, time zone, theme and notification preferences, two-factor with an authenticator app and backup codes, and a list of signed-in devices with revoke
+- Settings: profile, time zone, theme and notification preferences, two-factor with an authenticator app and backup codes, passkeys, and a list of signed-in devices with revoke
 - Password reset screens. In development the reset link is written to the API log. Sending real mail needs a Resend key (see the [self-host guide](docs/self-host.md))
 - Auth hardening: passwords need at least 12 characters, a password reset signs out every other session, and organization management endpoints are blocked
 
@@ -44,49 +44,61 @@ Built in M5 (Today and Otto):
 - A Today screen with a week grid, working-day streak, activity heatmap, daily goal ring, a 25-minute focus timer and widgets you can reorder and hide
 - Tasks with due dates, reminders and an optional contact, plus an in-app notification bell
 - A command palette on Ctrl+K or Cmd+K
-- Otto, a small assistant that drafts a message, writes a contact brief or summarizes what you missed. Every output is labelled as a draft, cites its sources and is never sent. It runs on a deterministic mock provider, with a daily limit and usage metering, until a real one is chosen
+- Otto, a small assistant that drafts a message, writes a contact brief or summarizes what you missed. Every output is labelled as a draft, cites its sources and is never sent. It runs on your own OpenAI API key, pasted in Settings, or on one OpenAI-compatible key set on the server for everyone. Development and tests use a built-in mock. Use is metered, with a daily limit
 
 Built in M3 (inbox):
 
-- An SMS and WhatsApp Inbox with threads, a composer that explains why it is free, template-only, paused or blocked, the delivery status chain and internal notes
+- An SMS and WhatsApp Inbox with threads and message search, a composer that explains why it is free, template-only, paused or blocked, the delivery status chain and internal notes. On WhatsApp you can also send images, voice notes, files, replies and reactions
 - Server-enforced messaging policy: consent, per-channel STOP and START, the WhatsApp 24-hour window and registration gates
-- Live SMS and WhatsApp through Telnyx: an owner or admin picks a synced number from the workspace's own Telnyx account as the sender, and a channel sends once its 10DLC or Meta approval is in and the deployment flag is set. Inbound messages and delivery receipts come back through the signed webhook, and an opt-out Telnyx reports on a send is recorded on the contact. Tests cover it with fixtures built from Telnyx's documentation; it has not run against a live account yet
-- WhatsApp templates carry the Meta template name and language, and an owner marks them approved once Meta has
-- Each outbound message holds a flat estimate on the wallet (/usr/bin/bash.01 for SMS, /usr/bin/bash.05 for WhatsApp), charged on delivery and released on failure
+- SMS and WhatsApp through your own Telnyx account: an owner or admin picks a synced number as the sender and enables the channel in the Inbox. For SMS, KNOQRA registers the number for US business texting (10DLC) with the business details you enter, and SMS to US numbers waits until that is approved. For WhatsApp, connect a WhatsApp Business number in the Telnyx portal first. Inbound messages and delivery receipts come back through the signed webhook, and an opt-out Telnyx reports on a send is recorded on the contact
+- WhatsApp templates: build one in KNOQRA, submit it to Meta through your Telnyx account and see whether it was approved
+- Each outbound message holds a flat estimate on the wallet ($0.01 for SMS, $0.05 for WhatsApp), charged on delivery and released on failure
 - A contact merge moves the conversations to the kept contact
 - A sandbox sender covers development and staging
 
-Built in M2 (voice), on the **fake provider**. Everything below runs end to end locally and in tests, through the real webhook, queue, state machine and ledger. Nothing has been placed on live Telnyx yet (see [Before live Telnyx](docs/live-telnyx.md#before-live-telnyx)):
+Built in M2 (voice). Locally and in tests, everything below runs on the **fake provider**, through the real webhook, queue, state machine and ledger. Before you use a real line, read [Before live Telnyx](docs/live-telnyx.md#before-live-telnyx):
 
 - A dialer with consent and spend checks before anything dials. The server decides, reserves a $0.10 hold, takes a one-call-per-user lock and hands the browser a random client state to dial with
+- Emergency numbers are refused. KNOQRA cannot call 911 or other emergency services
 - Fake outbound scenarios chosen by the last four digits: busy (`0190`), no answer (`0191`), failed (`0192`), otherwise answered
 - A live call panel and a call dock that follow the call state, with an outcome dialog (Connected, Rescheduled, Follow-up, Voicemail, No answer, Wrong number) and entries on the contact's timeline
-- Inbound calls that ring the workspace owner on every Desk page, with Answer and Decline, matched to a contact by the caller's number
+- Inbound calls that ring the workspace owner on every Desk page, with Answer and Decline, matched to a contact by the caller's number. On a real Telnyx line, [answering doesn't work yet](#not-proven-or-not-built-yet)
 - Recents, and a voicemail list with transcripts (fake events only)
 - A wallet derived from an append-only ledger (credit, adjust, reserve, capture, release) in integer micros, billed per started minute at $0.01, with monthly warn and stop caps and hand-recorded credits
+- A running call's hold is extended as the call goes on. When the wallet or the monthly stop cap can't pay for another minute, you get a warning and then the call ends
 - Realtime updates to every open tab through a Durable Object per workspace
-- Settings, Voice: the workspace's Telnyx API key is saved under envelope encryption and only a last-four hint is ever shown
-- A Telnyx webhook adapter and client, covered by unit and contract tests but not yet exercised against a live account
+- Settings › Connectors: the workspace's Telnyx API key is saved under envelope encryption and only a last-four hint is ever shown
+- A Telnyx webhook adapter and client, covered by unit and contract tests
 
 Built in M4 (numbers and usage):
 
-- **Numbers:** list and sync the numbers the Telnyx account already has, assign each one for calls, messages or both, and see capability tiles for voice, SMS, MMS, WhatsApp and 10DLC ; search and buy a US number in the app (owner only): the price is quoted for 10 minutes, charged once per idempotency key, and the number is assigned on purchase
+- **Numbers:** list and sync the numbers the Telnyx account already has, assign each one for calls, messages or both, and see capability tiles for voice, SMS, MMS, WhatsApp and 10DLC; search and buy a US number in the app (owner only): the price is quoted for 10 minutes, charged once per idempotency key, and the number is assigned on purchase. Read the [live account notes](docs/live-telnyx.md) before you spend real money on it
 - **Setup wizard:** a Setup page that checks the connection, balance poll, numbers, webhook key, 10DLC and WhatsApp, and says what to do next
 - **Usage:** spend summary, a filterable ledger with CSV export, and the provider balance
 - **Balance polling:** the provider balance is polled every 30 minutes; a fresh low or empty balance warns or blocks calls, a stale one never does
 - **Daily reconciliation:** provider usage is compared with the ledger each day, small drift is adjusted automatically and large drift is flagged for review; owners and admins can also run it from the Usage page
 
+Added since those milestones:
+
+- **Power dialer:** a ranked list of who to call next, and call lists you can work through. It shows one contact at a time and you press Call, so nothing dials on its own
+- **AI agents:** a built-in MCP server lets an AI agent import contacts, add notes and tasks and prepare call lists. It can never place a call or send a message. See [Connect an AI agent](docs/connect-ai-agents.md)
+
 Built for self-hosting:
 
 - **Setup command:** `pnpm knoqra setup` asks for your Cloudflare account, Postgres database, address, telephony provider, email, AI and license key, and `pnpm knoqra deploy` deploys it. See the [self-host guide](docs/self-host.md)
-- **Connectors:** each workspace connects its own provider account in Settings › Connectors (Telnyx, recommended because it covers calls, SMS and WhatsApp, or Plivo)
-- **Self-host license keys:** a self-hosted instance asks for a free key, issued to anyone who stars the repository on GitHub and checked offline. See [docs/licensing.md](docs/licensing.md)
+- **Connectors:** each workspace connects its own provider account in Settings › Connectors: Telnyx (recommended, for calls, SMS and WhatsApp) or Plivo (calls and numbers only, built from Plivo's documentation and not yet tested on a live account)
+- **Self-host license keys:** a self-hosted instance asks for a free key and checks it offline. The keys are meant for anyone who stars the repository on GitHub, but we aren't issuing them yet. See [docs/licensing.md](docs/licensing.md)
 
 KNOQRA's hosted service adds paid features on top of this core. [EDITIONS.md](EDITIONS.md) says what is in each edition.
 
-Not built yet: voicemail answering and recording on a real line, and mid-call top-ups.
+### Not proven or not built yet
 
-Planned for Phase 1 (see [ROADMAP.md](ROADMAP.md)): hardening.
+- We haven't tested a self-hosted install from start to finish against a live Telnyx or Plivo account. Start with a small balance and numbers you control.
+- Answering an incoming call on a real Telnyx line doesn't work in this edition yet. Telnyx won't deliver a call made to your number to the kind of login the Desk uses. It works with the fake provider.
+- The mid-call spend cut-off hasn't been checked on a live call.
+- Voicemail on a real line, call recording and live transcription aren't part of this edition.
+- Teams and the later phases on the [roadmap](ROADMAP.md) aren't part of it either.
+- There are no versioned releases yet.
 
 ## Tech stack
 
@@ -94,12 +106,11 @@ Planned for Phase 1 (see [ROADMAP.md](ROADMAP.md)): hardening.
 | --- | --- |
 | Monorepo | pnpm workspaces, Turborepo, TypeScript (strict), Node 22 |
 | Web | Vite, React 19, TanStack Router and Query, Tailwind CSS v4 |
-| Marketing site | Astro (static output), React islands, self-hosted Fontsource fonts |
 | API | Hono and `@hono/zod-openapi` on Cloudflare Workers |
 | Auth | Better Auth (email and password, organization and two-factor plugins) |
 | Database | Neon Postgres through Hyperdrive, Drizzle ORM, row-level security |
 | Async | Cloudflare Queues with a dead-letter queue |
-| Telephony | Telnyx voice, SMS and WhatsApp (fake provider for development) |
+| Telephony | Telnyx voice, SMS and WhatsApp, or Plivo voice (fake provider for development) |
 | Quality | Biome, Vitest, Playwright, GitHub Actions |
 
 ## Repository layout
@@ -116,9 +127,9 @@ Planned for Phase 1 (see [ROADMAP.md](ROADMAP.md)): hardening.
 | `packages/brand` | Logo, icons and other brand assets (trademarks, not AGPL: see [TRADEMARKS.md](TRADEMARKS.md)) |
 | `packages/api-client` | Typed client generated from `openapi.json` |
 | `packages/config` | Shared `tsconfig` presets |
-| `docs/` | [Architecture](docs/architecture.md), [development guide](docs/development.md), [self-host guide](docs/self-host.md), [live Telnyx notes](docs/live-telnyx.md), [observability runbook](docs/observability.md), [self-host licensing](docs/licensing.md), [roadmap seed](docs/roadmap/issues.yml) |
+| `docs/` | [Architecture](docs/architecture.md), [development guide](docs/development.md), [self-host guide](docs/self-host.md), [live Telnyx notes](docs/live-telnyx.md), [connect an AI agent](docs/connect-ai-agents.md), [observability runbook](docs/observability.md), [self-host licensing](docs/licensing.md), [roadmap seed](docs/roadmap/issues.yml) |
 
-The mobile apps and browser extension are maintained separately.
+The iPhone and Android apps belong to KNOQRA's hosted service and aren't in this repository.
 
 ## Getting started
 

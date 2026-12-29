@@ -7,17 +7,15 @@ KNOQRA handles phone numbers, message history and spend data for more than one o
 | Version | Supported |
 | --- | --- |
 | `main` | Yes |
-| Tagged releases | The latest tag only |
-| Older tags and forks | No |
+| Older commits and forks | No |
 
-KNOQRA is in early development and has no stable release yet.
+There are no versioned releases yet, so fixes go to `main`.
 
 ## Reporting a vulnerability
 
-Do not open a public issue or pull request for a security problem. Report it privately in one of two ways:
+Do not open a public issue or pull request for a security problem. Email [hello@knoqra.app](mailto:hello@knoqra.app) with "Security" in the subject.
 
-1. Use GitHub private vulnerability reporting: open the repository's **Security** tab and choose **Report a vulnerability** (available once the repository has it enabled).
-2. Email **security@knoqra.dev** (placeholder address, to be confirmed before the repository goes public).
+If the repository's **Security** tab offers **Report a vulnerability**, you can use that instead.
 
 ## What to include
 
@@ -52,7 +50,7 @@ Out of scope:
 - Findings that need a compromised device, browser or account on the reporter's side
 - Denial of service through sheer traffic volume
 - Missing best-practice headers or settings with no demonstrated impact
-- Vulnerabilities in third-party services (Cloudflare, Neon, Telnyx), which should be reported to those vendors
+- Vulnerabilities in third-party services (Cloudflare, Neon, Telnyx, Plivo), which should be reported to those vendors
 - Social engineering of maintainers or contributors
 - Issues in unmerged branches or in code marked as an example or fixture
 

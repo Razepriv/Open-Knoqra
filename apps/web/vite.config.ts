@@ -15,6 +15,8 @@ const apiPort = Number(process.env.KNOQRA_API_PORT || 8787);
 const apiProxy: Record<string, ProxyOptions> = {
   // `ws: true` also proxies the realtime WebSocket upgrade (/api/v1/realtime).
   '/api': { target: `http://localhost:${apiPort}`, changeOrigin: false, ws: true },
+  // How an AI agent finds where to sign in (apps/api/src/mcp/routes.ts).
+  '/.well-known/oauth-': { target: `http://localhost:${apiPort}`, changeOrigin: false },
 };
 
 /**
@@ -44,16 +46,11 @@ export default defineConfig({
     tailwindcss(),
     ...sentryUpload,
   ],
-  // three is only reached through Otto's lazy `import('./otto-scene')`. Pre-bundling it up front
-  // stops the dev server from finding it mid-session and reloading every open page.
-  optimizeDeps: { include: ['three'] },
   server: { port: webPort, strictPort: true, proxy: apiProxy },
   preview: { port: 4173, proxy: apiProxy },
   build: {
     manifest: true,
     sourcemap: upload ? 'hidden' : false,
-    // Otto's three.js chunk is about 505 kB and only loads when his head is on screen.
-    chunkSizeWarningLimit: 600,
     rolldownOptions: {
       // Better Auth's shared env helper builds a frozen object of server-only getters
       // (BETTER_AUTH_SECRET, ...) that the browser never reads. Marking Object.freeze pure lets

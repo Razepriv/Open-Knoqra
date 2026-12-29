@@ -154,7 +154,10 @@ export function purchaseFailure(error: unknown): PurchaseFailure {
     case 'voice_not_configured':
       return { message: 'Connect your phone provider before buying a number.', searchAgain: false };
     case 'forbidden':
-      return { message: 'Only the workspace owner can buy numbers.', searchAgain: false };
+      return {
+        message: server ?? 'Only the workspace owner can buy numbers.',
+        searchAgain: false,
+      };
     case 'provider_unavailable':
       return {
         message: 'Your phone provider did not answer. Try again in a minute.',

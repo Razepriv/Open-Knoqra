@@ -15,6 +15,7 @@ import {
   message,
   messageAttachment,
   messageStatusEvent,
+  messageTemplate,
   type Tx,
   timelineEvent,
 } from '@knoqra/db';
@@ -99,6 +100,8 @@ export interface InsertMessageInput {
   dispatchPayload?: unknown;
   /** The kind of file the message carries, for the preview and the timeline. */
   attachmentKind?: AttachmentKind | null;
+  /** A WhatsApp template message's header, footer and buttons as sent (template-fields.ts). */
+  templateParts?: unknown;
 }
 
 /**
@@ -120,6 +123,7 @@ export async function insertMessage(tx: Tx, input: InsertMessageInput): Promise<
       direction: input.direction,
       body: input.body,
       templateId: input.templateId ?? null,
+      templateParts: input.templateParts ?? null,
       status: input.status,
       // The provider column's CHECK constraint rejects unknown providers.
       provider: input.provider as MessageProvider,
@@ -283,6 +287,14 @@ async function applyStatus(
       refId: current.id,
       occurredAt: input.occurredAt,
     });
+    // A WhatsApp template that failed may have been paused, turned off or changed by Meta: have
+    // the template sync read it again on its next run (messaging/whatsapp-templates.ts).
+    if (current.channel === 'whatsapp' && current.templateId) {
+      await tx
+        .update(messageTemplate)
+        .set({ whatsappSyncedAt: null })
+        .where(eq(messageTemplate.id, current.templateId));
+    }
   }
   await settleMessageCost(
     tx,
@@ -455,10 +467,10 @@ async function reassignConversation(tx: Tx, source: ConversationRow, targetId: s
  * direction and status; newest inbound for the window); unread counts add up. The source's files
  * move too: sent and received ones with their messages, and unsent uploads, which must stay rows so
  * they keep counting toward the workspace's cap and the draft sweep can still remove their stored
- * files. The emptied source thread is deleted. Message and file ids do not change, so delivery
- * history and storage keys keep pointing at them.
+ * files. The emptied source thread is deleted later, by `deleteEmptiedThread`. Message and file ids
+ * do not change, so delivery history and storage keys keep pointing at them.
  */
-async function foldConversation(tx: Tx, source: ConversationRow, kept: ConversationRow) {
+async function foldMessages(tx: Tx, source: ConversationRow, kept: ConversationRow) {
   await tx
     .update(message)
     .set({ conversationId: kept.id, contactId: kept.contactId })
@@ -493,21 +505,27 @@ async function foldConversation(tx: Tx, source: ConversationRow, kept: Conversat
         : {}),
     })
     .where(eq(conversation.id, kept.id));
-  // message → conversation and message_attachment → conversation cascade on delete: only an
-  // emptied thread may go. A cascaded attachment row would leave its stored file behind for good.
+}
+
+/**
+ * Deletes a folded thread. message → conversation and message_attachment → conversation cascade on
+ * delete: only an emptied thread may go. A cascaded attachment row would leave its stored file
+ * behind for good.
+ */
+async function deleteEmptiedThread(tx: Tx, sourceId: string) {
   const deleted = await tx
     .delete(conversation)
     .where(
       and(
-        eq(conversation.id, source.id),
+        eq(conversation.id, sourceId),
         notExists(
-          tx.select({ one: sql`1` }).from(message).where(eq(message.conversationId, source.id)),
+          tx.select({ one: sql`1` }).from(message).where(eq(message.conversationId, sourceId)),
         ),
         notExists(
           tx
             .select({ one: sql`1` })
             .from(messageAttachment)
-            .where(eq(messageAttachment.conversationId, source.id)),
+            .where(eq(messageAttachment.conversationId, sourceId)),
         ),
       ),
     )
@@ -526,12 +544,15 @@ export interface MergedConversations {
  * thread of the source moves to the target, so the inbox shows one thread per channel and an
  * inbound to the source's old number (which ingest follows to the target) finds it. The thread
  * rows are locked in id order first, so a concurrent message insert waits for the move.
+ * `beforeDelete` runs after every move and fold and before the emptied threads are deleted, so an
+ * edition can re-point rows keyed on a folded thread (`contactsMerged`).
  */
 export async function moveConversationsOnMerge(
   tx: Tx,
   orgId: string,
   targetId: string,
   sourceId: string,
+  beforeDelete?: (merged: MergedConversations) => Promise<void>,
 ): Promise<MergedConversations> {
   const rows = await tx
     .select()
@@ -552,12 +573,15 @@ export async function moveConversationsOnMerge(
   for (const source of rows.filter((r) => r.contactId === sourceId)) {
     const kept = targetThreads.get(source.channel);
     if (kept) {
-      await foldConversation(tx, source, kept);
+      await foldMessages(tx, source, kept);
       folded.push({ from: source.id, into: kept.id });
     } else {
       await reassignConversation(tx, source, targetId);
       moved.push(source.id);
     }
   }
-  return { moved, folded };
+  const merged = { moved, folded };
+  await beforeDelete?.(merged);
+  for (const { from } of folded) await deleteEmptiedThread(tx, from);
+  return merged;
 }

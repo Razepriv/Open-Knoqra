@@ -10,6 +10,7 @@ import {
   useResendSmsCode,
   useVerifySmsCode,
 } from '../../lib/inbox';
+import { type PhoneLine, usePhoneLine } from '../../lib/setup';
 import { DialogShell } from '../dialog-shell';
 import { Field } from '../field';
 import { FormAlert } from '../form-alert';
@@ -131,18 +132,30 @@ export interface SmsEnableDialogProps {
 }
 
 /**
- * Enable SMS: US business texting registration with the workspace's own phone provider account.
+ * The dialog's description. Registration fees are named only for a workspace with a provider
+ * account of its own, which bills them; a workspace on the edition's numbers has no provider of its
+ * own to point at.
+ */
+export function smsEnableDescription(line: PhoneLine): string {
+  return line === 'own_provider'
+    ? 'US carriers require businesses to register before texting. Registration fees are billed by your phone provider. Approval usually takes 1 to 3 business days.'
+    : 'US carriers require businesses to register before texting. Approval usually takes 1 to 3 business days.';
+}
+
+/**
+ * Enable SMS: US business texting registration with the workspace's phone provider account.
  * The carriers' texts (opt-in, HELP, STOP, samples) are prefilled from the business name in a
  * CTIA-compliant form and can be edited. A sole proprietor then enters the code texted to them.
  */
 export function SmsEnableDialog({ open, onOpenChange, channel }: SmsEnableDialogProps) {
   const registration = channel.registration;
+  const { line } = usePhoneLine();
   return (
     <DialogShell
       open={open}
       onOpenChange={onOpenChange}
       title="Enable SMS"
-      description="US carriers require businesses to register before texting. Registration fees are billed by your phone provider. Approval usually takes 1 to 3 business days."
+      description={smsEnableDescription(line)}
     >
       {registration?.state === 'otp_required' ? (
         <CodeStep />

@@ -344,8 +344,16 @@ export interface SkeletonShellProps extends HTMLAttributes<HTMLDivElement> {
   children?: ReactNode;
   /** A ribbon column at 1280px and up: `true` for a plain panel, or the ribbon's own outline. */
   ribbon?: boolean | ReactNode;
-  /** Circles on the rail: the pages plus Settings. */
+  /**
+   * Circles on the rail at every width: the core pages plus the last place, which is Settings, or
+   * below 1024px the More button.
+   */
   railItems?: number;
+  /**
+   * Circles for an edition's own pages, drawn only from 1024px up: below that the app's bottom bar
+   * keeps those pages behind its More button, so the outline leaves them out too.
+   */
+  wideRailItems?: number;
   /** Width of the page title in the top bar. */
   titleWidth?: number;
   label?: string;
@@ -369,6 +377,7 @@ export function SkeletonShell({
   children,
   ribbon = false,
   railItems = 7,
+  wideRailItems = 0,
   titleWidth = 120,
   label,
   className,
@@ -391,6 +400,14 @@ export function SkeletonShell({
             className="size-11 sm:size-[46px]"
           />
         ))}
+        {Array.from({ length: Math.max(0, wideRailItems) }, (_, i) => (
+          <IconCircle
+            // biome-ignore lint/suspicious/noArrayIndexKey: fixed rail slots
+            key={`wide-${i}`}
+            part="rail-circle"
+            className="size-11 max-lg:hidden sm:size-[46px]"
+          />
+        ))}
         <span className="hidden flex-1 lg:block" />
         {railItems > 0 ? (
           <IconCircle part="rail-circle" className="size-11 sm:size-[46px]" />
@@ -411,7 +428,8 @@ export function SkeletonShell({
           </span>
           {hasRibbon ? <IconCircle className="size-[42px] xl:hidden" /> : null}
           <IconCircle className="size-[42px]" />
-          <IconCircle className="size-[42px]" />
+          {/* The theme button, which the top bar leaves out below 640px. */}
+          <IconCircle className="size-[42px] max-sm:hidden" />
           <span className="block size-[42px] shrink-0">
             <Glyph width="100%" height="100%" shape="circle" />
           </span>
@@ -448,8 +466,12 @@ export interface SkeletonAuthProps extends HTMLAttributes<HTMLElement> {
   afterFields?: ReactNode;
   /** Anything after the button, inside the form (a "use a backup code instead" link). */
   afterButton?: ReactNode;
+  /** Anything between the form and its footer line (sign-in's passkey option). */
+  afterForm?: ReactNode;
   /** The form title runs to a second line below 640px (a long title in the narrow card). */
   titleWraps?: boolean;
+  /** As AuthLayout's `compactHero`: below 640px the hero keeps the brand and headline only. */
+  compactHero?: boolean;
   label?: string;
 }
 
@@ -463,7 +485,9 @@ export function SkeletonAuth({
   fields,
   afterFields,
   afterButton,
+  afterForm,
   titleWraps = false,
+  compactHero = false,
   label,
   className,
   ...rest
@@ -473,7 +497,10 @@ export function SkeletonAuth({
   return (
     <main className={cn(authLayout.grid, className)} {...rest}>
       {label ? <SkeletonStatus label={label} /> : null}
-      <SkeletonPanel data-skeleton-part="auth-hero" className={authLayout.hero}>
+      <SkeletonPanel
+        data-skeleton-part="auth-hero"
+        className={compactHero ? `${authLayout.hero} max-sm:gap-5 max-sm:p-5` : authLayout.hero}
+      >
         <span className={authLayout.heroTop}>
           <span className="flex items-center gap-3">
             <MarkTile size={46} />
@@ -481,14 +508,22 @@ export function SkeletonAuth({
           </span>
           <IconCircle className="size-[42px]" />
         </span>
-        <span className={authLayout.heroCopy}>
+        <span className={compactHero ? `${authLayout.heroCopy} max-sm:gap-3` : authLayout.heroCopy}>
           <SkeletonText
             lines={2}
             widths={['30rem', 'min(70%, 20rem)']}
             lineHeight="clamp(39.2px, 5.488vw, 70.56px)"
           />
-          <SkeletonText lines={2} widths={['26rem', 'min(80%, 16rem)']} lineHeight={26} />
-          <span className="flex flex-wrap gap-2">
+          {compactHero ? (
+            <span className="max-sm:hidden">
+              <SkeletonText lines={2} widths={['26rem', 'min(80%, 16rem)']} lineHeight={26} />
+            </span>
+          ) : (
+            <SkeletonText lines={2} widths={['26rem', 'min(80%, 16rem)']} lineHeight={26} />
+          )}
+          <span
+            className={compactHero ? 'flex flex-wrap gap-2 max-sm:hidden' : 'flex flex-wrap gap-2'}
+          >
             {channelPills.map((w) => (
               <span
                 key={w}
@@ -521,7 +556,10 @@ export function SkeletonAuth({
             <SkeletonButton size="lg" width="100%" />
             {afterButton}
           </span>
+          {afterForm}
           <SkeletonText widths={[58]} />
+          {/* The "Powered by KNOQRA" line AuthLayout always draws under the footer. */}
+          <SkeletonText widths={['112px']} lineHeight={18} />
         </span>
       </SkeletonPanel>
     </main>

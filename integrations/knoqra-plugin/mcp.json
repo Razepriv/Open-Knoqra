@@ -1,0 +1,22 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "knoqra": {
+      "type": "streamable-http",
+      "url": "https://app.knoqra.app/api/mcp",
+      "extensions": {
+        "com.openai": {
+          "auth": {
+            "type": "oauth",
+            "authorizationUrl": "https://app.knoqra.app/api/auth/oauth2/authorize",
+            "tokenUrl": "https://app.knoqra.app/api/auth/oauth2/token",
+            "registrationUrl": "https://app.knoqra.app/api/auth/oauth2/register",
+            "client": {
+              "mode": "dcr"
+            }
+          }
+        }
+      }
+    }
+  }
+}

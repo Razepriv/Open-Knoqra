@@ -79,7 +79,7 @@ export default defineConfig({
         test: {
           name: 'api',
           include: ['test/**/*.test.ts'],
-          exclude: ['test/health-unreachable.test.ts'],
+          exclude: ['test/health-unreachable.test.ts', 'test/health-cors.test.ts'],
           globalSetup: ['test/global-setup.ts'],
           // All files share one Postgres database.
           fileParallelism: false,
@@ -94,7 +94,7 @@ export default defineConfig({
         plugins: [workers(UNREACHABLE_DATABASE_URL)],
         test: {
           name: 'api-db-unreachable',
-          include: ['test/health-unreachable.test.ts'],
+          include: ['test/health-unreachable.test.ts', 'test/health-cors.test.ts'],
           sequence: { groupOrder: 2 },
         },
       },

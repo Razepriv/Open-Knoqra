@@ -282,6 +282,31 @@ describe('Numbers when the edition provides numbers', () => {
     expect(screen.getByRole('region', { name: 'Get a KNOQRA number' })).toBeTruthy();
   });
 
+  it('words the checks without a provider account for a workspace without its own', () => {
+    editions.list = [cloud];
+    renderPage();
+    const tenDlc = checkRow('US texting registration') as HTMLElement;
+    expect(tenDlc.textContent).toContain('Texts to Canada and other countries send.');
+    expect(tenDlc.textContent).not.toMatch(/provider/i);
+    // No link to Enable SMS in the Inbox: that link led nowhere useful.
+    expect(within(tenDlc).queryByRole('link')).toBeNull();
+    const whatsapp = checkRow('WhatsApp approval') as HTMLElement;
+    expect(
+      within(whatsapp)
+        .getByRole('link', { name: 'Enable WhatsApp in the Inbox' })
+        .getAttribute('href'),
+    ).toBe('/inbox');
+    expect(hrefs().filter((href) => href.includes('facebook.com'))).toEqual([]);
+    expect(document.body.textContent).not.toMatch(/connect (a|your)( phone)? provider/i);
+    cleanup();
+    // A workspace with its own provider account keeps the server's words and links.
+    renderPage(['connect'], OWN_PROVIDER);
+    expect(checkRow('US texting registration')?.textContent).toContain(
+      'Texts to US phones need US registration',
+    );
+    expect(hrefs().some((href) => href.includes('facebook.com'))).toBe(true);
+  });
+
   it('shows a member the panel too, without the empty list link', () => {
     editions.list = [cloud];
     data.role = 'member';

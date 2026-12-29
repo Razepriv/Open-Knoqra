@@ -2,6 +2,7 @@ import { gradients } from '@knoqra/tokens';
 import { describe, expect, it } from 'vitest';
 import { ApiError, NetworkError } from './api';
 import {
+  callerLabel,
   contactErrorMessage,
   formatPhone,
   gradientFor,
@@ -96,6 +97,14 @@ describe('formatPhone', () => {
 
   it('leaves other numbers as stored', () => {
     expect(formatPhone('+442071838750')).toBe('+442071838750');
+  });
+});
+
+describe('callerLabel', () => {
+  it('formats a number, and names a caller with none', () => {
+    expect(callerLabel('+12025550123')).toBe('+1 202 555 0123');
+    expect(callerLabel('')).toBe('No caller ID');
+    expect(callerLabel('  ')).toBe('No caller ID');
   });
 });
 

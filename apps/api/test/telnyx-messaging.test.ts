@@ -1,11 +1,13 @@
 import { createExecutionContext, waitOnExecutionContext } from 'cloudflare:test';
 import { env } from 'cloudflare:workers';
 import {
+  auditEvent,
   channelConnection,
   channelRoute,
   contact,
   contactPermissionEvent,
   conversation,
+  ledgerEntry,
   message,
   messageStatusEvent,
   providerCredential,
@@ -13,11 +15,13 @@ import {
   withTenant,
 } from '@knoqra/db';
 import { and, eq, inArray } from 'drizzle-orm';
-import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import type { Env } from '../src/env';
 import { logger } from '../src/lib/logger';
 import { composerFor } from '../src/messaging/composer';
+import { messageReserveKey } from '../src/messaging/cost';
+import { answersHelp, HELP_REPLY, sendHelpReply } from '../src/messaging/help-reply';
 import { sendMessage } from '../src/messaging/send';
 import { ensureConversation, insertMessage } from '../src/messaging/store';
 import { handleProviderEvents } from '../src/queue/consumer';
@@ -597,6 +601,285 @@ describe('signed Telnyx message webhooks', () => {
       tx.select().from(message).where(eq(message.providerMessageId, messageId)),
     );
     expect(row).toMatchObject({ direction: 'inbound', body: 'Through the front door' });
+  });
+});
+
+describe('HELP and INFO by SMS', () => {
+  let org: Org;
+  let sms: string;
+  let whatsapp: string;
+  /** Texts handed to Telnyx's send endpoint. */
+  let sent: { from: string; to: string; text: string }[];
+
+  /** Lists a number as one of KNOQRA's own, which answer HELP (SMS_HELP_REPLY_FROM). */
+  const listHelpNumber = (number: string) => {
+    liveEnv.SMS_HELP_REPLY_FROM = [liveEnv.SMS_HELP_REPLY_FROM, number].filter(Boolean).join(', ');
+  };
+
+  beforeAll(async () => {
+    org = await newOrg('tx-help');
+    await saveTelnyxCredential(org.orgId, null);
+    sms = await telnyxSender(org, 'sms');
+    whatsapp = await telnyxSender(org, 'whatsapp');
+    listHelpNumber(sms);
+    listHelpNumber(whatsapp);
+  });
+  afterAll(() => {
+    delete liveEnv.SMS_HELP_REPLY_FROM;
+  });
+
+  beforeEach(() => {
+    sent = [];
+    const realFetch = globalThis.fetch;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url === 'https://api.telnyx.com/v2/messages') {
+        sent.push(JSON.parse(String(init?.body)) as { from: string; to: string; text: string });
+        return Response.json(accepted(crypto.randomUUID()));
+      }
+      return realFetch(input, init);
+    });
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  const inbound = (to: string, from: string, text: string, type: 'SMS' | 'WHATSAPP' = 'SMS') =>
+    deliverTelnyx(
+      telnyxBody({
+        eventType: 'message.received',
+        messageId: crypto.randomUUID(),
+        type,
+        from,
+        to,
+        text,
+      }),
+    );
+
+  const contactOf = async (o: Org, phone: string) => {
+    const [c] = await tenant(o, (tx) =>
+      tx.select().from(contact).where(eq(contact.phoneE164, phone)),
+    );
+    if (!c) throw new Error('contact missing');
+    return c;
+  };
+  const outboundTo = async (o: Org, phone: string) => {
+    const c = await contactOf(o, phone);
+    return tenant(o, async (tx) => {
+      const [conv] = await tx
+        .select()
+        .from(conversation)
+        .where(and(eq(conversation.contactId, c.id), eq(conversation.channel, 'sms')));
+      if (!conv) return [];
+      return tx
+        .select()
+        .from(message)
+        .where(and(eq(message.conversationId, conv.id), eq(message.direction, 'outbound')));
+    });
+  };
+  const permissionsOf = async (o: Org, phone: string) => {
+    const c = await contactOf(o, phone);
+    return tenant(o, (tx) =>
+      tx.select().from(contactPermissionEvent).where(eq(contactPermissionEvent.contactId, c.id)),
+    );
+  };
+
+  it('is one plain SMS segment with the brand, the rates line, STOP and a contact', () => {
+    expect(HELP_REPLY.length).toBeLessThanOrEqual(160);
+    // GSM-7 basic characters only, so it never turns into a longer UCS-2 text.
+    expect(HELP_REPLY).toMatch(/^[A-Za-z0-9 .,:;!?'"&@/()+=%#*_-]+$/);
+    expect(HELP_REPLY).toMatch(/^KNOQRA: /);
+    expect(HELP_REPLY).toContain('Msg & data rates may apply.');
+    expect(HELP_REPLY).toContain('Reply STOP to opt out.');
+    expect(HELP_REPLY).toContain('https://knoqra.app/contact/');
+    expect(HELP_REPLY).not.toMatch(/[\u2013\u2014]/);
+  });
+
+  for (const text of ['HELP', 'help', '  Help  ', 'hElP', 'INFO', ' info ']) {
+    it(`answers ${JSON.stringify(text)} once, charged like any text, with no consent change`, async () => {
+      const from = nextPhone(org);
+      await inbound(sms, from, text);
+      expect(sent).toEqual([expect.objectContaining({ from: sms, to: from, text: HELP_REPLY })]);
+      const [reply, ...more] = await outboundTo(org, from);
+      expect(more).toEqual([]);
+      expect(reply).toMatchObject({
+        body: HELP_REPLY,
+        authorUserId: null,
+        channel: 'sms',
+        clientMessageId: expect.stringMatching(/^help-reply:/),
+      });
+      expect(reply?.status).not.toBe('failed');
+      // Held on the wallet like a person's text, by no one.
+      const [hold] = await tenant(org, (tx) =>
+        tx
+          .select()
+          .from(ledgerEntry)
+          .where(eq(ledgerEntry.idempotencyKey, messageReserveKey(reply?.id as string))),
+      );
+      expect(hold).toMatchObject({ kind: 'reserve', actorUserId: null });
+      // HELP records no consent either way.
+      expect(await permissionsOf(org, from)).toEqual([]);
+    });
+  }
+
+  it('answers a repeat within ten minutes, or a text with more words, with nothing', async () => {
+    const from = nextPhone(org);
+    await inbound(sms, from, 'HELP');
+    await inbound(sms, from, 'info');
+    await inbound(sms, from, 'help me please');
+    expect(sent).toHaveLength(1);
+    expect(await outboundTo(org, from)).toHaveLength(1);
+  });
+
+  it("answers only on the numbers listed as KNOQRA's own", () => {
+    expect(answersHelp({}, sms)).toBe(false);
+    expect(answersHelp({ SMS_HELP_REPLY_FROM: '' }, sms)).toBe(false);
+    expect(answersHelp({ SMS_HELP_REPLY_FROM: `+15550000000, ${sms} ` }, sms)).toBe(true);
+    expect(answersHelp({ SMS_HELP_REPLY_FROM: '+15550000000' }, sms)).toBe(false);
+  });
+
+  it("never answers on a customer workspace's number: nothing sent, nothing charged", async () => {
+    const customer = await newOrg('tx-help-customer');
+    await saveTelnyxCredential(customer.orgId, null);
+    const number = await telnyxSender(customer, 'sms');
+    const from = nextPhone(customer);
+    await inbound(number, from, 'HELP');
+    expect(sent).toEqual([]);
+    expect(await outboundTo(customer, from)).toEqual([]);
+    expect(
+      await tenant(customer, (tx) =>
+        tx.select().from(ledgerEntry).where(eq(ledgerEntry.kind, 'reserve')),
+      ),
+    ).toEqual([]);
+    const [kept] = await tenant(customer, (tx) =>
+      tx.select().from(message).where(eq(message.direction, 'inbound')),
+    );
+    expect(kept).toMatchObject({ body: 'HELP', status: 'received' });
+  });
+
+  /** A contact who texted once, its conversation and that text's id, with no reply yet. */
+  const firstText = async () => {
+    const from = nextPhone(org);
+    await inbound(sms, from, 'Hello');
+    const c = await contactOf(org, from);
+    const [row] = await tenant(org, (tx) =>
+      tx
+        .select({ id: message.id, conversationId: message.conversationId })
+        .from(message)
+        .innerJoin(conversation, eq(conversation.id, message.conversationId))
+        .where(and(eq(conversation.contactId, c.id), eq(message.direction, 'inbound'))),
+    );
+    if (!row) throw new Error('inbound text missing');
+    return { from, conversationId: row.conversationId, inboundMessageId: row.id };
+  };
+
+  it('answers a redelivered HELP once, also after the ten minutes', async () => {
+    const { from, conversationId, inboundMessageId } = await firstText();
+    const help = { conversationId, inboundMessageId };
+    await withAppDb((db) => sendHelpReply(db, liveEnv, org.orgId, help));
+    const later = new Date(Date.now() + 11 * 60_000);
+    await withAppDb((db) => sendHelpReply(db, liveEnv, org.orgId, help, undefined, later));
+    expect(sent).toHaveLength(1);
+    expect(await outboundTo(org, from)).toHaveLength(1);
+  });
+
+  it('answers two HELPs at once with one text', async () => {
+    const { from, conversationId, inboundMessageId } = await firstText();
+    await withAppDb((db) =>
+      Promise.all([
+        sendHelpReply(db, liveEnv, org.orgId, { conversationId, inboundMessageId }),
+        sendHelpReply(db, liveEnv, org.orgId, {
+          conversationId,
+          inboundMessageId: `${inboundMessageId}-again`,
+        }),
+      ]),
+    );
+    expect(sent).toHaveLength(1);
+    expect(await outboundTo(org, from)).toHaveLength(1);
+  });
+
+  it('never answers on WhatsApp', async () => {
+    const from = nextPhone(org);
+    await inbound(whatsapp, from, 'HELP', 'WHATSAPP');
+    expect(sent).toEqual([]);
+  });
+
+  it('never answers a contact on do not contact, opted out by STOP, and keeps them so', async () => {
+    const dnc = nextPhone(org);
+    await inbound(sms, dnc, 'Hello');
+    const c = await contactOf(org, dnc);
+    const marked = await api(`/api/v1/contacts/${c.id}/do-not-contact`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', cookie: org.cookie },
+      body: JSON.stringify({}),
+    });
+    expect(marked.status).toBe(200);
+    const before = await permissionsOf(org, dnc);
+    await inbound(sms, dnc, 'HELP');
+    expect(sent).toEqual([]);
+    expect(await outboundTo(org, dnc)).toEqual([]);
+    expect(await permissionsOf(org, dnc)).toEqual(before);
+    expect(before.map((e) => e.status)).toContain('do_not_contact');
+
+    const stopped = nextPhone(org);
+    await inbound(sms, stopped, 'STOP');
+    await inbound(sms, stopped, 'HELP');
+    expect(sent).toEqual([]);
+    expect((await permissionsOf(org, stopped)).map((e) => e.status)).toEqual(['opted_out']);
+  });
+
+  it('never answers a contact whose consent was withdrawn', async () => {
+    const withdrawn = nextPhone(org);
+    await inbound(sms, withdrawn, 'Hello');
+    const c = await contactOf(org, withdrawn);
+    const revoked = await put(`/api/v1/contacts/${c.id}/permissions/sms`, org.cookie, {
+      status: 'revoked',
+      evidence: 'Asked us to stop by phone',
+    });
+    expect(revoked.status).toBe(200);
+    await inbound(sms, withdrawn, 'HELP');
+    expect(sent).toEqual([]);
+    expect(await outboundTo(org, withdrawn)).toEqual([]);
+    expect((await permissionsOf(org, withdrawn)).map((e) => e.status)).toEqual(['revoked']);
+  });
+
+  it('fails quietly while US texting is not registered: nothing sent, nothing charged', async () => {
+    const blocked = await newOrg('tx-help-us');
+    await saveTelnyxCredential(blocked.orgId, null);
+    const number = await telnyxSender(blocked, 'sms');
+    listHelpNumber(number);
+    await tenant(blocked, (tx) =>
+      tx
+        .update(channelConnection)
+        .set({ registrationStatus: 'pending' })
+        .where(eq(channelConnection.channel, 'sms')),
+    );
+    const from = nextPhone(blocked);
+    // deliverTelnyx checks the queue acked the HELP text.
+    await inbound(number, from, 'HELP');
+    expect(sent).toEqual([]);
+    expect(await outboundTo(blocked, from)).toEqual([]);
+    const refusals = await tenant(blocked, (tx) =>
+      tx
+        .select()
+        .from(auditEvent)
+        .where(and(eq(auditEvent.action, 'message.send'), eq(auditEvent.outcome, 'denied'))),
+    );
+    expect(refusals).toEqual([
+      expect.objectContaining({
+        actorUserId: null,
+        metadata: expect.objectContaining({ reason: 'registration_pending' }),
+      }),
+    ]);
+    // Refused before the wallet: nothing held.
+    expect(
+      await tenant(blocked, (tx) =>
+        tx.select().from(ledgerEntry).where(eq(ledgerEntry.kind, 'reserve')),
+      ),
+    ).toEqual([]);
+    // The text itself is kept.
+    const [kept] = await tenant(blocked, (tx) =>
+      tx.select().from(message).where(eq(message.direction, 'inbound')),
+    );
+    expect(kept).toMatchObject({ body: 'HELP', status: 'received' });
   });
 });
 

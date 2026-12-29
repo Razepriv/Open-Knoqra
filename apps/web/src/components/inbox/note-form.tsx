@@ -1,6 +1,7 @@
 import { Button } from '@knoqra/ui';
 import { Lock } from 'lucide-react';
 import { useState } from 'react';
+import { clearDraft, patchDraft, readDraft, useDraft } from '../../lib/drafts';
 import { useAddThreadNote } from '../../lib/inbox';
 import { submitOnModEnter } from './composer-reply';
 
@@ -9,7 +10,7 @@ const MAX_NOTE = 4000;
 /** An internal note on the thread. It is never sent to the contact. */
 export function NoteForm({ conversationId }: { conversationId: string }) {
   const add = useAddThreadNote(conversationId);
-  const [body, setBody] = useState('');
+  const { body } = useDraft(conversationId, 'note');
   const [failed, setFailed] = useState(false);
   const empty = body.trim() === '';
 
@@ -20,10 +21,14 @@ export function NoteForm({ conversationId }: { conversationId: string }) {
         event.preventDefault();
         if (empty || add.isPending) return;
         setFailed(false);
-        add.mutate(body, {
-          onSuccess: () => setBody(''),
-          onError: () => setFailed(true),
-        });
+        // The promise, not mutate's callbacks: those do not run once the thread was left, and the
+        // saved note would still be here as a draft. One edited meanwhile is left alone.
+        add.mutateAsync(body).then(
+          () => {
+            if (readDraft(conversationId, 'note').body === body) clearDraft(conversationId, 'note');
+          },
+          () => setFailed(true),
+        );
       }}
       className="flex flex-col gap-2 rounded-[22px] border-[1.5px] border-[color:var(--muted)] border-dashed bg-[color:var(--cell)] py-[10px] pr-3 pl-[14px] focus-within:outline-2 focus-within:outline-[color:var(--line)] focus-within:outline-offset-2"
     >
@@ -38,7 +43,7 @@ export function NoteForm({ conversationId }: { conversationId: string }) {
         maxLength={MAX_NOTE}
         placeholder="Add an internal note"
         value={body}
-        onChange={(event) => setBody(event.target.value)}
+        onChange={(event) => patchDraft(conversationId, 'note', { body: event.target.value })}
         onKeyDown={submitOnModEnter}
         className="min-h-[52px] resize-none bg-transparent text-[14px] text-[color:var(--text)] leading-[1.5] outline-none placeholder:text-[color:var(--muted)]"
       />

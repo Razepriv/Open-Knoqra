@@ -13,7 +13,16 @@ import {
 } from '@knoqra/db';
 import { and, eq } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
-import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
+import {
+  api,
+  get,
+  post,
+  signUp,
+  signUpTeammate,
+  uniqueEmail,
+  withAdminDb,
+  withAppDb,
+} from './helpers';
 
 type Envelope<T> = { data: T | null; error: { code: string; message: string } | null };
 type CallJson = {
@@ -116,6 +125,28 @@ const ledgerOf = (orgId: string) =>
 
 const reservesOf = async (orgId: string) =>
   (await ledgerOf(orgId)).filter((e) => e.kind === 'reserve');
+
+describe('a short code or sender ID contact', () => {
+  it('cannot be called: 422 invalid_phone, nothing reserved', async () => {
+    const u = await newUser('calls-sender-id');
+    const [ct] = await withAppDb((db) =>
+      withTenant(db, u.orgId, (tx) =>
+        tx
+          .insert(contact)
+          .values({ organizationId: u.orgId, displayName: '22395', phoneE164: '22395' })
+          .returning(),
+      ),
+    );
+    const contactId = ct?.id as string;
+    await setConsent(u, contactId, 'granted');
+    const r = await dial(u, { contactId });
+    expect(r.status).toBe(422);
+    const error = await errorOf(r);
+    expect(error?.code).toBe('invalid_phone');
+    expect(error?.message).toMatch(/short codes and sender IDs/i);
+    expect(await reservesOf(u.orgId)).toHaveLength(0);
+  });
+});
 
 describe('POST /api/v1/calls', () => {
   it('dials a granted contact: 201 with a dial body, a reserve and the lock', async () => {
@@ -448,8 +479,45 @@ describe('answer', () => {
     expect(body.dial).toMatchObject({ provider: 'fake', to: '+12025550100', from: '+12025550177' });
     expect(await lockHolder(u.userId)).toBe(id);
     expect(await reservesOf(u.orgId)).toHaveLength(1);
+  });
+
+  it('answers again for the same person while the call has not connected, holding nothing more', async () => {
+    const u = await newUser('calls-answer-again');
+    const id = await inboundRinging(u);
+    const first = await post(`/api/v1/calls/${id}/answer`, u.cookie, {});
+    expect(first.status).toBe(200);
+    const answered = await data<{ call: CallJson; dial: Dial }>(first);
+    // The Desk or the app tries again (its phone's answer failed): the same call and dial body.
     const again = await post(`/api/v1/calls/${id}/answer`, u.cookie, {});
-    expect(again.status).toBe(409);
+    expect(again.status).toBe(200);
+    expect(await data<{ call: CallJson; dial: Dial }>(again)).toEqual(answered);
+    expect(await lockHolder(u.userId)).toBe(id);
+    expect(await reservesOf(u.orgId)).toHaveLength(1);
+    const audits = await withAdminDb((db) =>
+      db.select().from(auditEvent).where(eq(auditEvent.organizationId, u.orgId)),
+    );
+    expect(audits.filter((a) => a.action === 'call.answer')).toHaveLength(1);
+
+    // Once connected, it is no longer answerable.
+    await withAdminDb((db) => db.update(call).set({ state: 'connected' }).where(eq(call.id, id)));
+    const connected = await post(`/api/v1/calls/${id}/answer`, u.cookie, {});
+    expect(connected.status).toBe(409);
+    expect((await errorOf(connected))?.code).toBe('invalid_state');
+  });
+
+  it('refuses a call a teammate already answered', async () => {
+    const u = await newUser('calls-answer-teammate');
+    const id = await inboundRinging(u);
+    await withAdminDb((db) =>
+      db
+        .update(call)
+        .set({ userId: `user_teammate_${crypto.randomUUID().slice(0, 8)}`, paidMinutes: 1 })
+        .where(eq(call.id, id)),
+    );
+    const r = await post(`/api/v1/calls/${id}/answer`, u.cookie, {});
+    expect(r.status).toBe(409);
+    expect((await errorOf(r))?.code).toBe('invalid_state');
+    expect(await lockHolder(u.userId)).toBeNull();
   });
 
   it('refuses to answer an outbound call', async () => {
@@ -486,6 +554,75 @@ describe('answer', () => {
     expect(await reservesOf(u.orgId)).toHaveLength(0);
     const [row] = await withAdminDb((db) => db.select().from(call).where(eq(call.id, id)));
     expect(row).toMatchObject({ state: 'ringing', reservationId: null });
+  });
+});
+
+describe('the ringing call any member can answer', () => {
+  async function ringing(
+    orgId: string,
+    userId: string,
+    over: Partial<typeof call.$inferInsert> = {},
+  ) {
+    const id = newId('cl');
+    await withAdminDb((db) =>
+      db.insert(call).values({
+        id,
+        organizationId: orgId,
+        userId,
+        direction: 'inbound',
+        state: 'ringing',
+        fromE164: '',
+        toE164: '+12025550100',
+        provider: 'fake',
+        clientState: crypto.randomUUID().replaceAll('-', ''),
+        ...over,
+      }),
+    );
+    return id;
+  }
+
+  it("finds the workspace's ringing call for a member it does not name, who may then answer it", async () => {
+    const owner = await newUser('calls-ringing-owner');
+    const mate = await signUpTeammate(owner.orgId);
+    const id = await ringing(owner.orgId, owner.userId);
+    // The record names the owner, so it is not the member's active call.
+    expect(await nullable<CallJson>(await get('/api/v1/calls/active', mate.cookie))).toBeNull();
+    const found = await data<CallJson[]>(await get('/api/v1/calls/ringing', mate.cookie));
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ id, direction: 'inbound', state: 'ringing', fromE164: '' });
+    const r = await post(`/api/v1/calls/${id}/answer`, mate.cookie, {});
+    expect(r.status).toBe(200);
+    // Answered by the member: the owner's line no longer finds it, the member's still does.
+    expect(await data<CallJson[]>(await get('/api/v1/calls/ringing', owner.cookie))).toEqual([]);
+    const mine = await data<CallJson[]>(await get('/api/v1/calls/ringing', mate.cookie));
+    expect(mine.map((x) => x.id)).toEqual([id]);
+  });
+
+  it('never gives an old, ended, outgoing or other workspace call', async () => {
+    const u = await newUser('calls-ringing-none');
+    const other = await newUser('calls-ringing-other');
+    await ringing(u.orgId, u.userId, { createdAt: new Date(Date.now() - 5 * 60_000) });
+    await ringing(u.orgId, u.userId, { state: 'canceled' });
+    await ringing(u.orgId, u.userId, { direction: 'outbound' });
+    await ringing(other.orgId, other.userId);
+    expect(await data<CallJson[]>(await get('/api/v1/calls/ringing', u.cookie))).toEqual([]);
+    const newest = await ringing(u.orgId, u.userId, { fromE164: '+12025550177' });
+    const found = await data<CallJson[]>(await get('/api/v1/calls/ringing', u.cookie));
+    expect(found.map((x) => x.id)).toEqual([newest]);
+  });
+
+  it('gives every call ringing at once, newest first, so a line can pick the one it rings for', async () => {
+    const u = await newUser('calls-ringing-two');
+    const first = await ringing(u.orgId, u.userId, {
+      fromE164: '+12025550161',
+      createdAt: new Date(Date.now() - 20_000),
+    });
+    const second = await ringing(u.orgId, u.userId, { fromE164: '+12025550162' });
+    const found = await data<CallJson[]>(await get('/api/v1/calls/ringing', u.cookie));
+    expect(found.map((x) => [x.id, x.fromE164])).toEqual([
+      [second, '+12025550162'],
+      [first, '+12025550161'],
+    ]);
   });
 });
 

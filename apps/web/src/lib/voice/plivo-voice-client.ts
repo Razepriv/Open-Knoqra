@@ -44,7 +44,16 @@ export interface PlivoVoiceClientOptions {
 export const CLIENT_STATE_HEADER = 'X-PH-ClientState';
 
 const DEFAULT_CONNECT_TIMEOUT_MS = 15_000;
-const SDK_OPTIONS = { debug: 'ERROR', permOnClick: true, enableTracking: false };
+const SDK_OPTIONS = {
+  debug: 'ERROR',
+  permOnClick: true,
+  enableTracking: false,
+  // Without it the SDK hangs up on beforeunload, before the browser asks whether to leave (see
+  // lib/call-in-progress), so Stay would keep the page but not the call. With it, the SDK only asks
+  // then, and hangs up on unload. Browsers may skip unload, so a page that really goes away hangs
+  // up on pagehide as well (onPageHide).
+  closeProtection: true,
+};
 const LOGIN_EVENTS = ['onLogin', 'onLoginFailed'] as const;
 const CALL_EVENTS = [
   'onIncomingCall',
@@ -90,6 +99,7 @@ export class PlivoVoiceClient implements VoiceClient {
       this.listen(client);
       await this.login(client, cred.token);
       this.client = client;
+      if (typeof window !== 'undefined') window.addEventListener('pagehide', this.onPageHide);
     } catch (error) {
       if (client) dispose(client);
       throw error instanceof VoiceError
@@ -147,7 +157,20 @@ export class PlivoVoiceClient implements VoiceClient {
     for (const digit of digits) this.client?.sendDtmf(digit);
   }
 
+  /**
+   * The page is going away (the user chose to leave, or it unloads with no prompt): hang up the
+   * live call, as the SDK's own unload handler does when the browser runs it. A call ringing in
+   * from outside is left to the SDK.
+   */
+  private readonly onPageHide = (): void => {
+    const client = this.client;
+    if (!client || this.currentId === null) return;
+    this.currentId = null;
+    client.hangup();
+  };
+
   disconnect(): void {
+    if (typeof window !== 'undefined') window.removeEventListener('pagehide', this.onPageHide);
     if (this.client) dispose(this.client);
     this.client = null;
     this.currentId = null;

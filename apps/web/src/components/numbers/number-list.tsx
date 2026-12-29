@@ -19,11 +19,12 @@ import { sectionHeading } from '../usage/usage-layout';
 import { NumberSearch } from './number-search';
 import { NUMBER_HEADERS as HEADERS } from './numbers-skeletons';
 
+/** The US registration column: the same words as everywhere else (lib/sms-status.ts). */
 const TEN_DLC: Record<PhoneNumber['tenDlcStatus'], string> = {
-  registered: 'Registered',
+  registered: 'Approved',
   pending: 'Pending',
-  none: 'Not registered',
-  failed: 'Failed',
+  none: 'Not started',
+  failed: 'Rejected',
   not_required: 'Not required',
 };
 const WHATSAPP: Record<PhoneNumber['whatsappStatus'], string> = {

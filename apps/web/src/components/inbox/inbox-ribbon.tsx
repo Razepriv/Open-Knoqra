@@ -12,7 +12,7 @@ import { permissionFor, usePermissions } from '../../lib/contact360-queries';
 import { gradientFor } from '../../lib/contacts';
 import type { ConversationDetail, RegistrationStatus } from '../../lib/inbox';
 import { senderSummary } from '../../lib/inbox-format';
-import { LiveSenderControl, REGISTRATION_LABEL } from './live-sender-control';
+import { LiveSenderControl, registrationLabel } from './live-sender-control';
 import { WindowCard } from './window-card';
 
 const mono =
@@ -68,7 +68,7 @@ export function InboxRibbon({ conversation, now }: InboxRibbonProps) {
             </span>
             <StatusDot
               status={REGISTRATION_TONE[sender.registrationStatus]}
-              label={REGISTRATION_LABEL[sender.registrationStatus]}
+              label={registrationLabel(channel, sender.registrationStatus)}
               className="shrink-0 text-[12px]"
             />
           </div>

@@ -6,23 +6,18 @@ import {
   MAX_ATTACHMENT_BYTES,
   parseWaveform,
 } from '@knoqra/core';
-import { conversation, type MessageAttachment, messageAttachment, withTenant } from '@knoqra/db';
+import { conversation, messageAttachment, withTenant } from '@knoqra/db';
 import { eq } from 'drizzle-orm';
 import { Hono } from 'hono';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
 import { logger } from '../lib/logger';
-import {
-  attachmentJson,
-  downloadInbound,
-  recordDownload,
-  storageKey,
-} from '../messaging/attachments';
+import { attachmentJson, storageKey } from '../messaging/attachments';
 import { auditMessagingAlone } from '../messaging/audit';
 import { DRAFT_TTL_HOURS, hasDraftRoom } from '../messaging/drafts';
 import { AttachmentSchema } from '../messaging/json';
+import { downloadAgain } from '../messaging/media-retry';
 import { MEDIA_PATH, verifyMediaUrl } from '../messaging/media-url';
-import { senderFor, telnyxMessagingClient } from '../messaging/senders';
 
 const CONVERSATION_ID_PATTERN = /^cv_[0-9a-f]{32}$/;
 const ATTACHMENT_ID_PATTERN = /^ma_[0-9a-f]{32}$/;
@@ -347,7 +342,7 @@ export function mediaFileRoutes(deps: MediaFileDeps = {}) {
     });
     if (!row) return notFound();
     if (row.status === 'pending' && row.direction === 'inbound') {
-      row = (await downloadNow(c.env, db, row, deps.fetch)) ?? row;
+      row = (await downloadAgain(c.env, db, row, deps.fetch)) ?? row;
     }
     if (row.status !== 'stored' || !row.storageKey) return notFound();
 
@@ -376,34 +371,6 @@ export function mediaFileRoutes(deps: MediaFileDeps = {}) {
     }
     headers['content-length'] = String(head.size);
     return new Response(object.body, { status: 200, headers });
-  });
-}
-
-/** Downloads an inbound file from the provider now, for a link opened before the consumer did it. */
-async function downloadNow(
-  env: AppEnv['Bindings'],
-  db: AppEnv['Variables']['db'],
-  row: MessageAttachment,
-  fetchImpl: typeof fetch | undefined,
-): Promise<MessageAttachment | undefined> {
-  // The business number the file was sent to: the workspace's WhatsApp sender.
-  const { client, businessNumber } = await withTenant(db, row.organizationId, async (tx) => {
-    const sender = await senderFor(tx, env, 'whatsapp');
-    return {
-      client: await telnyxMessagingClient(tx, env, fetchImpl),
-      businessNumber: sender?.address ?? '',
-    };
-  });
-  const outcome = await downloadInbound(env, row, businessNumber, client);
-  if (outcome.status === 'pending') return undefined;
-  return withTenant(db, row.organizationId, async (tx) => {
-    await recordDownload(tx, row, outcome);
-    const [updated] = await tx
-      .select()
-      .from(messageAttachment)
-      .where(eq(messageAttachment.id, row.id))
-      .limit(1);
-    return updated;
   });
 }
 

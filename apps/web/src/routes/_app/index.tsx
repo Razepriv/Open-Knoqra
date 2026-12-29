@@ -1,4 +1,4 @@
-import { type DayKey, dayKeyIn, startOfWeek, TODAY_WIDGETS, type TodayWidget } from '@knoqra/core';
+import { type DayKey, dayKeyIn, startOfWeek, type TodayWidget } from '@knoqra/core';
 import { Reveal } from '@knoqra/ui';
 import { createFileRoute } from '@tanstack/react-router';
 import { type ComponentType, useEffect, useRef, useState } from 'react';
@@ -30,9 +30,10 @@ import {
   restoreWidget,
   swapWidgets,
   type TodayPrefsChanges,
+  todayLayout,
+  useLatestTodayLayout,
   useTodayPrefs,
   useUpdateTodayPrefs,
-  visibleWidgets,
 } from '../../lib/today';
 import { dateLine, hourIn } from '../../lib/today-format';
 import { useNow } from '../../lib/use-now';
@@ -137,10 +138,17 @@ interface TodayWidgetsProps {
 
 function TodayWidgets({ editing, notify }: TodayWidgetsProps) {
   const prefs = useTodayPrefs();
-  const update = useUpdateTodayPrefs();
   const root = useRef<HTMLDivElement>(null);
   // Moving or hiding re-renders the widgets; focus follows once the new layout is on screen.
   const pendingFocus = useRef<{ target: FocusTarget; before: unknown } | null>(null);
+  // Every failed save says so, also one that fails while a later change is still being saved.
+  const update = useUpdateTodayPrefs({
+    onFailed: () => {
+      pendingFocus.current = null;
+      notify('We could not save your layout. Try again.');
+    },
+  });
+  const latest = useLatestTodayLayout();
 
   useEffect(() => {
     const pending = pendingFocus.current;
@@ -153,36 +161,40 @@ function TodayWidgets({ editing, notify }: TodayWidgetsProps) {
     return <WidgetsSkeleton label="Loading your widgets" />;
   }
   // Without saved preferences the default layout still works; changes just are not offered.
-  const order = prefs.data?.widgetOrder ?? [...TODAY_WIDGETS];
-  const hidden = prefs.data?.hiddenWidgets ?? [];
-  const visible = visibleWidgets(order, hidden);
-  const stillHidden = order.filter((widget) => hidden.includes(widget));
-  const fullOrder = [...visible, ...stillHidden];
+  const { visible, stillHidden } = todayLayout(prefs.data);
 
   function save(changes: TodayPrefsChanges, focusAfter?: FocusTarget) {
     pendingFocus.current = focusAfter ? { target: focusAfter, before: prefs.data } : null;
-    update.mutate(changes, {
-      onError: () => {
-        pendingFocus.current = null;
-        notify('We could not save your layout. Try again.');
-      },
-    });
+    update.mutate(changes);
   }
 
-  function hide(widget: TodayWidget, index: number) {
-    const neighbour = visible[index + 1] ?? visible[index - 1];
+  // Each change is built on the layout with every earlier change in it (the cache), not on the last
+  // render: a quick second press can come before the screen has caught up with the first.
+  function hide(widget: TodayWidget) {
+    const now = latest();
+    if (now.hidden.includes(widget)) return;
+    const index = now.visible.indexOf(widget);
+    const neighbour = now.visible[index + 1] ?? now.visible[index - 1];
     save(
-      { hiddenWidgets: [...hidden, widget] },
+      { hiddenWidgets: [...now.hidden, widget] },
       neighbour ? { widget: neighbour, controls: ['hide'] } : { tray: true },
     );
   }
 
   function restore(widget: TodayWidget) {
-    const others = stillHidden.length > 1;
+    const now = latest();
+    if (!now.hidden.includes(widget)) return;
+    const others = now.stillHidden.length > 1;
     save(
-      restoreWidget(order, hidden, widget),
+      restoreWidget(now.order, now.hidden, widget),
       others ? { tray: true } : { widget, controls: ['hide'] },
     );
+  }
+
+  /** Saves `widgetOrder` unless it is the order already saved (a move at an edge). */
+  function saveOrder(widgetOrder: TodayWidget[], focusAfter?: FocusTarget) {
+    if (widgetOrder.every((widget, i) => widget === latest().fullOrder[i])) return;
+    save({ widgetOrder }, focusAfter);
   }
 
   function controlsFor(widget: TodayWidget, index: number): WidgetControls {
@@ -191,12 +203,12 @@ function TodayWidgets({ editing, notify }: TodayWidgetsProps) {
       canMoveEarlier: index > 0,
       canMoveLater: index < visible.length - 1,
       onMove: (delta) =>
-        save(
-          { widgetOrder: moveWidget(fullOrder, widget, delta) },
-          { widget, controls: delta === -1 ? ['earlier', 'later'] : ['later', 'earlier'] },
-        ),
-      onHide: () => hide(widget, index),
-      onSwap: (dragged) => save({ widgetOrder: swapWidgets(fullOrder, dragged, widget) }),
+        saveOrder(moveWidget(latest().fullOrder, widget, delta), {
+          widget,
+          controls: delta === -1 ? ['earlier', 'later'] : ['later', 'earlier'],
+        }),
+      onHide: () => hide(widget),
+      onSwap: (dragged) => saveOrder(swapWidgets(latest().fullOrder, dragged, widget)),
     };
   }
 

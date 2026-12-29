@@ -163,6 +163,12 @@ describe('two-factor and reset copy', () => {
     );
   });
 
+  it('says the browser is already signed in when a code comes after the first one did it', () => {
+    expect(twoFactorErrorMessage({ code: 'TWO_FACTOR_ALREADY_ON', status: 403 })).toBe(
+      'You are already signed in. Reload the page to go on.',
+    );
+  });
+
   it('tells the user to sign in again when the challenge itself expired', () => {
     expect(twoFactorErrorMessage({ code: 'INVALID_TWO_FACTOR_COOKIE', status: 401 })).toBe(
       copy.twoFactorExpired,
@@ -176,6 +182,9 @@ describe('two-factor and reset copy', () => {
     expect(securityErrorMessage({ status: 429 })).toBe(copy.tooManyAttempts);
     expect(securityErrorMessage({ code: 'EMAIL_NOT_VERIFIED', status: 403 })).toBe(
       copy.confirmEmailFirst,
+    );
+    expect(securityErrorMessage({ code: 'TWO_FACTOR_SIGN_IN_REQUIRED', status: 403 })).toBe(
+      copy.twoFactorSignInFirst,
     );
     expect(securityErrorMessage({ status: 500 })).toBe(copy.securityFailed);
   });

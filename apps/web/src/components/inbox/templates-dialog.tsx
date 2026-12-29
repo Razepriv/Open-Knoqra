@@ -1,4 +1,5 @@
 import { Reveal, StatusDot } from '@knoqra/ui';
+import { Link } from '@tanstack/react-router';
 import { useState } from 'react';
 import { useMe } from '../../lib/api';
 import {
@@ -87,6 +88,19 @@ function TemplatesBody() {
           </div>
         )}
       </Reveal>
+      {manager ? (
+        <p className="text-[13px] text-[color:var(--muted)]">
+          Write new WhatsApp templates and send them to Meta in{' '}
+          <Link
+            to="/settings"
+            hash="whatsapp-templates"
+            className="underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2"
+          >
+            Settings, WhatsApp templates
+          </Link>
+          .
+        </p>
+      ) : null}
       <TemplateForm />
     </div>
   );
@@ -222,9 +236,13 @@ function TemplateRow({
       {reason ? (
         <p className="text-[12px] text-[color:var(--danger-text)]">{`Meta's reason: ${reason}`}</p>
       ) : null}
-      {template.needsFields ? (
+      {template.unsupportedFields ? (
         <p className="text-[12px] text-[color:var(--muted)]">
           This template has blanks KNOQRA can't fill in yet, so it can't be sent from here for now.
+        </p>
+      ) : template.sendFields.length > 0 ? (
+        <p className="text-[12px] text-[color:var(--muted)]">
+          This template has blanks. You fill them in when you send it.
         </p>
       ) : null}
       {failed ? (

@@ -1,18 +1,26 @@
 import { expo } from '@better-auth/expo';
+import { passkey } from '@better-auth/passkey';
 import type { Database } from '@knoqra/db';
 import * as schema from '@knoqra/db/schema';
 import { type BetterAuthPlugin, betterAuth, type GenericEndpointContext } from 'better-auth';
 import { drizzleAdapter } from 'better-auth/adapters/drizzle';
 import { APIError, createAuthMiddleware, getSessionFromCtx } from 'better-auth/api';
 import { organization, twoFactor } from 'better-auth/plugins';
+import { deleteTwoFactorOn } from '../account/second-factor';
 import {
   holdNewsletterOptIn,
   saveNewsletterChoice,
   saveTermsAcceptance,
 } from '../email/newsletter';
-import { confirmEmailEmail, passwordResetEmail } from '../email/templates';
+import {
+  confirmEmailEmail,
+  passwordResetEmail,
+  type TwoFactorChange,
+  twoFactorChangedEmail,
+} from '../email/templates';
 import { emailContext } from '../email/welcome';
 import type { Env } from '../env';
+import type { SignUpInvite } from '../extensions';
 import { type EmailSender, emailSenderFor, reachesInbox } from '../lib/email';
 import { logger } from '../lib/logger';
 import {
@@ -22,9 +30,12 @@ import {
   RETRY_AFTER_SECONDS,
   recipientAllowed,
   TWO_FACTOR_LOCK_SECONDS,
+  TWO_FACTOR_MAX_FAILED_CODES,
 } from '../lib/rate-limit';
 import { closeSessionSockets, closeUserSockets } from '../lib/realtime';
+import { canManage } from '../lib/roles';
 import { DisplayName } from '../lib/schemas';
+import { dropUnapprovedTokens, revokeAgentAccess } from './agent-access';
 import { AUTH_LOGGER } from './auth-logger';
 import {
   afterEmailConfirmed,
@@ -34,9 +45,34 @@ import {
   holdWelcomeEmail,
   isNewAccount,
 } from './email-confirmed';
+import { mcpOAuthPlugins } from './mcp-oauth';
+import {
+  BLOCKED_PASSKEY_PATHS,
+  needsTwoFactorSignIn,
+  passkeyGuard,
+  passkeyOptions,
+} from './passkeys';
 import { resetPageLink } from './reset-link';
 import { SESSION_EXPIRES_IN_SECONDS } from './session-lifetime';
-import { ensurePersonalWorkspace, initialOrganizationId, membershipOrgIds } from './workspace';
+import { recordSignUpAttribution, signUpAttribution } from './sign-up-attribution';
+import {
+  consumeStepUp,
+  forgetTrustedDevices,
+  rememberBackupSignIn,
+  rememberTotpCode,
+  STEP_UP_GATED_PATHS,
+  STEP_UP_HEADER,
+  TWO_FACTOR_CODE_REQUIRED,
+  twoFactorActive,
+  twoFactorStepUpOn,
+} from './step-up';
+import {
+  canReturnToLastWorkspace,
+  ensurePersonalWorkspace,
+  initialOrganizationId,
+  membershipOrgIds,
+  pointNewSessions,
+} from './workspace';
 
 /**
  * Organization-plugin endpoints that stay reachable: the Desk reads and switches the user's own
@@ -103,10 +139,20 @@ export const BLOCKED_ORGANIZATION_PATHS: readonly string[] = ORGANIZATION_PLUGIN
  */
 const BLOCKED_USER_PATHS = ['/update-user', '/delete-user', '/delete-user/callback'] as const;
 
+/**
+ * Two-factor paths that are blocked. `/two-factor/get-totp-uri` gave back the authenticator secret
+ * to a session and the password, which is all a session thief needs to make codes from then on.
+ * Nothing calls it: the Desk shows the secret once, from the answer that turns two-factor on, and
+ * no app build has two-factor settings.
+ */
+export const BLOCKED_TWO_FACTOR_PATHS = ['/two-factor/get-totp-uri'] as const;
+
 /** Enforced through Better Auth's `disabledPaths` (answers 404 for any HTTP method). */
 export const BLOCKED_AUTH_PATHS: readonly string[] = [
   ...BLOCKED_ORGANIZATION_PATHS,
   ...BLOCKED_USER_PATHS,
+  ...BLOCKED_PASSKEY_PATHS,
+  ...BLOCKED_TWO_FACTOR_PATHS,
 ];
 
 /**
@@ -143,13 +189,88 @@ function twoFactorSetupNeedsConfirmedEmail(
   return path === '/two-factor/enable' || user.twoFactorEnabled !== true;
 }
 
+/** Better Auth's read of the active workspace, with its members and open invitations. */
+const FULL_ORGANIZATION_PATH = '/organization/get-full-organization';
+
+interface FullOrganization {
+  members?: { userId?: unknown; role?: unknown }[];
+  invitations?: unknown[];
+}
+
 /**
- * When a session being created passed two-factor: now on a verify path, otherwise null. Null also
- * replaces the value Better Auth copies from the old session when it swaps one (turning two-factor
- * off, for example), so a session never carries another sign-in's second factor.
+ * The workspace as `get-full-organization` may show it to the signed-in user, or null to leave
+ * Better Auth's answer as it is. The team list (names, emails, roles) and the open invitations
+ * are for owners and admins, as on GET /api/v1/team/members: anyone else sees only their own
+ * member row.
+ */
+export function fullOrganizationFor(
+  returned: unknown,
+  userId: string | undefined,
+): (FullOrganization & Record<string, unknown>) | null {
+  if (!returned || typeof returned !== 'object' || returned instanceof Response) return null;
+  if (returned instanceof Error) return null;
+  const org = returned as FullOrganization & Record<string, unknown>;
+  if (!Array.isArray(org.members)) return null;
+  const own = org.members.filter((m) => m.userId === userId);
+  const role = own[0]?.role;
+  if (typeof role === 'string' && canManage(role)) return null;
+  return { ...org, members: own, invitations: [] };
+}
+
+/**
+ * Better Auth paths that replace a live second factor (fresh backup codes) or turn it off. With
+ * two-factor on, each needs a session whose sign-in passed it: the password and a session from
+ * before two-factor was turned on must never be a way to a two-factor sign-in (hooks.before;
+ * passkeys.ts holds adding a passkey to the same rule). While TWO_FACTOR_STEP_UP is on, each also
+ * needs a code typed for that change (auth/step-up.ts). Reading the secret back is blocked
+ * outright (BLOCKED_TWO_FACTOR_PATHS).
+ */
+export const TWO_FACTOR_SECRET_PATHS: readonly string[] = [
+  '/two-factor/generate-backup-codes',
+  '/two-factor/disable',
+];
+
+/** The code the Desk maps to "sign in again with your code" (apps/web/src/lib/auth-errors.ts). */
+export const TWO_FACTOR_SIGN_IN_REQUIRED = 'TWO_FACTOR_SIGN_IN_REQUIRED';
+
+/** A code check refused because two-factor is already on for the signed-in user. */
+export const TWO_FACTOR_ALREADY_ON = 'TWO_FACTOR_ALREADY_ON';
+
+/**
+ * True when a request on `path` would only check a code for a signed-in user whose two-factor is
+ * already on. With a session, the verify paths finish turning two-factor on; once it is on, they
+ * would only answer whether a code is right, which Better Auth neither counts toward the lock nor
+ * holds back while the codes are locked, so a session could guess codes for the checks that do
+ * count (account deletion and the two-factor step-up, `account/second-factor.ts`). Only requests
+ * over HTTP are refused: those checks call the same endpoints from the server. Refused only while
+ * one of them is on (`deleteTwoFactorOn`, `twoFactorStepUpOn`).
+ */
+export function codeCheckOnly(
+  path: string | undefined,
+  user: { twoFactorEnabled?: boolean | null } | null | undefined,
+): boolean {
+  if (!path || !TWO_FACTOR_VERIFY_PATHS.includes(path)) return false;
+  return user?.twoFactorEnabled === true;
+}
+
+/**
+ * Better Auth paths whose new session passed a second factor: a two-factor code or backup code, or
+ * a passkey, which always checks the person on the device (Face ID, a fingerprint or the device
+ * PIN) and is bound to this site (auth/passkeys.ts says why that counts, and how adding one is
+ * kept from being an easier way to such a session).
+ */
+const SECOND_FACTOR_SIGN_IN_PATHS: readonly string[] = [
+  ...TWO_FACTOR_VERIFY_PATHS,
+  '/passkey/verify-authentication',
+];
+
+/**
+ * When a session being created passed two-factor: now on a second-factor path, otherwise null.
+ * Null also replaces the value Better Auth copies from the old session when it swaps one (turning
+ * two-factor off, for example), so a session never carries another sign-in's second factor.
  */
 export function twoFactorVerifiedAtFor(path: string | undefined, now = new Date()): Date | null {
-  return path !== undefined && TWO_FACTOR_VERIFY_PATHS.includes(path) ? now : null;
+  return path !== undefined && SECOND_FACTOR_SIGN_IN_PATHS.includes(path) ? now : null;
 }
 
 /**
@@ -222,6 +343,46 @@ async function limitRecipient(env: Env, path: string, body: unknown): Promise<vo
 
 /** Shared with the drift test so production routes stay covered by BLOCKED_ORGANIZATION_PATHS. */
 export const ORGANIZATION_OPTIONS = { allowUserToCreateOrganization: false } as const;
+
+/** An invitation token's shape; the extension that owns invitations decides whether it is live. */
+const INVITE_TOKEN_SHAPE = /^[A-Za-z0-9_-]{16,128}$/;
+
+/**
+ * The `inviteToken` a `/sign-up/email` request carries (an extra body field Better Auth ignores,
+ * like `acceptTerms`), or null for any other request.
+ */
+export function signUpInviteToken(
+  ctx: { path?: string; body?: unknown } | null | undefined,
+): string | null {
+  if (ctx?.path !== '/sign-up/email') return null;
+  const token = (ctx.body as { inviteToken?: unknown } | null | undefined)?.inviteToken;
+  return typeof token === 'string' && INVITE_TOKEN_SHAPE.test(token) ? token : null;
+}
+
+/**
+ * Asks each extension to accept a sign-up's invitation; the first workspace joined wins. Null when
+ * none did. An extension error is logged and read as null, so the sign-up still ends with a
+ * personal workspace.
+ */
+export async function joinByInvite(
+  env: Pick<Env, 'EXTENSIONS'>,
+  db: Database,
+  signUp: SignUpInvite,
+): Promise<string | null> {
+  for (const extension of env.EXTENSIONS ?? []) {
+    if (!extension.acceptSignUpInvite) continue;
+    try {
+      const orgId = await extension.acceptSignUpInvite(db, signUp);
+      if (orgId) return orgId;
+    } catch (error) {
+      logger.error('auth.invite_sign_up_failed', {
+        userId: signUp.userId,
+        error: error instanceof Error ? error.message : 'unknown',
+      });
+    }
+  }
+  return null;
+}
 
 /** Custom URL scheme registered by the KNOQRA mobile app (its sign-in origin). */
 const MOBILE_APP_ORIGINS = ['knoqra://', 'knoqra://*'] as const;
@@ -395,6 +556,60 @@ async function endSessionSockets(
   await closeSessionSockets(env, orgIds, ended.id, expiresAt);
 }
 
+/**
+ * The core plugins, then every extension's (`authPlugins` in extensions.ts), in extension order.
+ * The extensions' endpoints are reached over HTTP only, so the result keeps the core plugins' type
+ * and `Auth` stays the same in every edition.
+ */
+function withExtensionPlugins<const T extends BetterAuthPlugin[]>(
+  env: Env,
+  db: Database,
+  core: T,
+): T {
+  const extra = (env.EXTENSIONS ?? []).flatMap((extension) => [
+    ...(extension.authPlugins?.(env, db) ?? []),
+  ]);
+  return (extra.length === 0 ? core : [...core, ...extra]) as T;
+}
+
+/** What the step-up gate let through, for the after hook (keyed by the request). */
+interface SteppedUp {
+  userId: string;
+  email: string;
+  change: TwoFactorChange;
+}
+
+/**
+ * Changes the gate let through, by request: the after hook reads them back to clean up and send
+ * the notice once Better Auth has made the change. A request object, never a user value, is the key.
+ */
+const steppedUp = new WeakMap<object, SteppedUp>();
+
+/** Better Auth's path that saves a passkey the device just made (auth/passkeys.ts). */
+const PASSKEY_REGISTER_PATH = '/passkey/verify-registration';
+
+/** True when Better Auth saved the passkey: it answers with the new passkey's row. */
+function passkeySaved(returned: unknown): boolean {
+  if (!returned || typeof returned !== 'object') return false;
+  if (returned instanceof Error || returned instanceof Response) return false;
+  return typeof (returned as { id?: unknown }).id === 'string';
+}
+
+/** True when Better Auth answered the endpoint with success (`{ status: true, ... }`). */
+function changeSucceeded(returned: unknown): boolean {
+  if (!returned || typeof returned !== 'object') return false;
+  if (returned instanceof Error || returned instanceof Response) return false;
+  return (returned as { status?: unknown }).status === true;
+}
+
+/** The user whose password `/change-password` just changed, or null when it refused. */
+function passwordChangedFor(returned: unknown): string | null {
+  if (!returned || typeof returned !== 'object') return null;
+  if (returned instanceof Error || returned instanceof Response) return null;
+  const id = (returned as { user?: { id?: unknown } }).user?.id;
+  return typeof id === 'string' ? id : null;
+}
+
 export interface AuthDeps {
   email?: EmailSender;
   /**
@@ -435,6 +650,15 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
         member: schema.member,
         invitation: schema.invitation,
         twoFactor: schema.twoFactor,
+        passkey: schema.passkey,
+        jwks: schema.jwks,
+        oauthClient: schema.oauthClient,
+        oauthResource: schema.oauthResource,
+        oauthClientResource: schema.oauthClientResource,
+        oauthRefreshToken: schema.oauthRefreshToken,
+        oauthAccessToken: schema.oauthAccessToken,
+        oauthConsent: schema.oauthConsent,
+        oauthClientAssertion: schema.oauthClientAssertion,
       },
     }),
     emailAndPassword: {
@@ -454,7 +678,10 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
       // With revokeSessionsOnPasswordReset this hands an account someone else created on the
       // address to its owner, who can then turn on two-factor. A newsletter opt-in still waiting
       // for the address is dropped, not passed on (confirmEmailByReset).
+      // An AI agent approved before the reset loses its access with the sessions: whoever had the
+      // old password could have approved one. A failure here is not swallowed.
       onPasswordReset: async ({ user }) => {
+        await revokeAgentAccess(db, user.id);
         if (user.emailVerified) return;
         try {
           await confirmEmailByReset(db, user.id);
@@ -489,20 +716,32 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
         await afterEmailConfirmed(env, db, email, user, background);
       },
     },
-    plugins: [
+    // An edition's own plugins come after these (withExtensionPlugins), so two-factor is set up
+    // before any of them runs.
+    plugins: withExtensionPlugins(env, db, [
       // M0: one personal workspace per user, created server-side by the hooks below (direct
       // Drizzle inserts, which this option does not gate). Users cannot create more.
       organization({ ...ORGANIZATION_OPTIONS }),
       // Ten wrong codes in a row lock the account's codes for TWO_FACTOR_LOCK_SECONDS. The same
-      // constant sets the wait in the 429 the API answers then (authLimitedShape).
+      // constant sets the wait in the 429 the API answers then (authLimitedShape). Account
+      // deletion counts its wrong codes to the same lock (account/second-factor.ts).
       twoFactor({
         issuer: 'KNOQRA',
-        accountLockout: { durationSeconds: TWO_FACTOR_LOCK_SECONDS },
+        accountLockout: {
+          durationSeconds: TWO_FACTOR_LOCK_SECONDS,
+          maxFailedAttempts: TWO_FACTOR_MAX_FAILED_CODES,
+        },
       }),
       trustedDeviceSignIns(),
+      // Passkeys (M9): sign in with Face ID, a fingerprint or the device PIN. Adding one needs the
+      // password again, and a two-factor sign-in when two-factor is on (auth/passkeys.ts).
+      passkey(passkeyOptions(env)),
+      passkeyGuard({ env, db }),
       // Mobile sign-in: lets the Expo client send its app origin. Adds no organization paths.
       expo(),
-    ],
+      // Sign in from an AI agent over MCP (auth/mcp-oauth.ts).
+      ...mcpOAuthPlugins(env),
+    ]),
     session: {
       // Better Auth's default lifetime, stated so the realtime object can rely on it.
       expiresIn: SESSION_EXPIRES_IN_SECONDS,
@@ -523,8 +762,21 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
           before: async (user) => ({
             data: { ...user, name: checkedDisplayName(user.name), image: null },
           }),
-          after: async (user) => {
+          after: async (user, ctx) => {
+            const inviteToken = signUpInviteToken(ctx);
+            const joined = inviteToken
+              ? await joinByInvite(env, db, { userId: user.id, email: user.email, inviteToken })
+              : null;
+            // Where the account came from (first touch), for growth reports; never fails sign-up.
+            const attribution = signUpAttribution(ctx);
+            if (joined) {
+              // Joined by invitation: no personal workspace and no welcome email about one.
+              await pointNewSessions(db, user.id, joined);
+              await recordSignUpAttribution(env, db, user.id, attribution);
+              return;
+            }
             await ensurePersonalWorkspace(db, user);
+            await recordSignUpAttribution(env, db, user.id, attribution);
             // The welcome waits for the address to be confirmed (afterEmailConfirmed).
             try {
               await holdWelcomeEmail(db, user.id, user.createdAt);
@@ -554,9 +806,46 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
           // Also repairs a user left without any membership: the next sign-in recreates the
           // personal workspace instead of failing every request with no_active_org.
           before: async (newSession, ctx) => {
-            const activeOrganizationId = await initialOrganizationId(db, newSession.userId);
             const twoFactorVerifiedAt = twoFactorVerifiedAtFor(ctx?.path);
+            // A sign-up with an invitation starts with no workspace: `user.create.after` runs
+            // later, joins the invited workspace or makes the personal one, and points this
+            // session at it.
+            if (signUpInviteToken(ctx)) {
+              return { data: { ...newSession, activeOrganizationId: null, twoFactorVerifiedAt } };
+            }
+            const activeOrganizationId = await initialOrganizationId(
+              db,
+              newSession.userId,
+              canReturnToLastWorkspace(
+                ctx?.headers ?? ctx?.request?.headers,
+                new URL(env.BETTER_AUTH_URL).origin,
+              ),
+            );
             return { data: { ...newSession, activeOrganizationId, twoFactorVerifiedAt } };
+          },
+          // Remembers what the two-factor step-up reads (auth/step-up.ts): the authenticator code
+          // this sign-in used, so it cannot be typed again at a step-up while it is still valid,
+          // and a sign-in with a backup code. Never fails the sign-in.
+          after: async (created, ctx) => {
+            if (
+              ctx?.path !== '/two-factor/verify-totp' &&
+              ctx?.path !== '/two-factor/verify-backup-code'
+            ) {
+              return;
+            }
+            try {
+              if (ctx.path === '/two-factor/verify-totp') {
+                const code = (ctx.body as { code?: unknown } | undefined)?.code;
+                if (typeof code === 'string') await rememberTotpCode(db, created.userId, code);
+              } else {
+                await rememberBackupSignIn(db, created.id, created.userId);
+              }
+            } catch (error) {
+              logger.error('auth.step_up_record_failed', {
+                userId: created.userId,
+                error: error instanceof Error ? error : 'unknown',
+              });
+            }
           },
         },
         // Every way Better Auth ends a session deletes its row through this hook: sign-out,
@@ -598,6 +887,62 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
             });
           }
         }
+        // Only while account deletion (ACCOUNT_DELETE_TWO_FACTOR) or the two-factor step-up
+        // (TWO_FACTOR_STEP_UP) checks codes: both off, there is no locked check to guess around.
+        // The sign-in code step has no session, so it never gets here with a user.
+        if (
+          ctx.request &&
+          TWO_FACTOR_VERIFY_PATHS.includes(ctx.path) &&
+          (deleteTwoFactorOn(env) || twoFactorStepUpOn(env))
+        ) {
+          const current = await getSessionFromCtx(ctx);
+          const signedInUser = current?.user as { twoFactorEnabled?: boolean | null } | undefined;
+          if (codeCheckOnly(ctx.path, signedInUser)) {
+            throw new APIError('FORBIDDEN', {
+              code: TWO_FACTOR_ALREADY_ON,
+              message: 'Two-factor sign-in is already on for this account',
+            });
+          }
+        }
+        if (TWO_FACTOR_SECRET_PATHS.includes(ctx.path)) {
+          const current = await getSessionFromCtx(ctx);
+          if (current && needsTwoFactorSignIn(current)) {
+            throw new APIError('FORBIDDEN', {
+              code: TWO_FACTOR_SIGN_IN_REQUIRED,
+              message: 'Sign out, then sign in again with your two-factor code to make this change',
+            });
+          }
+          // While TWO_FACTOR_STEP_UP is on: a door opened for this change, on this session, by
+          // the client that typed the code (auth/step-up.ts), used up here. Before Better Auth
+          // checks the password, so this answer says nothing about it. Signed out, Better Auth
+          // answers 401; two-factor off or still being set up, it is left alone.
+          const action = STEP_UP_GATED_PATHS[ctx.path];
+          if (current && action && twoFactorStepUpOn(env)) {
+            if (await twoFactorActive(db, current.user.id)) {
+              const opened = await consumeStepUp(db, {
+                action,
+                sessionId: current.session.id,
+                userId: current.user.id,
+                token: ctx.headers?.get(STEP_UP_HEADER) ?? null,
+              });
+              if (!opened) {
+                throw new APIError('FORBIDDEN', {
+                  code: TWO_FACTOR_CODE_REQUIRED,
+                  message:
+                    'Enter a code from your authenticator app, or a backup code, to make this change',
+                });
+              }
+              const key = ctx.request ?? ctx.headers;
+              if (key) {
+                steppedUp.set(key, {
+                  userId: current.user.id,
+                  email: current.user.email,
+                  change: action === 'disable' ? 'disabled' : 'backup_codes',
+                });
+              }
+            }
+          }
+        }
         if (ctx.path === '/sign-up/email') {
           const fields = ctx.body as { acceptTerms?: unknown } | undefined;
           if (fields?.acceptTerms !== true) {
@@ -614,6 +959,85 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
       // welcome email is sent yet: the opt-in is held back and both wait for the address to be
       // confirmed (afterEmailConfirmed).
       after: createAuthMiddleware(async (ctx) => {
+        // A change the step-up gate let through: once two-factor is off, no device stays trusted
+        // for when it is turned on again, and the account address hears of either change.
+        const stepped = steppedUp.get(ctx.request ?? ctx.headers ?? {});
+        if (stepped && STEP_UP_GATED_PATHS[ctx.path] && changeSucceeded(ctx.context.returned)) {
+          if (stepped.change === 'disabled') {
+            try {
+              await forgetTrustedDevices(db, stepped.userId);
+            } catch (error) {
+              logger.error('auth.trusted_devices_cleanup_failed', {
+                userId: stepped.userId,
+                error: error instanceof Error ? error : 'unknown',
+              });
+            }
+          }
+          const message = twoFactorChangedEmail(emailContext(env), {
+            email: stepped.email,
+            change: stepped.change,
+          });
+          background(
+            email.send({ to: stepped.email, ...message }).catch((error: unknown) => {
+              logger.error('auth.two_factor_notice_failed', {
+                userId: stepped.userId,
+                error: error instanceof Error ? error : 'unknown',
+              });
+            }),
+          );
+          return;
+        }
+        // A password change that signs the other sessions out ends AI agents' access too, as a
+        // password reset does (onPasswordReset).
+        if (ctx.path === '/change-password') {
+          const { revokeOtherSessions } = (ctx.body ?? {}) as { revokeOtherSessions?: unknown };
+          const changedFor = passwordChangedFor(ctx.context.returned);
+          if (revokeOtherSessions === true && changedFor) await revokeAgentAccess(db, changedFor);
+          return;
+        }
+        // An app removed in Settings › Connected apps: its tokens go with the approval.
+        if (ctx.path === '/oauth2/delete-consent') {
+          if (ctx.context.returned instanceof Error) return;
+          const current = await getSessionFromCtx(ctx);
+          if (current) await dropUnapprovedTokens(db, current.user.id);
+          return;
+        }
+        // A passkey added while TWO_FACTOR_STEP_UP is on, to an account with two-factor on: it went
+        // through the step-up (auth/passkeys.ts), and the account address hears of it, since a
+        // passkey signs in with two-factor credit. Never fails the request.
+        if (
+          ctx.path === PASSKEY_REGISTER_PATH &&
+          passkeySaved(ctx.context.returned) &&
+          twoFactorStepUpOn(env)
+        ) {
+          try {
+            const current = await getSessionFromCtx(ctx);
+            if (current && (await twoFactorActive(db, current.user.id))) {
+              const message = twoFactorChangedEmail(emailContext(env), {
+                email: current.user.email,
+                change: 'passkey_added',
+              });
+              background(
+                email.send({ to: current.user.email, ...message }).catch((error: unknown) => {
+                  logger.error('auth.passkey_notice_failed', {
+                    userId: current.user.id,
+                    error: error instanceof Error ? error : 'unknown',
+                  });
+                }),
+              );
+            }
+          } catch (error) {
+            logger.error('auth.passkey_notice_failed', {
+              error: error instanceof Error ? error : 'unknown',
+            });
+          }
+          return;
+        }
+        if (ctx.path === FULL_ORGANIZATION_PATH) {
+          const current = await getSessionFromCtx(ctx);
+          const trimmed = fullOrganizationFor(ctx.context.returned, current?.user.id);
+          return trimmed ? ctx.json(trimmed) : undefined;
+        }
         if (ctx.path !== '/sign-up/email') return;
         const created = ctx.context.newSession;
         if (!created) return;
@@ -650,7 +1074,8 @@ export function createAuth(env: Env, db: Database, deps: AuthDeps = {}) {
     // In-memory limiter: per isolate only. Off in dev and test so suites can sign up freely. Kept
     // as defence in depth: the durable limit is the RL_AUTH Rate Limiting binding (lib/rate-limit.ts).
     rateLimit: { enabled: deployed },
-    disabledPaths: [...BLOCKED_AUTH_PATHS],
+    // `/token` would mint a JWT for a browser session; only the OAuth token endpoint may (mcp-oauth.ts).
+    disabledPaths: [...BLOCKED_AUTH_PATHS, '/token'],
     advanced: {
       // Cloudflare overwrites cf-connecting-ip, so clients cannot spoof it; x-forwarded-for they
       // can, which would let them dodge the per-IP rate limits.

@@ -8,6 +8,7 @@ import { CheckboxField } from '../components/checkbox-field';
 import { Field } from '../components/field';
 import { FormAlert } from '../components/form-alert';
 import { AuthSkeleton } from '../components/skeletons/auth-skeleton';
+import { signUpAttribution } from '../lib/attribution';
 import { authClient, currentSession } from '../lib/auth';
 import {
   type AuthErrorLike,
@@ -18,12 +19,17 @@ import {
   signUpErrorField,
   signUpErrorMessage,
 } from '../lib/auth-errors';
+import { inviteFromSearch, signInSearch, signUpBody } from '../lib/sign-up';
+import { authLink, inlineTapTarget } from '../lib/ui-classes';
 
 export const Route = createFileRoute('/sign-up')({
+  staticData: { title: 'Create an account' },
   beforeLoad: async () => {
     // Unreachable falls through: the form still renders and a failed submit explains itself.
     if ((await currentSession()).status === 'authenticated') throw redirect({ to: '/' });
   },
+  validateSearch: (search: Record<string, unknown>): { invite?: string } =>
+    inviteFromSearch(search),
   pendingComponent: () => <AuthSkeleton route="sign-up" />,
   component: SignUp,
 });
@@ -55,6 +61,7 @@ function validate(
 
 function SignUp() {
   const navigate = useNavigate();
+  const { invite } = Route.useSearch();
   const queryClient = useQueryClient();
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
   const [formError, setFormError] = useState<string | null>(null);
@@ -80,8 +87,14 @@ function SignUp() {
     setPending(true);
     let error: AuthErrorLike | null;
     try {
-      // `newsletter` is not a user field: the API's sign-up hook reads it from the body (auth.ts).
-      const body = { name, email, password, newsletter, acceptTerms };
+      // `newsletter`, `inviteToken` and `attribution` are not user fields: the API's sign-up hook
+      // reads them.
+      // `attribution`: where the visitor came from (first touch), noted when the Desk opened.
+      const body = signUpBody(
+        { name, email, password, newsletter, acceptTerms },
+        invite,
+        signUpAttribution(),
+      );
       ({ error } = await authClient.signUp.email(body));
     } catch {
       error = { status: 0 }; // Network failure: show the generic retry copy.
@@ -107,15 +120,12 @@ function SignUp() {
     <AuthLayout
       headline="Your business number, on the web and on your phone."
       lede="Calls, texts and WhatsApp for your whole team, with every contact's history in one calm place."
-      eyebrow="Create your workspace"
+      eyebrow={invite ? 'Join your team' : 'Create your workspace'}
       title="Start with your name"
       footer={
         <>
           Already have an account?{' '}
-          <Link
-            to="/sign-in"
-            className="font-medium text-[color:var(--text)] underline underline-offset-4"
-          >
+          <Link to="/sign-in" search={signInSearch(invite)} className={authLink}>
             Sign in
           </Link>
         </>
@@ -155,11 +165,21 @@ function SignUp() {
           label={
             <>
               I agree to the{' '}
-              <a href={TERMS_URL} target="_blank" rel="noreferrer" className="underline">
+              <a
+                href={TERMS_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`underline ${inlineTapTarget}`}
+              >
                 Terms of Service
               </a>{' '}
               and{' '}
-              <a href={PRIVACY_URL} target="_blank" rel="noreferrer" className="underline">
+              <a
+                href={PRIVACY_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className={`underline ${inlineTapTarget}`}
+              >
                 Privacy Policy
               </a>
             </>

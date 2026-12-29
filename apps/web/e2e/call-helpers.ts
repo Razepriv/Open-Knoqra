@@ -56,6 +56,13 @@ export async function fakeCallEvent(
   expect(response.status()).toBe(202);
 }
 
+/** The state of the signed-in user's call in progress, or null when there is none. */
+export async function activeCallState(page: Page): Promise<string | null> {
+  const response = await page.request.get('/api/v1/calls/active');
+  expect(response.ok()).toBe(true);
+  return (await dataOf<{ state: string } | null>(response))?.state ?? null;
+}
+
 /** The id of the signed-in user's call in progress (fails when there is none). */
 export async function activeCallId(page: Page): Promise<string> {
   const response = await page.request.get('/api/v1/calls/active');

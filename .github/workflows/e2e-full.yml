@@ -1,7 +1,19 @@
 name: E2E (full)
 
 # The slow web suites CI's per-push run leaves out: the dead-control crawl and the axe scan, with
-# everything else. Nightly on main, and on demand from the Actions tab.
+# everything else. Nightly on main, and on demand from the Actions tab. Four jobs run side by side,
+# each with its own database and servers and one Playwright worker per core:
+#
+# - build: every spec but the crawl, on the production build (KNOQRA_E2E_BUILD), as CI's E2E runs.
+# - crawl-1 and crawl-2: the crawl on the build, in two halves. Playwright cuts shards by test
+#   count and keeps the crawl's tests together at the end, so with three plain shards one of them
+#   carried the whole crawl, 34 of the run's 48 minutes.
+# - dev: the console-guarded specs (completeness-smoke and the crawl's desktop pass) on Vite's dev
+#   server. The build runs production React, which logs none of React's development warnings and
+#   skips StrictMode's double effects; this job keeps them under the console guard.
+#
+# Playwright stops each run at 50 minutes (--global-timeout), before the job's 60-minute limit, so a
+# run that goes long still fails with its report uploaded instead of being cancelled without one.
 on:
   schedule:
     - cron: "17 3 * * *"
@@ -16,13 +28,31 @@ concurrency:
 
 jobs:
   e2e-full:
+    name: E2E (full) (${{ matrix.leg }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: build
+            build: "1"
+            args: '--grep-invert "crawl\.spec\.ts"'
+          - leg: crawl-1
+            build: "1"
+            args: crawl.spec.ts --shard=1/2
+          - leg: crawl-2
+            build: "1"
+            args: crawl.spec.ts --shard=2/2
+          - leg: dev
+            build: ""
+            args: 'completeness-smoke.spec.ts crawl.spec.ts --grep "completeness-smoke|crawl desktop"'
     env:
       MIGRATION_DATABASE_URL: postgres://knoqra:knoqra@localhost:54329/knoqra
       DATABASE_URL: postgres://knoqra_app:knoqra_app@localhost:54329/knoqra
       CI: "true"
       KNOQRA_FULL_E2E: "1"
+      KNOQRA_E2E_BUILD: ${{ matrix.build }}
     services:
       postgres:
         image: postgres:17
@@ -66,17 +96,21 @@ jobs:
             echo "DATABASE_URL=$DATABASE_URL"
           } > apps/api/.dev.vars
 
+      - name: Build web
+        if: matrix.build == '1'
+        run: pnpm --filter @knoqra/web build
+
       - name: Install Playwright browser
         run: pnpm --filter @knoqra/web exec playwright install --with-deps chromium
 
       - name: E2E (full)
-        run: pnpm --filter @knoqra/web e2e
+        run: pnpm --filter @knoqra/web e2e ${{ matrix.args }} --global-timeout=3000000
 
       - name: Upload Playwright report
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: playwright-report-full
+          name: playwright-report-full-${{ matrix.leg }}
           path: |
             apps/web/playwright-report
             apps/web/test-results

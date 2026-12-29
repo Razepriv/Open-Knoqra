@@ -1,6 +1,7 @@
 import type { components } from '@knoqra/api-client';
 import {
   keepPreviousData,
+  type QueryClient,
   useInfiniteQuery,
   useMutation,
   useQuery,
@@ -18,6 +19,8 @@ import {
   withOwnReaction,
 } from './inbox-cache';
 import { pollWhileOffline, useRealtimeStatus } from './realtime-status';
+import { keepRefusedSend } from './refused-sends';
+import { useDebouncedValue } from './use-debounced-value';
 
 export type Conversation = components['schemas']['Conversation'];
 export type ConversationDetail = components['schemas']['ConversationDetail'];
@@ -30,6 +33,7 @@ export type RegistrationStatus = components['schemas']['UpdateSandbox']['sms'];
 export type MessagingChannels = components['schemas']['MessagingChannels'];
 export type ChannelStatus = components['schemas']['ChannelStatus'];
 export type SmsRegistrationRequest = components['schemas']['SmsRegistrationRequest'];
+export type MessageSearchHit = components['schemas']['MessageSearchHit'];
 export type { Attachment } from './inbox-cache';
 
 export const conversationsRoot = ['conversations'] as const;
@@ -98,6 +102,36 @@ export function useThreadItems(id: string) {
   });
 }
 
+/** The fewest characters a search of message text takes (the API refuses fewer). */
+export const MIN_MESSAGE_SEARCH = 3;
+export const messageSearchKey = (q: string) => ['message-search', q] as const;
+
+/**
+ * Messages whose text holds the words, newest first, older ones included: the server searches every
+ * message of the workspace (never notes or hidden bodies). Off below `MIN_MESSAGE_SEARCH`
+ * characters. A busy (429) or slow (503) answer is not retried, so the search limit is not spent.
+ */
+export function useMessageSearch(q: string) {
+  return useInfiniteQuery({
+    queryKey: messageSearchKey(q),
+    enabled: q.length >= MIN_MESSAGE_SEARCH,
+    initialPageParam: undefined as string | undefined,
+    queryFn: async ({ pageParam, signal }) =>
+      throwIfFailed(
+        await api.GET('/api/v1/search/messages', {
+          params: { query: { q, limit: 20, ...(pageParam ? { cursor: pageParam } : {}) } },
+          signal,
+        }),
+        'Could not search your messages.',
+      ),
+    getNextPageParam: (page) => page.nextCursor ?? undefined,
+    staleTime: 30_000,
+    retry: false,
+    // Coming back to the tab would read every loaded page again and spend the limit.
+    refetchOnWindowFocus: false,
+  });
+}
+
 export function useSenders() {
   return useQuery({
     queryKey: sendersKey,
@@ -109,9 +143,10 @@ export function useSenders() {
   });
 }
 
-export function useTemplates(channel?: 'sms' | 'whatsapp') {
+export function useTemplates(channel?: 'sms' | 'whatsapp', { enabled = true } = {}) {
   return useQuery({
     queryKey: templatesKey(channel),
+    enabled,
     queryFn: async ({ signal }) =>
       throwIfFailed(
         await api.GET('/api/v1/messaging/templates', {
@@ -123,19 +158,38 @@ export function useTemplates(channel?: 'sms' | 'whatsapp') {
   });
 }
 
+/**
+ * Fetches a thread again after a write to it (a note, a message). While the thread's first page is
+ * still loading, an invalidation does not fetch again: TanStack Query joins the load already in
+ * flight when the query has no data yet. That load may have read the thread before the write,
+ * which would then never show (with realtime open nothing polls), so once it lands the thread is
+ * fetched once more.
+ */
+export async function refetchThreadAfterWrite(queryClient: QueryClient, id: string): Promise<void> {
+  const key = threadKey(id);
+  const state = queryClient.getQueryState(key);
+  const joinsFirstLoad = state?.data === undefined && state?.fetchStatus === 'fetching';
+  await queryClient.invalidateQueries({ queryKey: key });
+  if (joinsFirstLoad) await queryClient.invalidateQueries({ queryKey: key });
+}
+
 function useRefreshConversation(id: string) {
   const queryClient = useQueryClient();
   return () =>
     Promise.all([
       queryClient.invalidateQueries({ queryKey: conversationsRoot }),
       queryClient.invalidateQueries({ queryKey: conversationKey(id) }),
-      queryClient.invalidateQueries({ queryKey: threadKey(id) }),
+      refetchThreadAfterWrite(queryClient, id),
     ]);
 }
 
 export interface SendInput {
   body?: string;
   templateId?: string;
+  /** The values for the template's blanks, by `sendFields` key. */
+  templateFields?: Record<string, string>;
+  /** The price the preview showed for the template; the server refuses the send if it differs. */
+  expectedPriceMicros?: number;
   /** A draft file uploaded to this conversation (WhatsApp). */
   attachment?: Attachment;
   /** An inbound message to quote. */
@@ -159,6 +213,8 @@ export function sendErrorCopy(error: unknown): string {
   if (error.status === 422) return error.message;
   // Not enough credit, or past the spend cap: the server's copy says which.
   if (error.status === 402 && error.code === 'spend_blocked') return error.message;
+  // The price shown is not the price any more: the preview is read again and shows the new one.
+  if (error.status === 409 && error.code === 'price_changed') return error.message;
   if (error.code === 'rate_limited') return SEND_RATE_LIMITED_COPY;
   return SEND_FALLBACK_COPY;
 }
@@ -190,6 +246,12 @@ export function useSendMessage(id: string, channel: Conversation['channel']) {
             clientMessageId: input.clientMessageId,
             ...(input.body !== undefined && input.body !== '' ? { body: input.body } : {}),
             ...(input.templateId ? { templateId: input.templateId } : {}),
+            ...(input.templateId && input.templateFields
+              ? { templateFields: input.templateFields }
+              : {}),
+            ...(input.templateId && input.expectedPriceMicros !== undefined
+              ? { expectedPriceMicros: input.expectedPriceMicros }
+              : {}),
             ...(input.attachment ? { attachmentId: input.attachment.id } : {}),
             ...(input.replyTo ? { replyToMessageId: input.replyTo.id } : {}),
           },
@@ -198,7 +260,11 @@ export function useSendMessage(id: string, channel: Conversation['channel']) {
       ),
     onMutate: async (input) => {
       unsent.set(input.clientMessageId, input);
-      if (input.templateId) return;
+      // Sent before the thread's first page arrived: nothing to show the bubble in yet. That first
+      // load is left alone (cancelled, it would go back to pending and never be fetched again, so
+      // the thread stayed on "Loading messages"), and the thread is fetched again once sent.
+      const loaded = queryClient.getQueryData<ThreadData>(threadKey(id)) !== undefined;
+      if (input.templateId || !loaded) return { loaded };
       await queryClient.cancelQueries({ queryKey: threadKey(id) });
       const optimistic = optimisticMessage({
         conversationId: id,
@@ -220,25 +286,37 @@ export function useSendMessage(id: string, channel: Conversation['channel']) {
       queryClient.setQueryData<ThreadData>(threadKey(id), (data) =>
         upsertThreadMessage(data, optimistic),
       );
+      return { loaded };
     },
-    onSuccess: (message, input) => {
+    onSuccess: (message, input, context) => {
       unsent.delete(input.clientMessageId);
       queryClient.setQueryData<ThreadData>(threadKey(id), (data) =>
         upsertThreadMessage(data, message),
       );
+      // A first load that left before the message was stored would answer without it.
+      if (context?.loaded === false) void refetchThreadAfterWrite(queryClient, id);
       void queryClient.invalidateQueries({ queryKey: conversationsRoot });
     },
-    onError: (error, input) => {
+    onError: (error, input, context) => {
+      const priceChanged =
+        error instanceof ApiError && error.status === 409 && error.code === 'price_changed';
+      // Show the new price before the next try.
+      if (priceChanged) void queryClient.invalidateQueries({ queryKey: ['template-preview'] });
       const refused =
-        error instanceof ApiError &&
-        (error.status === 422 || error.status === 402 || error.status === 404);
+        priceChanged ||
+        (error instanceof ApiError &&
+          (error.status === 422 || error.status === 402 || error.status === 404));
       queryClient.setQueryData<ThreadData>(threadKey(id), (data) =>
-        // A refusal (paused, blocked, out of credit) is told in the composer, not left as a bubble.
+        // A refusal (paused, blocked, out of credit) is told in the composer, not left as a bubble,
+        // and the composer gets the message back.
         refused
           ? removeOptimistic(data, input.clientMessageId)
           : failOptimistic(data, input.clientMessageId, sendErrorCopy(error)),
       );
-      if (refused) unsent.delete(input.clientMessageId);
+      const noBubble = refused || context?.loaded === false;
+      if (noBubble) unsent.delete(input.clientMessageId);
+      // A template keeps its own form open, so there is nothing to give back.
+      if (noBubble && !input.templateId) keepRefusedSend(id, { input, error });
     },
   });
 }
@@ -433,7 +511,10 @@ export function useOpenConversation() {
         await api.POST('/api/v1/conversations', { body: input }),
         'Could not open this conversation.',
       ),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: conversationsRoot }),
+    // Not returned: the caller opens the thread now, not once the whole list is read again.
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: conversationsRoot });
+    },
   });
 }
 
@@ -499,6 +580,43 @@ export function useSetLiveSender() {
   });
 }
 
+export type TemplatePreview = components['schemas']['TemplatePreview'];
+
+/** How long typing must pause before the preview asks the server again. */
+const PREVIEW_DEBOUNCE_MS = 400;
+
+/**
+ * The server's preview of a template message once every blank is filled in: the body, the
+ * header, footer and buttons (with the links they open) and the price, exactly as a send would
+ * make it. Nothing is sent or held. Off while `ready` is false.
+ */
+export function useTemplatePreview(
+  conversationId: string,
+  templateId: string | null,
+  values: Readonly<Record<string, string>>,
+  ready: boolean,
+) {
+  const settled = useDebouncedValue(JSON.stringify(values), PREVIEW_DEBOUNCE_MS);
+  return useQuery({
+    queryKey: ['template-preview', conversationId, templateId, settled],
+    enabled: templateId !== null && ready,
+    retry: false,
+    staleTime: 30_000,
+    queryFn: async ({ signal }) =>
+      throwIfFailed(
+        await api.POST('/api/v1/conversations/{id}/messages/preview', {
+          params: { path: { id: conversationId } },
+          body: {
+            templateId: templateId as string,
+            templateFields: JSON.parse(settled) as Record<string, string>,
+          },
+          signal,
+        }),
+        'Could not preview this message.',
+      ),
+  });
+}
+
 /** Owners and admins: reads Meta's statuses for the WhatsApp templates now. */
 export function useSyncTemplates() {
   const queryClient = useQueryClient();
@@ -520,6 +638,103 @@ export function useApproveTemplate() {
       throwIfFailed(
         await api.POST('/api/v1/messaging/templates/{id}/approve', { params: { path: { id } } }),
         'Could not mark this template approved.',
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messaging-templates'] }),
+  });
+}
+
+export type WhatsAppTemplateDraft = components['schemas']['WhatsAppTemplateDraft'];
+export type WhatsAppTemplateCheck = components['schemas']['WhatsAppTemplateCheck'];
+
+/** How long typing in the template builder must pause before it is checked again. */
+const CHECK_DEBOUNCE_MS = 400;
+
+/**
+ * Owners and admins: the server's check of a template being written, against Meta's rules (each
+ * problem with a plain reason) and the names it would clash with, plus the preview with the
+ * examples filled in. Nothing is submitted.
+ */
+export function useTemplateCheck(
+  draft: WhatsAppTemplateDraft,
+  templateId: string | null,
+  enabled: boolean,
+) {
+  const settled = useDebouncedValue(JSON.stringify(draft), CHECK_DEBOUNCE_MS);
+  return useQuery({
+    queryKey: ['template-check', templateId, settled],
+    enabled,
+    retry: false,
+    placeholderData: keepPreviousData,
+    queryFn: async ({ signal }) =>
+      throwIfFailed(
+        await api.POST('/api/v1/messaging/templates/whatsapp/check', {
+          body: {
+            draft: JSON.parse(settled) as WhatsAppTemplateDraft,
+            ...(templateId ? { templateId } : {}),
+          },
+          signal,
+        }),
+        'Could not check this template.',
+      ),
+  });
+}
+
+/** Owners and admins: submits a new WhatsApp template to Meta (approved at once in the sandbox). */
+export function useSubmitTemplate() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (draft: WhatsAppTemplateDraft) =>
+      throwIfFailed(
+        await api.POST('/api/v1/messaging/templates/whatsapp', { body: draft }),
+        'Could not submit this template.',
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messaging-templates'] }),
+  });
+}
+
+/** Owners and admins: changes a WhatsApp template; Meta reviews it again. */
+export function useEditTemplate() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: { id: string; draft: WhatsAppTemplateDraft }) =>
+      throwIfFailed(
+        await api.PUT('/api/v1/messaging/templates/{id}/whatsapp', {
+          params: { path: { id: input.id } },
+          body: input.draft,
+        }),
+        'Could not change this template.',
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messaging-templates'] }),
+  });
+}
+
+/** Owners and admins: deletes a WhatsApp template at Meta and archives it here. */
+export function useDeleteTemplateAtMeta() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (id: string) =>
+      throwIfFailed(
+        await api.DELETE('/api/v1/messaging/templates/{id}/whatsapp', {
+          params: { path: { id } },
+        }),
+        'Could not delete this template from WhatsApp.',
+      ),
+    onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messaging-templates'] }),
+  });
+}
+
+export type WhatsAppStartersRequest = components['schemas']['WhatsAppStartersRequest'];
+export type WhatsAppStarterResult =
+  components['schemas']['WhatsAppStartersResult']['results'][number];
+
+/** Owners and admins: adds the starter templates they picked (sent to Meta, or saved in the sandbox). */
+export function useAddStarters() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: async (input: WhatsAppStartersRequest) =>
+      throwIfFailed(
+        await api.POST('/api/v1/messaging/templates/whatsapp/starters', { body: input }),
+        'Could not add the starter templates.',
       ),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ['messaging-templates'] }),
   });

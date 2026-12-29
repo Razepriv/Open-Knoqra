@@ -111,6 +111,14 @@ export function formatPhone(e164: string): string {
   return match ? `+1 ${match[1]} ${match[2]} ${match[3]}` : e164;
 }
 
+/** The words for a caller who showed no number (the server stores an empty caller id). */
+export const NO_CALLER_ID = 'No caller ID';
+
+/** A call's other party as a line of text: the number, or "No caller ID" when there is none. */
+export function callerLabel(number: string): string {
+  return number.trim() === '' ? NO_CALLER_ID : formatPhone(number);
+}
+
 /** The time of day in `timeZone`, or null when there is no zone or the runtime does not know it. */
 export function localTimeIn(
   timeZone: string | null | undefined,

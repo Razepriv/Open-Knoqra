@@ -7,6 +7,7 @@ export type UsageAuditAction =
   | 'numbers.search'
   | 'numbers.quote'
   | 'numbers.purchase'
+  | 'numbers.purchase_failed'
   | 'numbers.orders'
   | 'setup.update'
   | 'usage.balance.refresh'

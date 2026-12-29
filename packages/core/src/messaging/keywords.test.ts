@@ -15,13 +15,26 @@ describe('classifyKeyword', () => {
     ['Unstop', 'start'],
     ['START', 'start'],
     ['  ?start;: ', 'start'],
+    ['HELP', 'help'],
+    ['help', 'help'],
+    ['  Help  ', 'help'],
+    ['hElP?', 'help'],
+    ['info', 'help'],
+    [' INFO. ', 'help'],
   ])('%j -> %s', (body, expected) => {
     expect(classifyKeyword(body)).toBe(expected);
   });
-  it.each(['please stop by later', 'stopp', '', '   ', '...', 'STOP STOP'])(
-    '%j -> null',
-    (body) => {
-      expect(classifyKeyword(body)).toBeNull();
-    },
-  );
+  it.each([
+    'please stop by later',
+    'stopp',
+    '',
+    '   ',
+    '...',
+    'STOP STOP',
+    'help me',
+    'HELP HELP',
+    'information',
+  ])('%j -> null', (body) => {
+    expect(classifyKeyword(body)).toBeNull();
+  });
 });

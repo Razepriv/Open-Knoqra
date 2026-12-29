@@ -1,10 +1,12 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
 import { contact, type Tx, type VoicemailRow, voicemail, withTenant } from '@knoqra/db';
 import { and, desc, eq, isNull } from 'drizzle-orm';
+import type { Env } from '../env';
 import { auditCallAlone, insertCallAudit } from '../lib/call-audit';
 import { CallContactSchema } from '../lib/call-json';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { voicemailAudioUrl } from '../lib/voicemail-audio';
 
 const VOICEMAIL_ID_PATTERN = /^vm_[0-9a-f]{32}$/;
 const LIST_LIMIT = 100;
@@ -17,6 +19,10 @@ const VoicemailSchema = z
     fromE164: z.string(),
     durationSeconds: z.number().int(),
     transcript: z.string().nullable(),
+    audioUrl: z.string().nullable().openapi({
+      description:
+        'A short-lived signed link that plays the message (relative to the API’s origin, no session needed, about 15 minutes; list again for a fresh one), or null when no audio was kept.',
+    }),
     listenedAt: z.iso.datetime().nullable(),
     createdAt: z.iso.datetime(),
   })
@@ -71,7 +77,12 @@ interface Joined {
   contactName: string | null;
 }
 
-function toJson({ row, contactId, contactName }: Joined): VoicemailJson {
+async function toJson(env: Env, { row, contactId, contactName }: Joined): Promise<VoicemailJson> {
+  const audioUrl = await voicemailAudioUrl(env, {
+    id: row.id,
+    orgId: row.organizationId,
+    recordingKey: row.recordingKey,
+  });
   return {
     id: row.id,
     callId: row.callId,
@@ -82,6 +93,7 @@ function toJson({ row, contactId, contactName }: Joined): VoicemailJson {
     fromE164: row.fromE164,
     durationSeconds: row.durationSeconds,
     transcript: row.transcript,
+    audioUrl,
     listenedAt: row.listenedAt?.toISOString() ?? null,
     createdAt: row.createdAt.toISOString(),
   };
@@ -107,7 +119,8 @@ export const voicemails = new OpenAPIHono<AppEnv>()
     const rows = await withTenant(db, tenant.orgId, (tx) =>
       selectVoicemails(tx).orderBy(desc(voicemail.createdAt), desc(voicemail.id)).limit(LIST_LIMIT),
     );
-    return ok(c, { items: rows.map(toJson) }, 200);
+    const items = await Promise.all(rows.map((row) => toJson(c.env, row)));
+    return ok(c, { items }, 200);
   })
   .openapi(listenedRoute, async (c) => {
     const { db, tenant } = c.var;
@@ -143,5 +156,5 @@ export const voicemails = new OpenAPIHono<AppEnv>()
       return joined;
     });
     if (!found) return notFound();
-    return ok(c, toJson(found), 200);
+    return ok(c, await toJson(c.env, found), 200);
   });

@@ -6,7 +6,10 @@ import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
 import { sentEmails } from '../src/lib/email';
 import {
+  disconnectUser,
+  MEMBERSHIP_ENDED_CODE,
   publish,
+  REALTIME_CHECKED_HEADER,
   REALTIME_SESSION_CREATED_HEADER,
   REALTIME_SESSION_EXPIRES_HEADER,
   REALTIME_SESSION_HEADER,
@@ -14,6 +17,7 @@ import {
   type RealtimeMessage,
   SESSION_ENDED_CLOSE,
 } from '../src/lib/realtime';
+import { isRealtimeOriginAllowed } from '../src/routes/realtime';
 import {
   api,
   authPost,
@@ -180,6 +184,18 @@ describe('GET /api/v1/realtime', () => {
     expect(r.status).toBe(403);
   });
 
+  it('opens for the mobile app, whose Origin is its app scheme', async () => {
+    const r = await upgrade({ cookie: cookieA, origin: 'knoqra://' });
+    expect(r.status).toBe(101);
+    r.webSocket?.accept();
+    r.webSocket?.close(1000, 'done');
+  });
+
+  it('refuses the Expo dev scheme here, where the environment does not trust it', async () => {
+    const r = await upgrade({ cookie: cookieA, origin: 'exp://192.168.1.5:8081' });
+    expect(r.status).toBe(403);
+  });
+
   it('rejects bad upgrades before the session lookup (no cookie still gets 426 or 403)', async () => {
     expect((await api('/api/v1/realtime', { headers: { origin: BASE } })).status).toBe(426);
     expect((await upgrade({ origin: 'https://evil.example' })).status).toBe(403);
@@ -241,6 +257,41 @@ describe('GET /api/v1/realtime', () => {
     for (const c of [owner, teammate]) c.ws.close(1000, 'done');
   });
 
+  it('disconnectUser closes only that member’s sockets in that workspace, with the membership-ended code', async () => {
+    const cookie = await signUp(uniqueEmail('rt-cut'), 'Realtime Cut');
+    const a = { cookie, org: await orgOf(cookie) };
+    const mate = await signUpTeammate(a.org);
+    const owner = await connect(a.cookie);
+    const teammate = await connect(mate.cookie);
+    // The teammate also holds a socket in their own workspace, which must stay open.
+    const [own] = await withAdminDb((db) =>
+      db
+        .select({ organizationId: member.organizationId })
+        .from(member)
+        .where(and(eq(member.userId, mate.userId), ne(member.organizationId, a.org))),
+    );
+    await withAdminDb((db) =>
+      db
+        .update(session)
+        .set({ activeOrganizationId: own?.organizationId as string })
+        .where(eq(session.userId, mate.userId)),
+    );
+    const elsewhere = await connect(mate.cookie);
+
+    expect(await orgStub(a.org).disconnectUser(mate.userId)).toBe(1);
+    expect(await closeWithin(teammate)).toMatchObject({ code: MEMBERSHIP_ENDED_CODE });
+
+    const marker: RealtimeMessage = { type: 'wallet.updated', data: { after: true } };
+    expect(await orgStub(a.org).broadcast(marker)).toBe(1);
+    expect(JSON.parse(await owner.next())).toEqual(marker);
+    expect(await closeWithin(elsewhere, 300)).toBe('open');
+
+    // An unknown user is a no-op.
+    expect(await orgStub(a.org).disconnectUser('usr_nobody')).toBe(0);
+    await disconnectUser(env as unknown as Env, a.org, 'usr_nobody');
+    for (const c of [owner, elsewhere]) c.ws.close(1000, 'done');
+  });
+
   it('ignores client messages other than ping', async () => {
     const client = await connect(cookieA);
     client.ws.send(JSON.stringify({ type: 'call.updated', data: { forged: true } }));
@@ -252,6 +303,41 @@ describe('GET /api/v1/realtime', () => {
 });
 
 // Each test signs up and in more than once (password hashing), which is slow on a busy machine.
+describe('isRealtimeOriginAllowed', () => {
+  const production = {
+    BETTER_AUTH_URL: 'https://desk.example.com',
+    APP_ENV: 'production',
+  } as const;
+  const development = { BETTER_AUTH_URL: 'http://localhost:8787', APP_ENV: 'development' } as const;
+
+  it('lets the Desk origin and the mobile app scheme through', () => {
+    expect(isRealtimeOriginAllowed('https://desk.example.com', production)).toBe(true);
+    expect(isRealtimeOriginAllowed('knoqra://', production)).toBe(true);
+    expect(isRealtimeOriginAllowed('knoqra://open', production)).toBe(true);
+  });
+
+  it('trusts exp:// only where Better Auth does (a local development API)', () => {
+    expect(isRealtimeOriginAllowed('exp://192.168.1.5:8081', development)).toBe(true);
+    expect(isRealtimeOriginAllowed('exp://192.168.1.5:8081', production)).toBe(false);
+  });
+
+  it('refuses every other web origin, even a trusted one, and an unknown scheme', () => {
+    expect(isRealtimeOriginAllowed('https://evil.example', production)).toBe(false);
+    expect(isRealtimeOriginAllowed('http://desk.example.com', production)).toBe(false);
+    expect(isRealtimeOriginAllowed('https://desk.example.com.evil.example', production)).toBe(
+      false,
+    );
+    expect(isRealtimeOriginAllowed('http://localhost:3000', development)).toBe(false);
+    expect(isRealtimeOriginAllowed('other-app://', production)).toBe(false);
+    expect(isRealtimeOriginAllowed('null', production)).toBe(false);
+  });
+
+  it('refuses a missing Origin', () => {
+    expect(isRealtimeOriginAllowed(undefined, production)).toBe(false);
+    expect(isRealtimeOriginAllowed('', production)).toBe(false);
+  });
+});
+
 describe('realtime sockets end with their session', { timeout: 60_000 }, () => {
   // Each test uses a fresh account, so later tests keep a valid session.
   async function fresh(label: string) {
@@ -535,6 +621,51 @@ describe('OrgRealtime upgrade', () => {
     expect(live.status).toBe(101);
     live.webSocket?.accept();
     live.webSocket?.close(1000, 'done');
+  });
+
+  it('refuses an upgrade checked before a removal or pause, but not one checked after it', async () => {
+    const stub = orgStub(`org_left_${crypto.randomUUID()}`);
+    const upgrade = (userId: string, checkedAt: number | null) =>
+      stub.fetch(
+        new Request('https://do/connect', {
+          headers: {
+            upgrade: 'websocket',
+            [REALTIME_USER_HEADER]: userId,
+            [REALTIME_SESSION_HEADER]: `sess_${crypto.randomUUID()}`,
+            [REALTIME_SESSION_CREATED_HEADER]: String(Date.now() - 60_000),
+            [REALTIME_SESSION_EXPIRES_HEADER]: String(Date.now() + 60_000),
+            ...(checkedAt === null ? {} : { [REALTIME_CHECKED_HEADER]: String(checkedAt) }),
+          },
+        }),
+      );
+    const checkedBefore = Date.now();
+    await sleep(5);
+    expect(await stub.disconnectUser('user_gone')).toBe(0);
+
+    // The upgrade read the membership before the removal and arrived after it.
+    expect((await upgrade('user_gone', checkedBefore)).status).toBe(403);
+    expect((await upgrade('user_gone', null)).status).toBe(403);
+    // Someone else in the workspace is not affected.
+    const other = await upgrade('user_staying', checkedBefore);
+    expect(other.status).toBe(101);
+    other.webSocket?.accept();
+    other.webSocket?.close(1000, 'done');
+
+    // Added back: an upgrade checked after the removal connects at once.
+    await sleep(5);
+    const back = await upgrade('user_gone', Date.now());
+    expect(back.status).toBe(101);
+    back.webSocket?.accept();
+    back.webSocket?.close(1000, 'done');
+
+    // The record is short-lived: the alarm removes it once it ends.
+    const left = await runInDurableObject(stub, async (_instance, state) => ({
+      record: await state.storage.get<{ until: number }>('ended-left:user_gone'),
+      alarm: await state.storage.getAlarm(),
+    }));
+    expect(left.record?.until).toBeGreaterThan(Date.now() + 60_000);
+    expect(left.record?.until).toBeLessThanOrEqual(Date.now() + 5 * 60_000);
+    expect(left.alarm).toBe(left.record?.until);
   });
 });
 

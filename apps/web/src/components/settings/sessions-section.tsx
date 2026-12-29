@@ -143,7 +143,8 @@ function SessionItem({ row, busy, onRevoke }: SessionItemProps) {
             </span>
           ) : null}
         </p>
-        <p className="font-[family-name:var(--font-mono)] text-[11px] text-[color:var(--muted)] leading-snug">
+        {/* An IPv6 address (a phone on mobile data) is one 240 px word: let it wrap, or the page scrolls sideways. */}
+        <p className="font-[family-name:var(--font-mono)] text-[11px] text-[color:var(--muted)] leading-snug [overflow-wrap:anywhere]">
           {row.ip ? `${row.ip} · ` : ''}
           {relativeTime(row.lastActive)}
         </p>

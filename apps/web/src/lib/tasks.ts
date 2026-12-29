@@ -26,16 +26,20 @@ export function useTasks(status: TaskStatus) {
   });
 }
 
-/** A task change moves things on Today, in the bell and in the contact's timeline too. */
+/**
+ * A task change moves things on Today, in the bell and in the contact's timeline too. A first read
+ * still on its way may have been counted before the change, and React Query keeps it: invalidating
+ * restarts only a read that already has data. So each is cancelled first, then asked again.
+ */
 function useRefreshAfterChange() {
   const queryClient = useQueryClient();
   return () =>
-    Promise.all([
-      queryClient.invalidateQueries({ queryKey: tasksKey }),
-      queryClient.invalidateQueries({ queryKey: ['today'] }),
-      queryClient.invalidateQueries({ queryKey: ['notifications'] }),
-      queryClient.invalidateQueries({ queryKey: ['timeline'] }),
-    ]);
+    Promise.all(
+      [tasksKey, ['today'], ['notifications'], ['timeline']].map(async (queryKey) => {
+        await queryClient.cancelQueries({ queryKey });
+        await queryClient.invalidateQueries({ queryKey });
+      }),
+    );
 }
 
 export function useCreateTask() {

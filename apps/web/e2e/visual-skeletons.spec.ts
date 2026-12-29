@@ -7,6 +7,7 @@ import {
   test,
 } from '@playwright/test';
 import { seedWorkspace } from './completeness/seed';
+import { isEntry } from './entry';
 import { TEST_PASSWORD, uniqueEmail } from './session';
 import { type Frame, HEIGHT, selectedFrames } from './visual/frames';
 
@@ -32,7 +33,6 @@ async function hold(page: Page, matches: (url: URL) => boolean): Promise<Route[]
 
 const isSession = (url: URL) => url.pathname === '/api/auth/get-session';
 const isAppData = (url: URL) => url.pathname.startsWith('/api/v1/');
-const isEntry = (url: URL) => url.pathname === '/src/main.tsx';
 
 /**
  * React's own outline is on the page: the static one from index.html (`#kq-outline`) is gone.

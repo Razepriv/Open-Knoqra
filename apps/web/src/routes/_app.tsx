@@ -1,26 +1,23 @@
+import { useQueryClient } from '@tanstack/react-query';
 import { createFileRoute, Outlet, redirect, useRouter } from '@tanstack/react-router';
-import { type ReactNode, useState } from 'react';
+import { type ReactNode, useCallback, useMemo, useState } from 'react';
 import { CallDock } from '../components/calls/call-dock';
+import { CallNotices } from '../components/calls/call-notices';
 import { CallSessionProvider } from '../components/calls/call-session';
 import { IncomingCall } from '../components/calls/incoming-call';
+import { NotificationPrompt } from '../components/calls/notification-prompt';
 import { OutcomeDialog } from '../components/calls/outcome-dialog';
+import { SoundChip } from '../components/calls/sound-chip';
 import { LicenseGate } from '../components/license/license-gate';
 import { OutageState } from '../components/outage';
 import { AppShell } from '../components/shell/app-shell';
 import { ShellSkeleton } from '../components/skeletons/shell-skeleton';
 import { isUnreachable, signInSearch, useMe } from '../lib/api';
-import { currentSession } from '../lib/auth';
+import { createAppUnauthorizedHandler, currentSession } from '../lib/auth';
 import { needsLicense, useLicense } from '../lib/license';
 import { useAnalyticsConsent } from '../lib/observability/use-analytics-consent';
 import { loadFailed } from '../lib/query-state';
 import { useRealtime } from '../lib/realtime';
-
-declare module '@tanstack/react-router' {
-  interface StaticDataRouteOption {
-    /** Shown in the shell's top bar and the document title. */
-    title?: string;
-  }
-}
 
 /**
  * The outage on its own, with no shell around it: it is the page's main. It fills the root
@@ -92,16 +89,39 @@ function AppLayout() {
 }
 
 /**
- * The phone line for every desk page: one realtime socket, the call session, the dock that follows
- * a call across pages, the incoming call dialog and the outcome dialog.
+ * The phone line for every desk page: one realtime socket, the call session, the notices at the top
+ * (line offline, call waiting, call errors), the dock that follows a call across pages, the
+ * incoming call dialog and the outcome dialog.
  */
 function CallLayer({ children }: { children: ReactNode }) {
   const { status } = useRealtime();
+  const router = useRouter();
+  const queryClient = useQueryClient();
+  // A 401 while the line's token is minted goes the way every other 401 does: sign in again, back
+  // to this page. The banner stays up until then.
+  const onUnauthorized = useMemo(
+    () => createAppUnauthorizedHandler(router, queryClient),
+    [router, queryClient],
+  );
+  const onSignIn = useCallback(() => {
+    const { pathname, searchStr } = router.state.location;
+    void router.navigate({
+      to: '/sign-in',
+      search: { ...signInSearch(pathname, searchStr), expired: true },
+    });
+  }, [router]);
   return (
-    <CallSessionProvider realtimeStatus={status}>
+    <CallSessionProvider
+      realtimeStatus={status}
+      onUnauthorized={onUnauthorized}
+      onSignIn={onSignIn}
+    >
       {children}
+      <CallNotices />
       <CallDock />
       <IncomingCall />
+      <SoundChip />
+      <NotificationPrompt />
       <OutcomeDialog />
     </CallSessionProvider>
   );

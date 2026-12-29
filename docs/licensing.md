@@ -1,19 +1,16 @@
 # Self-host license keys
 
-KNOQRA is AGPL-3.0 software. Anyone may self-host it free, with their own database and telephony provider, and without usage limits. A self-hosted instance asks for a **license key** before it unlocks. KNOQRA issues the key free, to anyone who signs in with GitHub and has starred [Razepriv/Open-Knoqra](https://github.com/Razepriv/Open-Knoqra).
+KNOQRA is AGPL-3.0 software. Anyone may self-host it free, with their own database and telephony provider, and without usage limits. A self-hosted instance asks for a **license key** before it unlocks. The key is free. It is meant for anyone who signs in with GitHub and has starred [Razepriv/Open-Knoqra](https://github.com/Razepriv/Open-Knoqra).
+
+> **We aren't issuing keys yet** (December 2026). The key page answers with an error, so a new install stays at the license screen. This page describes how keys work once issuing is switched on.
 
 The key is not a software license. Everyone's rights to the code come from the [AGPL-3.0](../LICENSE), with or without a key. The key is the project's way of asking self-hosters for a star, and of knowing roughly how many there are.
 
 ## Editions
 
-`KNOQRA_EDITION` is a var on the API Worker:
+KNOQRA's hosted service never asks for a key. A self-hosted instance does: `pnpm knoqra deploy` always writes `KNOQRA_EDITION`, the API Worker var that names the edition, as `selfhost` into `wrangler.selfhost.jsonc` ([self-host guide](self-host.md)).
 
-| Value | Who runs it | License check |
-| --- | --- | --- |
-| `cloud` | KNOQRA's hosted service and local development | Never |
-| `selfhost`, unset or anything else | Everyone else | On |
-
-The local `wrangler dev` block of `apps/api/wrangler.jsonc` sets `cloud`, so contributors are never blocked by the license screen. A self-hosted deployment runs as `selfhost`: `pnpm knoqra deploy` always writes it into `wrangler.selfhost.jsonc` ([self-host guide](self-host.md)). To try the license screen locally, put `KNOQRA_EDITION=selfhost` in `apps/api/.dev.vars`.
+Local development is set up so that the license screen never blocks contributors. To try the license screen locally, put `KNOQRA_EDITION=selfhost` in `apps/api/.dev.vars`.
 
 ## The key
 
@@ -40,6 +37,8 @@ If the build has no public key embedded, it refuses every key and says so. Code:
 
 ## Getting a key (self-hoster)
 
+Not open yet: the key page in step 2 answers with an error (503) today. These are the steps for when it opens.
+
 1. Star [Razepriv/Open-Knoqra](https://github.com/Razepriv/Open-Knoqra) on GitHub.
 2. Open <https://app.knoqra.app/api/license/github/start>, also linked from the instance's license screen as **Get a license key**.
 3. Sign in with GitHub. KNOQRA asks for no scopes: only your public profile.
@@ -60,7 +59,7 @@ If the build has no public key embedded, it refuses every key and says so. Code:
 
 ## Issuing keys
 
-KNOQRA's hosted service issues the keys: a GitHub sign-in with no scopes, a check that the account starred the repository, then a key signed with KNOQRA's private key and dated that day (UTC). It stores nothing: not the token, not the login, not the key. The issuing service is part of KNOQRA's hosted edition, not of this repository ([EDITIONS.md](../EDITIONS.md)). A self-hosted instance only verifies keys, offline.
+Issuing is switched off today. When it opens, KNOQRA's hosted service will ask for a GitHub sign-in with no scopes, check that the account starred the repository, then sign a key with KNOQRA's private key, dated that day (UTC). No token, login or key is stored. The issuing service is part of KNOQRA's hosted edition, not of this repository ([EDITIONS.md](../EDITIONS.md)). A self-hosted instance only verifies keys, offline.
 
 ## Risks the owner accepted
 
@@ -70,7 +69,7 @@ The owner chose to issue keys only to users who star the repository, after heari
    - remove stars;
    - keep the repository out of trending or search;
    - act on the account.
-2. **The check can be removed.** The code is AGPL-3.0, so anyone may fork it and delete the gate. `KNOQRA_EDITION=cloud` switches it off with no code change. The key is a request, not a lock.
+2. **The check can be removed.** The code is AGPL-3.0, so anyone may fork it and delete the gate. The key is a request, not a lock.
 3. **No revocation.** A key works forever:
    - unstarring later changes nothing;
    - a key shared publicly unlocks any instance;

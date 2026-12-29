@@ -1,5 +1,5 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
-import { newId } from '@knoqra/core';
+import { cleanOttoText, newId } from '@knoqra/core';
 import {
   auditEvent,
   type OttoCitation,
@@ -33,6 +33,8 @@ const MAX_INSTRUCTION_LENGTH = 300;
 const HOUR_MS = 3_600_000;
 const DEFAULT_SINCE_MS = 24 * HOUR_MS;
 const MAX_SINCE_MS = 7 * 24 * HOUR_MS;
+/** The sources are already limited to what happened since the last digest. */
+const DIGEST_PROMPT = 'Catch me up on what I missed.';
 const CAUGHT_UP = "You're all caught up.";
 /** A model call that takes longer than this is cut off and answered as unavailable. */
 const MODEL_TIMEOUT_MS = 90_000;
@@ -74,7 +76,8 @@ export function toOttoDraftJson(row: OttoDraftRow): OttoDraftJson {
     kind: row.kind,
     contactId: row.contactId,
     channel: row.channel,
-    text: row.text,
+    // Cleaned on the way out so older rows, and models that ignore the prompt, read plainly too.
+    text: cleanOttoText(row.text),
     citations: row.citations,
     usage: { inputTokens: row.inputTokens, outputTokens: row.outputTokens },
     createdAt: row.createdAt.toISOString(),
@@ -433,7 +436,7 @@ async function prepareDigest(c: Ctx): Promise<Prepared> {
       contactId: null,
       channel: null,
       instruction: null,
-      prompt: `Digest since ${since.toISOString()}`,
+      prompt: DIGEST_PROMPT,
       sources,
     });
   });

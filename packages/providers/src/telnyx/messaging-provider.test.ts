@@ -1,7 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { classifyTelnyxError, TelnyxMessagingError } from './messaging-errors';
-import { TelnyxMessagingProvider } from './messaging-provider';
+import {
+  classifyTelnyxError,
+  TelnyxMessagingError,
+  TelnyxTemplateError,
+  templateRefusalDetail,
+} from './messaging-errors';
+import { sendsKeyTo, TelnyxMessagingProvider } from './messaging-provider';
 
 const API_KEY = 'KEY_FAKE_0000000000000000';
 const BASE = 'https://api.telnyx.com/v2';
@@ -122,6 +127,74 @@ describe('TelnyxMessagingProvider.sendWhatsApp', () => {
     });
     expect(calls[0]?.url).toBe(`${BASE}/messages/whatsapp`);
     expect(calls[0]?.body).toEqual(fixture('send-whatsapp-template-request'));
+  });
+
+  it('sends header, body and URL button parameters in the shape Telnyx expects', async () => {
+    const { calls, fetchImpl } = stubFetch(json(200, fixture('send-whatsapp-response')));
+    await provider(fetchImpl).sendWhatsApp({
+      ...sms,
+      template: {
+        name: 'knoqra_button_check',
+        language: 'en_US',
+        parameters: ['Maya', 'Monday'],
+        headerParameters: ['A-100'],
+        buttons: [{ index: 1, parameters: ['checks/xyz789'] }],
+      },
+    });
+    expect(calls[0]?.body).toEqual({
+      from: OUR,
+      to: CONTACT,
+      whatsapp_message: {
+        type: 'template',
+        template: {
+          name: 'knoqra_button_check',
+          language: { policy: 'deterministic', code: 'en_US' },
+          components: [
+            { type: 'header', parameters: [{ type: 'text', text: 'A-100' }] },
+            {
+              type: 'body',
+              parameters: [
+                { type: 'text', text: 'Maya' },
+                { type: 'text', text: 'Monday' },
+              ],
+            },
+            {
+              type: 'button',
+              sub_type: 'url',
+              index: 1,
+              parameters: [{ type: 'text', text: 'checks/xyz789' }],
+            },
+          ],
+        },
+      },
+    });
+  });
+
+  it('sends only the button component for a template whose only blank is in a button', async () => {
+    const { calls, fetchImpl } = stubFetch(json(200, fixture('send-whatsapp-response')));
+    await provider(fetchImpl).sendWhatsApp({
+      ...sms,
+      template: {
+        name: 'link_only',
+        language: 'en',
+        parameters: [],
+        buttons: [{ index: 0, parameters: ['abc'] }],
+      },
+    });
+    expect(calls[0]?.body).toMatchObject({
+      whatsapp_message: {
+        template: {
+          components: [
+            {
+              type: 'button',
+              sub_type: 'url',
+              index: 0,
+              parameters: [{ type: 'text', text: 'abc' }],
+            },
+          ],
+        },
+      },
+    });
   });
 
   it('omits components for a template without parameters', async () => {
@@ -248,14 +321,14 @@ describe('TelnyxMessagingProvider.fetchWhatsAppMedia', () => {
       headers: { 'content-type': 'image/jpeg', 'content-length': '3' },
     });
 
-  it('downloads a hosted URL with the bearer key', async () => {
+  it('downloads a Telnyx-hosted URL with the bearer key', async () => {
     const { calls, fetchImpl } = stubFetch(bytes);
     const media = await provider(fetchImpl).fetchWhatsAppMedia({
       businessNumber: OUR,
-      url: 'https://media.example.test/x',
+      url: 'https://media.telnyx.com/x',
       maxBytes: 100,
     });
-    expect(calls[0]?.url).toBe('https://media.example.test/x');
+    expect(calls[0]?.url).toBe('https://media.telnyx.com/x');
     expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
     expect(media.contentType).toBe('image/jpeg');
     expect(media.size).toBe(3);
@@ -272,6 +345,261 @@ describe('TelnyxMessagingProvider.fetchWhatsAppMedia', () => {
       maxBytes: 100,
     });
     expect(calls[0]?.url).toBe(`${BASE}/whatsapp/media/%2B12025550100/1330663939258924`);
+    expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
+  });
+
+  it('downloads a URL on any other host without the key', async () => {
+    const { calls, fetchImpl } = stubFetch(bytes);
+    const media = await provider(fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://media.example.test/x',
+      maxBytes: 100,
+    });
+    expect(calls[0]?.url).toBe('https://media.example.test/x');
+    expect(calls[0]?.headers.has('authorization')).toBe(false);
+    expect(media.size).toBe(3);
+  });
+
+  it('checks each redirect again: no key past a Telnyx host, no plain http', async () => {
+    const answers = [
+      () =>
+        new Response(null, { status: 302, headers: { location: 'https://files.example.test/y' } }),
+      bytes,
+    ];
+    const { calls, fetchImpl } = stubFetch(() => (answers.shift() ?? bytes)());
+    const media = await provider(fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://media.telnyx.com/x',
+      maxBytes: 100,
+    });
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://media.telnyx.com/x',
+      'https://files.example.test/y',
+    ]);
+    expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
+    expect(calls[1]?.headers.has('authorization')).toBe(false);
+    expect(media.size).toBe(3);
+
+    const toHttp = stubFetch(
+      () => new Response(null, { status: 302, headers: { location: 'http://media.telnyx.com/y' } }),
+    );
+    const error = await thrown(
+      provider(toHttp.fetchImpl).fetchWhatsAppMedia({
+        businessNumber: OUR,
+        url: 'https://media.telnyx.com/x',
+        maxBytes: 100,
+      }),
+    );
+    expect(error.code).toBe('invalid_media_reference');
+    expect(toHttp.calls).toHaveLength(1);
+
+    const loop = stubFetch(
+      () =>
+        new Response(null, { status: 302, headers: { location: 'https://media.telnyx.com/x' } }),
+    );
+    expect(
+      (
+        await thrown(
+          provider(loop.fetchImpl).fetchWhatsAppMedia({
+            businessNumber: OUR,
+            url: 'https://media.telnyx.com/x',
+            maxBytes: 100,
+          }),
+        )
+      ).code,
+    ).toBe('too_many_redirects');
+    expect(loop.calls).toHaveLength(4);
+  });
+
+  it('never adds the key on a redirect: a link elsewhere cannot steer it to a Telnyx address', async () => {
+    const answers = [
+      () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://api.telnyx.com/v2/phone_numbers' },
+        }),
+      bytes,
+    ];
+    const { calls, fetchImpl } = stubFetch(() => (answers.shift() ?? bytes)());
+    await provider(fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://cdn.example.test/a',
+      maxBytes: 100,
+    });
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://cdn.example.test/a',
+      'https://api.telnyx.com/v2/phone_numbers',
+    ]);
+    expect(calls.some((c) => c.headers.has('authorization'))).toBe(false);
+  });
+
+  it('keeps the key on the same origin and drops it for good at the first other origin', async () => {
+    const answers = [
+      () => new Response(null, { status: 302, headers: { location: '/v2/whatsapp/media/moved' } }),
+      () =>
+        new Response(null, {
+          status: 302,
+          headers: {
+            location: 'https://us-central-1.telnyxcloudstorage.com/b/x?X-Amz-Signature=s',
+          },
+        }),
+      () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'https://api.telnyx.com/v2/whatsapp/media/back' },
+        }),
+      bytes,
+    ];
+    const { calls, fetchImpl } = stubFetch(() => (answers.shift() ?? bytes)());
+    await provider(fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      mediaId: 'm',
+      maxBytes: 100,
+    });
+    expect(calls.map((c) => c.headers.has('authorization'))).toEqual([true, true, false, false]);
+    expect(calls[1]?.url).toBe(`${BASE}/whatsapp/media/moved`);
+  });
+
+  it('tries the media id after a redirect it cannot follow', async () => {
+    const answers = [() => new Response(null, { status: 302 }), bytes];
+    const { calls, fetchImpl } = stubFetch(() => (answers.shift() ?? bytes)());
+    await provider(fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://media.telnyx.com/x',
+      mediaId: 'm4',
+      maxBytes: 100,
+    });
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://media.telnyx.com/x',
+      `${BASE}/whatsapp/media/%2B12025550100/m4`,
+    ]);
+    // With no media id, the bad redirect is the answer.
+    const alone = stubFetch(() => new Response(null, { status: 302 }));
+    const error = await thrown(
+      provider(alone.fetchImpl).fetchWhatsAppMedia({
+        businessNumber: OUR,
+        url: 'https://media.telnyx.com/x',
+        maxBytes: 100,
+      }),
+    );
+    expect(error.code).toBe('bad_redirect');
+  });
+
+  it('tries the media id when a Telnyx-hosted link refuses or cannot be followed', async () => {
+    const refusedAnswers = [json(403, { errors: [{ code: '403' }] }), bytes];
+    const refused = stubFetch(() => (refusedAnswers.shift() ?? bytes)());
+    await provider(refused.fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://media.telnyx.com/expired',
+      mediaId: 'm1',
+      maxBytes: 100,
+    });
+    expect(refused.calls.map((c) => c.url)).toEqual([
+      'https://media.telnyx.com/expired',
+      `${BASE}/whatsapp/media/%2B12025550100/m1`,
+    ]);
+
+    // A presigned storage link answers 400 to a request that also carries the key.
+    const presignedAnswers = [json(400, { errors: [{ code: '400' }] }), bytes];
+    const presigned = stubFetch(() => (presignedAnswers.shift() ?? bytes)());
+    await provider(presigned.fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://us-central-1.telnyxcloudstorage.com/b/x?X-Amz-Signature=abc',
+      mediaId: 'm4',
+      maxBytes: 100,
+    });
+    expect(presigned.calls.map((c) => c.url)).toEqual([
+      'https://us-central-1.telnyxcloudstorage.com/b/x?X-Amz-Signature=abc',
+      `${BASE}/whatsapp/media/%2B12025550100/m4`,
+    ]);
+
+    const httpAnswers = [
+      () => new Response(null, { status: 302, headers: { location: 'http://media.telnyx.com/y' } }),
+      bytes,
+    ];
+    const toHttp = stubFetch(() => (httpAnswers.shift() ?? bytes)());
+    const media = await provider(toHttp.fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://media.telnyx.com/x',
+      mediaId: 'm2',
+      maxBytes: 100,
+    });
+    expect(toHttp.calls.map((c) => c.url)).toEqual([
+      'https://media.telnyx.com/x',
+      `${BASE}/whatsapp/media/%2B12025550100/m2`,
+    ]);
+    expect(media.size).toBe(3);
+
+    // A network failure is not the link's fault: no second try, the caller retries later.
+    const down = stubFetch(() => {
+      throw new TypeError('network down');
+    });
+    const error = await thrown(
+      provider(down.fetchImpl).fetchWhatsAppMedia({
+        businessNumber: OUR,
+        url: 'https://media.telnyx.com/x',
+        mediaId: 'm3',
+        maxBytes: 100,
+      }),
+    );
+    expect(error.code).toBe('network_error');
+    expect(down.calls).toHaveLength(1);
+  });
+
+  it('tries the media id, with the key, when a link elsewhere refuses a request without it', async () => {
+    const answers = [json(403, { errors: [{ code: '403' }] }), bytes];
+    const { calls, fetchImpl } = stubFetch(() => (answers.shift() ?? bytes)());
+    const media = await provider(fetchImpl).fetchWhatsAppMedia({
+      businessNumber: OUR,
+      url: 'https://media.example.test/x',
+      mediaId: '1330663939258924',
+      maxBytes: 100,
+    });
+    expect(calls.map((c) => c.url)).toEqual([
+      'https://media.example.test/x',
+      `${BASE}/whatsapp/media/%2B12025550100/1330663939258924`,
+    ]);
+    expect(calls[1]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
+    expect(media.size).toBe(3);
+
+    // Without a media id there is nothing else to try.
+    const alone = stubFetch(json(401, { errors: [{ code: '401' }] }));
+    const error = await thrown(
+      provider(alone.fetchImpl).fetchWhatsAppMedia({
+        businessNumber: OUR,
+        url: 'https://media.example.test/x',
+        maxBytes: 100,
+      }),
+    );
+    expect(error.status).toBe(401);
+    expect(alone.calls).toHaveLength(1);
+  });
+
+  it('sends the key only to Telnyx hosts', () => {
+    const base = 'https://api.telnyx.com/v2';
+    for (const url of [
+      'https://api.telnyx.com/v2/media/x',
+      'https://media.telnyx.com/x',
+      'https://us-central-1.telnyxcloudstorage.com/b/x',
+    ]) {
+      expect(sendsKeyTo(new URL(url), base), url).toBe(true);
+    }
+    for (const url of [
+      'https://telnyx.com.evil.example/x',
+      'https://eviltelnyx.com/x',
+      'https://s3.amazonaws.com/bucket/x',
+      'http://media.telnyx.com/x',
+    ]) {
+      expect(sendsKeyTo(new URL(url), base), url).toBe(false);
+    }
+    // A link that carries a login.
+    const withLogin = new URL('https://media.telnyx.com/x');
+    withLogin.username = 'someone';
+    expect(sendsKeyTo(withLogin, base)).toBe(false);
+    // A test or self-hosted API base counts as Telnyx's own host.
+    expect(
+      sendsKeyTo(new URL('https://telnyx.example.test/v2/x'), 'https://telnyx.example.test/v2'),
+    ).toBe(true);
   });
 
   it('refuses a file larger than the limit', async () => {
@@ -745,5 +1073,128 @@ describe('TelnyxMessagingProvider.listWhatsAppTemplates', () => {
       .catch((e: unknown) => e);
     expect(error).toBeInstanceOf(TelnyxMessagingError);
     expect(error).toMatchObject({ status: 401, code: '10009' });
+  });
+});
+
+describe('TelnyxMessagingProvider template writes', () => {
+  const WABA = '895224350283834';
+  const ID = '01a22b0a-676c-70a6-856c-dc5892feb34b';
+  const answer = (over: Record<string, unknown> = {}) => ({
+    data: {
+      id: ID,
+      record_type: 'whatsapp_message_template',
+      template_id: '1234567890',
+      name: 'order_ready',
+      category: 'UTILITY',
+      language: 'en',
+      status: 'PENDING',
+      rejection_reason: 'NONE',
+      components: [{ type: 'BODY', text: 'Your order {{1}} is ready.' }],
+      whatsapp_business_account: { id: WABA },
+      ...over,
+    },
+  });
+  const components = [
+    {
+      type: 'BODY',
+      text: 'Your order {{1}} is ready.',
+      example: { body_text: [['A-100']] },
+    },
+  ];
+
+  it('creates a template on the account named in the body', async () => {
+    const { calls, fetchImpl } = stubFetch(json(201, answer()));
+    const record = await provider(fetchImpl).createWhatsAppTemplate({
+      wabaId: WABA,
+      name: 'order_ready',
+      category: 'UTILITY',
+      language: 'en',
+      components,
+    });
+    expect(calls[0]?.method).toBe('POST');
+    expect(calls[0]?.url).toBe(`${BASE}/whatsapp/message_templates`);
+    expect(calls[0]?.body).toEqual({
+      waba_id: WABA,
+      name: 'order_ready',
+      category: 'UTILITY',
+      language: 'en',
+      components,
+    });
+    expect(record).toMatchObject({ providerTemplateId: ID, wabaId: WABA, status: 'PENDING' });
+  });
+
+  it('refuses an answer for another account', async () => {
+    const { fetchImpl } = stubFetch(json(201, answer({ whatsapp_business_account: { id: '1' } })));
+    const error = await provider(fetchImpl)
+      .createWhatsAppTemplate({
+        wabaId: WABA,
+        name: 'order_ready',
+        category: 'UTILITY',
+        language: 'en',
+        components,
+      })
+      .catch((e: unknown) => e);
+    expect(error).toMatchObject({ code: 'account_mismatch' });
+  });
+
+  it("keeps WhatsApp's reason for a refusal, without links or the provider's name", async () => {
+    const { fetchImpl } = stubFetch(
+      json(400, {
+        errors: [
+          { code: '10015', detail: 'Invalid parameter. See https://example.com/docs for help' },
+        ],
+      }),
+    );
+    const error = await provider(fetchImpl)
+      .createWhatsAppTemplate({
+        wabaId: WABA,
+        name: 'x',
+        category: 'MARKETING',
+        language: 'en',
+        components,
+      })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelnyxTemplateError);
+    expect(error).toMatchObject({
+      status: 400,
+      code: '10015',
+      detail: 'Invalid parameter. See  for help',
+    });
+    expect(templateRefusalDetail('Telnyx could not do it')).toBeNull();
+    expect(templateRefusalDetail('a'.repeat(300))?.length).toBe(200);
+  });
+
+  it('edits only the components, by the template id', async () => {
+    const { calls, fetchImpl } = stubFetch(json(200, answer()));
+    const record = await provider(fetchImpl).updateWhatsAppTemplate(ID, { components });
+    expect(calls[0]?.method).toBe('PATCH');
+    expect(calls[0]?.url).toBe(`${BASE}/whatsapp/message_templates/${ID}`);
+    expect(calls[0]?.body).toEqual({ components });
+    expect(record?.providerTemplateId).toBe(ID);
+  });
+
+  it('deletes by id, and says when the template is already gone', async () => {
+    const gone = stubFetch(json(404, { errors: [{ code: '10005' }] }));
+    expect(await provider(gone.fetchImpl).deleteWhatsAppTemplate(ID)).toBe('not_found');
+    const ok = stubFetch(() => new Response(null, { status: 204 }));
+    expect(await provider(ok.fetchImpl).deleteWhatsAppTemplate(ID)).toBe('deleted');
+    expect(ok.calls[0]?.method).toBe('DELETE');
+  });
+
+  it('refuses an id that is not safe in a path, without calling', async () => {
+    const { calls, fetchImpl } = stubFetch(json(200, answer()));
+    await expect(provider(fetchImpl).deleteWhatsAppTemplate('../x')).rejects.toMatchObject({
+      code: 'invalid_template_id',
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it('throws status 0 when the provider does not answer', async () => {
+    const fetchImpl = (async () => {
+      throw new DOMException('slow', 'TimeoutError');
+    }) as typeof fetch;
+    await expect(
+      provider(fetchImpl).updateWhatsAppTemplate(ID, { components }),
+    ).rejects.toMatchObject({ status: 0, code: 'timeout' });
   });
 });

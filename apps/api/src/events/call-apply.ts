@@ -443,6 +443,7 @@ async function insertVoicemail(
       fromE164: row.fromE164,
       durationSeconds: vm.durationSeconds,
       transcript,
+      recordingKey: vm.recordingKey ?? null,
     })
     .onConflictDoNothing({ target: voicemail.callId })
     .returning();

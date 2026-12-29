@@ -14,6 +14,7 @@ import { openProviderAccess } from '../lib/provider-access';
 import { publish } from '../lib/realtime';
 import { auditUsageAlone, insertUsageAudit } from '../lib/usage-audit';
 import { loadConnection } from '../lib/voice-provider';
+import { smsRegistrationRefusal } from '../messaging/sms-registration';
 import { walletSummary } from '../services/ledger';
 import { completePendingOrders } from '../services/number-purchase';
 import { assignNumber, syncNumbers } from '../services/numbers';
@@ -200,6 +201,7 @@ export const numbers = new OpenAPIHono<AppEnv>()
       const now = new Date();
       const counts = await syncNumbers(tx, tenant.orgId, access.kind, prefetched, now, {
         listedAt,
+        receiveOnlySms: (await smsRegistrationRefusal(tx, c.env)) !== null,
       });
       const completed = await completePendingOrders(tx, tenant.orgId, tenant);
       await insertUsageAudit(tx, tenant, {

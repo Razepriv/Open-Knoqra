@@ -1,29 +1,75 @@
 import { Avatar, Button } from '@knoqra/ui';
 import { Phone, PhoneOff } from 'lucide-react';
 import { useState } from 'react';
+import { useIncomingNotification, useIncomingRingtone, useTitleAlert } from '../../lib/call-alerts';
 import { callErrorMessage, useCancelCall } from '../../lib/calls';
-import { formatPhone, gradientFor } from '../../lib/contacts';
+import { callerLabel, gradientFor } from '../../lib/contacts';
 import { DialogShell } from '../dialog-shell';
-import { type CallSessionError, sessionErrorCopy, useCallSession } from './call-session';
-import { callName } from './live-call-panel';
+import {
+  type CallSessionError,
+  DECLINED_RECORD_MS,
+  type IncomingRing,
+  sessionErrorCopy,
+  useCallSession,
+} from './call-session';
+
+/** The ring that was closed or declined here. */
+interface HiddenRing {
+  from: string;
+  invite: IncomingRing['invite'];
+  at: number;
+}
 
 /**
- * Rings on every desk page for an inbound call in `ringing`: Answer, or Decline (the server applies
- * `cancel`). Closing it only hides it here; the call keeps ringing until it is answered or ends.
+ * Still the ring that was closed: the same invite, or the server's record of it arriving after the
+ * line went quiet. A new invite is the caller's next call, so it always shows.
+ */
+function isHiddenRing(ring: IncomingRing, hidden: HiddenRing | null): boolean {
+  if (!hidden || hidden.from !== ring.fromE164) return false;
+  if (ring.invite) return ring.invite === hidden.invite;
+  return Date.now() - hidden.at < DECLINED_RECORD_MS;
+}
+
+/**
+ * Rings on every desk page for a call ringing here: Answer, or Decline. It opens the moment the
+ * phone line's own invite arrives, with the caller's number ("No caller ID" when the caller shows
+ * none), without waiting for the server's record of the call (see `CallSessionValue.incoming`).
+ * Answer then waits for that record and the server's answer before the line is answered; the
+ * button says so meanwhile. Closing it only hides it here; the call keeps ringing until it is
+ * answered or ends. While it rings the tab title flashes and, while this tab is in the background,
+ * a system notification shows (when the browser allows it) and the ringtone plays.
  */
 export function IncomingCall() {
   const session = useCallSession();
   const decline = useCancelCall();
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
+  const [hiddenRing, setHiddenRing] = useState<HiddenRing | null>(null);
   /** Only this dialog's own Answer failure is shown here, never an unrelated session error. */
-  const [failed, setFailed] = useState<{ callId: string; error: CallSessionError } | null>(null);
-  const call = session.active;
-  if (call?.direction !== 'inbound' || call.state !== 'ringing' || hidden.has(call.id)) {
-    return null;
-  }
-  const answerError = failed?.callId === call.id ? failed.error : null;
-  const hide = () => setHidden((ids) => new Set([...ids, call.id]));
-  const name = callName(call);
+  const [failed, setFailed] = useState<{ key: string; error: CallSessionError } | null>(null);
+  /** Answer was pressed and is still going through (finding the record, the server's answer). */
+  const [answering, setAnswering] = useState(false);
+  const ring = session.incoming;
+  // A ring without a server id yet is told apart by its number; the id takes over when it arrives.
+  const key = ring ? (ring.callId ?? `invite:${ring.fromE164}`) : '';
+  const shown =
+    ring !== null && !(ring.callId && hidden.has(ring.callId)) && !isHiddenRing(ring, hiddenRing);
+  const name = ring
+    ? (ring.contact?.displayName ?? ring.callerName ?? callerLabel(ring.fromE164))
+    : '';
+  useTitleAlert(ring !== null);
+  useIncomingRingtone(ring !== null);
+  // Clicking the system notification brings the tab forward and opens this dialog again.
+  useIncomingNotification(ring !== null, name, () => {
+    setHidden(new Set());
+    setHiddenRing(null);
+  });
+  if (!ring || !shown) return null;
+  const answerError = failed?.key === key ? failed.error : null;
+  const hide = () => {
+    if (ring.callId) setHidden((ids) => new Set([...ids, key]));
+    setHiddenRing({ from: ring.fromE164, invite: ring.invite, at: Date.now() });
+  };
+  const known = ring.contact !== null || ring.callerName !== null;
   return (
     <DialogShell
       open
@@ -34,13 +80,17 @@ export function IncomingCall() {
       size="sm"
       initialFocusId="incoming-answer"
       description={
-        call.contact ? `${name} · ${formatPhone(call.fromE164)}` : 'A number not in your contacts.'
+        known
+          ? `${name} · ${callerLabel(ring.fromE164)}`
+          : ring.fromE164.trim() === ''
+            ? 'The caller is not showing their number.'
+            : 'A number not in your contacts.'
       }
     >
       <div className="flex flex-col items-center gap-4">
         <Avatar
           name={name}
-          gradient={gradientFor(call.contact?.id ?? call.fromE164)}
+          gradient={gradientFor(ring.contact?.id ?? ring.fromE164)}
           size={72}
           className="[box-shadow:var(--shadow-avatar)]"
         />
@@ -54,7 +104,12 @@ export function IncomingCall() {
         <div className="flex gap-2">
           <Button
             variant="danger"
-            onClick={() => decline.mutate(call.id, { onSuccess: hide })}
+            onClick={() => {
+              // Silence the line's own ring at once; the server's cancel follows when it has a record.
+              session.declineInvite();
+              if (ring.callId) decline.mutate(ring.callId, { onSuccess: hide });
+              else hide();
+            }}
             aria-busy={decline.isPending}
           >
             <PhoneOff size={15} strokeWidth={1.75} aria-hidden="true" />
@@ -63,14 +118,21 @@ export function IncomingCall() {
           <Button
             id="incoming-answer"
             variant="primary"
+            disabled={answering}
+            aria-busy={answering}
             onClick={async () => {
               setFailed(null);
-              const error = await session.answer(call.id);
-              if (error) setFailed({ callId: call.id, error });
+              setAnswering(true);
+              try {
+                const error = await session.answer(ring.callId);
+                if (error) setFailed({ key, error });
+              } finally {
+                setAnswering(false);
+              }
             }}
           >
             <Phone size={15} strokeWidth={1.75} aria-hidden="true" />
-            Answer
+            {answering ? 'Connecting…' : 'Answer'}
           </Button>
         </div>
       </div>

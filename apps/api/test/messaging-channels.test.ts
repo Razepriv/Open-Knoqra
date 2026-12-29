@@ -197,6 +197,36 @@ describe('GET /api/v1/messaging/channels', () => {
     });
     expect(channels.whatsapp.detail).toMatch(/WhatsApp Business number/);
   });
+
+  it('says an unregistered SMS sender texts numbers outside the US, and US numbers stay paused', async () => {
+    const owner = await connectedOwner('channels-abroad');
+    await withAppDb((db) =>
+      withTenant(db, owner.orgId, (tx) =>
+        tx.insert(channelConnection).values({
+          organizationId: owner.orgId,
+          channel: 'sms',
+          provider: 'telnyx',
+          address: owner.number,
+          registrationStatus: 'not_started',
+        }),
+      ),
+    );
+    const channels = await data<Channels>(
+      await channelsRequest(
+        tenDlcAccount(owner.number).impl,
+        owner.cookie,
+        '/api/v1/messaging/channels',
+      ),
+    );
+    expect(channels.sms).toMatchObject({
+      state: 'not_enabled',
+      address: owner.number,
+      enable: { available: true, reason: 'ok' },
+    });
+    expect(channels.sms.detail).toBe(
+      `Texts to numbers outside the US send from ${owner.number}. Register for US business texting to text US numbers. Replies still arrive.`,
+    );
+  });
 });
 
 describe('SMS Enable (10DLC through the workspace provider account)', () => {

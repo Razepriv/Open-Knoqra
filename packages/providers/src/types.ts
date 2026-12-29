@@ -58,7 +58,10 @@ export interface AuthorizedWhatsAppRequest {
   to: string;
   body?: string;
   templateId?: string;
-  /** An approved Meta template, sent by name and language with body parameters in order. */
+  /**
+   * An approved Meta template, sent by name and language with its header, body and URL button
+   * parameters.
+   */
   template?: WhatsAppTemplateRef;
   /** One file, fetched by the provider from `link`; `body` becomes its caption where allowed. */
   media?: OutboundMedia;
@@ -92,6 +95,15 @@ export interface FetchedMedia {
 export interface WhatsAppTemplateRef {
   name: string;
   language: string;
+  /** Body parameters, in the order of the template's blanks. */
+  parameters: string[];
+  /** Text header parameters, in order, for a header with a blank. */
+  headerParameters?: string[];
+  /** URL button parameters (the end of the link), by the button's index in the template. */
+  buttons?: WhatsAppTemplateButton[];
+}
+export interface WhatsAppTemplateButton {
+  index: number;
   parameters: string[];
 }
 export interface ProviderMessage {
@@ -99,10 +111,21 @@ export interface ProviderMessage {
   state: 'queued';
 }
 
+/**
+ * What the provider says about one call. `ended` only when it says so plainly, with the time the
+ * call ended; everything it does not know, or no longer keeps, is `unknown`.
+ */
+export type ProviderCallStatus =
+  | { state: 'live' }
+  | { state: 'ended'; endedAt: string }
+  | { state: 'unknown' };
+
 export interface VoiceProvider {
   createClientSession(input: SessionInput): Promise<ShortLivedVoiceCredential>;
   createCall(input: AuthorizedCallRequest): Promise<ProviderCall>;
   endCall(callId: string): Promise<void>;
+  /** Whether a placed or answered call is still up. Absent when the provider cannot say. */
+  callStatus?(callId: string): Promise<ProviderCallStatus>;
   fetchUsage(period: DateRange): Promise<ProviderUsage[]>;
 }
 
@@ -191,6 +214,11 @@ export interface NumberPurchaseProvider {
   /** A fresh price read for exactly this number, or null when it is no longer available. */
   quoteNumber(e164: string, country?: 'US' | 'CA'): Promise<AvailableNumber | null>;
   orderNumber(input: NumberOrderInput): Promise<NumberOrderResult>;
+  /**
+   * What became of an order, by its `providerOrderId`: `failed` only when the provider says so
+   * plainly; anything it does not know is `pending`. Absent when the provider cannot say.
+   */
+  orderStatus?(providerOrderId: string): Promise<NumberOrderResult['status']>;
 }
 
 /** What a release did: `released` now, or `not_found` (the provider no longer has the number). */

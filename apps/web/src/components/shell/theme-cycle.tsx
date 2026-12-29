@@ -32,7 +32,8 @@ export function ThemeCycle() {
         aria-busy={saving}
         aria-label={label}
         title={label}
-        className={`${iconPill} size-[42px]`}
+        // Below 640px the top bar leaves the page title room: the theme is in Settings › Preferences.
+        className={`${iconPill} size-[42px] max-sm:hidden`}
       >
         <Icon size={17} strokeWidth={1.75} aria-hidden="true" />
       </button>

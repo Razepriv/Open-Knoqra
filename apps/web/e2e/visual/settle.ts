@@ -15,8 +15,11 @@ export async function waitForSettled(page: Page): Promise<void> {
     .waitForFunction(
       () =>
         !document.querySelector('[data-ascii-skeleton]') &&
+        // By label, or text when it has none (the pre-script outline's "Loading KNOQRA").
         ![...document.querySelectorAll('[role="status"]')].some((el) =>
-          /^(Loading|Checking)/.test(el.getAttribute('aria-label') ?? ''),
+          /^(Loading|Checking)/.test(
+            (el.getAttribute('aria-label') ?? el.textContent ?? '').trim(),
+          ),
         ),
       undefined,
       { timeout: GIVE_UP_MS },

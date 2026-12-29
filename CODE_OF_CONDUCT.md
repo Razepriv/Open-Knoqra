@@ -36,7 +36,7 @@ This Code of Conduct applies in all project spaces: the repository, its issues, 
 
 ## Reporting
 
-Report abusive, harassing or otherwise unacceptable behavior to the maintainers at **conduct@knoqra.dev** (placeholder address, to be confirmed before the repository goes public). All reports are reviewed and investigated promptly and fairly. Maintainers will respect the privacy and safety of the person who reported an incident.
+Report abusive, harassing or otherwise unacceptable behavior to the maintainers at **hello@knoqra.app**. All reports are reviewed and investigated promptly and fairly. Maintainers will respect the privacy and safety of the person who reported an incident.
 
 ## Enforcement guidelines
 

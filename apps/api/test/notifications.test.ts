@@ -177,7 +177,9 @@ describe('tenant isolation', () => {
     const n = forTask(await feed(cookieA), t.id)[0];
     if (!n) throw new Error('missing notification');
     const audits = () =>
-      withAppDb((db) => withTenant(db, orgB, (tx) => tx.select().from(auditEvent)));
+      withAppDb((db) =>
+        withTenant(db, orgB, (tx) => tx.select().from(auditEvent).orderBy(auditEvent.createdAt)),
+      );
     const before = (await audits()).length;
     const r = await post(`/api/v1/notifications/${n.id}/read`, cookieB, {});
     const bad = await post('/api/v1/notifications/not-an-id/read', cookieB, {});
@@ -208,7 +210,9 @@ describe('same organization, another member', () => {
     const n = forTask(await feed(owner), t.id)[0];
     if (!n) throw new Error('missing notification');
     const audits = () =>
-      withAppDb((db) => withTenant(db, orgId, (tx) => tx.select().from(auditEvent)));
+      withAppDb((db) =>
+        withTenant(db, orgId, (tx) => tx.select().from(auditEvent).orderBy(auditEvent.createdAt)),
+      );
     const before = (await audits()).length;
     const r = await post(`/api/v1/notifications/${n.id}/read`, mate.cookie, {});
     expect(r.status).toBe(404);

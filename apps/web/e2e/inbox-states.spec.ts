@@ -79,7 +79,7 @@ test('paused SMS sending keeps inbound arriving, and the API refuses to send', a
   await grantConsent(page, contact.id, 'sms');
 
   const conversationId = await openInbox(page, contact.id, 'sms');
-  await expect(composerStatus(page)).toContainText('SMS sending paused · 10DLC', ARRIVES);
+  await expect(composerStatus(page)).toContainText('Texts to US phones are on hold', ARRIVES);
   await expect(conversationPane(page).getByRole('button', { name: 'Send' })).toHaveCount(0);
   await expect(messageBox(page)).toHaveCount(0);
 
@@ -112,6 +112,46 @@ test('an internal note stays in the team and shows on the contact timeline', asy
 
   await page.goto(`/contacts/${contact.id}`);
   await expect(timeline(page).getByText('Finance approved terms')).toBeVisible(ARRIVES);
+});
+
+test('a note added while the thread is still loading shows once it has loaded', async ({
+  page,
+}) => {
+  await signUp(page);
+  await setSandbox(page, 'approved', 'approved');
+  const contact = await createContactApi(page, 'Ravi Menon', phonePool()());
+  await grantConsent(page, contact.id, 'sms');
+  // As on a slow connection: the thread's first page is read on the server before the note is
+  // stored, and reaches the page only after it is. (In development React mounts twice, so the
+  // first request may be dropped for a second one: every read before the note is held.)
+  let isStored = false;
+  let stored = () => {};
+  const noteStored = new Promise<void>((resolve) => {
+    stored = () => {
+      isStored = true;
+      resolve();
+    };
+  });
+  await page.route('**/api/v1/conversations/*/items*', async (route) => {
+    if (isStored) return route.continue();
+    const response = await route.fetch();
+    await noteStored;
+    // A request the page dropped meanwhile cannot be answered any more.
+    return route.fulfill({ response }).catch(() => undefined);
+  });
+
+  await openInbox(page, contact.id, 'sms');
+  await conversationPane(page).getByRole('tab', { name: 'Internal note' }).click();
+  await conversationPane(page)
+    .getByRole('textbox', { name: 'Note' })
+    .fill('Call after the board meets');
+  const saved = page.waitForResponse(
+    (response) => response.request().method() === 'POST' && /\/notes$/.test(response.url()),
+  );
+  await conversationPane(page).getByRole('button', { name: 'Add note' }).click();
+  expect((await saved).status()).toBe(201);
+  stored();
+  await expect(bubble(page, 'Call after the board meets')).toBeVisible(ARRIVES);
 });
 
 test('a contact without consent can be given it from the composer', async ({ page }) => {

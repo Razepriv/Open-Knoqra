@@ -22,13 +22,17 @@ const BEARER = /\bBearer\s+\S+/gi;
 const EMAIL = /(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+/g;
 const INTL_PHONE = /\+[\d\s.\-()]*\d/g;
 const GROUPED_PHONE = /(?:\(\d{3}\)[\s.-]?|\b\d{3}[\s.-])\d{3}[\s.-]\d{4}\b/g;
+/** An invitation link's token: a bearer secret in the path (`/invite/<url-safe token>`). */
+const INVITE_TOKEN = /(\/|%2F)invite(\/|%2F)[A-Za-z0-9_-]{16,}/gi;
+/** The same token as a query value (`?invite=<token>`, from the sign-up link). */
+const INVITE_QUERY = /([?&]invite=)[A-Za-z0-9_-]{16,}/gi;
 const DIGIT_RUN = /\b\d{7,}\b/g;
 
 function digitCount(text: string): number {
   return text.replace(/\D/g, '').length;
 }
 
-/** Replaces emails, phone numbers, bearer tokens and Drizzle's `params:` tail with markers. */
+/** Replaces emails, phone numbers, bearer tokens, invitation link tokens and Drizzle's `params:` tail with markers. */
 export function scrubText(input: string): string {
   const text =
     input.length > MAX_SCRUB_LENGTH ? `${input.slice(0, MAX_SCRUB_LENGTH)}…[truncated]` : input;
@@ -36,6 +40,8 @@ export function scrubText(input: string): string {
   const head = at === -1 ? text : text.slice(0, at);
   const cleaned = head
     .replace(BEARER, 'Bearer [redacted]')
+    .replace(INVITE_TOKEN, '$1invite$2[token]')
+    .replace(INVITE_QUERY, '$1[token]')
     .replace(EMAIL, '[email]')
     .replace(INTL_PHONE, (m) => (digitCount(m) >= 7 ? '[phone]' : m))
     .replace(GROUPED_PHONE, '[phone]')

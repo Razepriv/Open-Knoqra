@@ -587,6 +587,18 @@ describe('keywords', () => {
     });
   });
 
+  it('a START applied long after it was sent does not undo a later STOP', async () => {
+    const phone = nextPhone();
+    await inbound(orgA, phone, 'STOP');
+    const sent = new Date(Date.now() - 60 * 60_000).toISOString();
+    await inbound(orgA, phone, 'START', { occurredAt: sent });
+    const ct = await contactByPhone(orgA, phone);
+    expect(await smsPermission(orgA, ct?.id as string)).toMatchObject({
+      status: 'opted_out',
+      source: 'inbound_stop',
+    });
+  });
+
   /** An inbound-created contact, then marked do not contact through the M1 endpoint. */
   async function dncContact(): Promise<{ phone: string; id: string }> {
     const phone = nextPhone();
@@ -697,6 +709,122 @@ describe('WhatsApp window', () => {
     expect(conv?.unreadCount).toBe(2);
     expect(conv?.lastMessagePreview).toBe('first');
     expect(ct?.sourceDetail).toBe('Inbound WhatsApp');
+  });
+});
+
+type ConversationJson = {
+  id: string;
+  contact: { id: string; displayName: string; phone: string };
+  composer: { mode: string; reason: string };
+};
+
+async function conversationApi(org: Org, id: string): Promise<ConversationJson | null> {
+  const r = await get(`/api/v1/conversations/${id}`, org.cookie);
+  return ((await r.json()) as Envelope<ConversationJson>).data;
+}
+
+const permissionEventsOf = (org: Org, contactId: string) =>
+  tenant(org, (tx) =>
+    tx.select().from(contactPermissionEvent).where(eq(contactPermissionEvent.contactId, contactId)),
+  );
+
+describe('inbound SMS from a short code or sender ID', () => {
+  it.each([
+    ['a US short code', '22395', 'Your Step verification code is 481920'],
+    ['an alphanumeric sender ID', 'VK-HDFCBK', 'OTP 552901 for your HDFC login'],
+  ])('%s creates one receive-only conversation with the message', async (_name, from, text) => {
+    const providerMessageId = pmid();
+    const { rawEventId, msg } = await inbound(orgA, from, text, { providerMessageId });
+    expect(msg?.ack).toHaveBeenCalledTimes(1);
+    expect(msg?.retry).not.toHaveBeenCalled();
+    expect((await rawRow(rawEventId))?.processedAt).toBeInstanceOf(Date);
+
+    const holders = await contactsByPhone(orgA, from);
+    expect(holders).toHaveLength(1);
+    const ct = holders[0];
+    expect(ct).toMatchObject({ displayName: from, source: 'inbound', sourceDetail: 'Inbound SMS' });
+    const convs = await conversationsOf(orgA, ct?.id as string);
+    expect(convs).toHaveLength(1);
+    expect(convs[0]).toMatchObject({
+      channel: 'sms',
+      unreadCount: 1,
+      lastMessagePreview: text,
+      lastMessageDirection: 'inbound',
+    });
+    const msgs = await messagesByProviderId(orgA, providerMessageId);
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]).toMatchObject({ body: text, direction: 'inbound', status: 'received' });
+
+    // The Desk and the app see the sender as the contact's address, and a composer that cannot send.
+    const json = await conversationApi(orgA, convs[0]?.id as string);
+    expect(json?.contact).toMatchObject({ displayName: from, phone: from });
+    expect(json?.composer).toMatchObject({ mode: 'blocked', reason: 'sender_id' });
+  });
+
+  it('a second text from the same short code lands in the same conversation', async () => {
+    const first = pmid();
+    const second = pmid();
+    await inbound(orgA, '78156', 'Code 111111', { providerMessageId: first });
+    await inbound(orgA, '78156', 'Code 222222', { providerMessageId: second });
+    const holders = await contactsByPhone(orgA, '78156');
+    expect(holders).toHaveLength(1);
+    const convs = await conversationsOf(orgA, holders[0]?.id as string);
+    expect(convs).toHaveLength(1);
+    expect(convs[0]).toMatchObject({ unreadCount: 2, lastMessagePreview: 'Code 222222' });
+    const [a] = await messagesByProviderId(orgA, first);
+    const [b] = await messagesByProviderId(orgA, second);
+    expect(a?.conversationId).toBe(convs[0]?.id);
+    expect(b?.conversationId).toBe(convs[0]?.id);
+  });
+
+  it('a STOP or START from a short code changes no consent', async () => {
+    await inbound(orgA, '33445', 'STOP');
+    await inbound(orgA, '33445', 'START');
+    const ct = await contactByPhone(orgA, '33445');
+    expect(ct).toBeDefined();
+    expect(await permissionEventsOf(orgA, ct?.id as string)).toHaveLength(0);
+    const kinds = (await timelineOf(orgA, ct?.id as string)).map((t) => t.kind);
+    expect(kinds).not.toContain('consent');
+  });
+
+  it('a STOP from a sender ID merged into a phone contact leaves that contact consent alone', async () => {
+    await inbound(orgA, 'ACMEBANK', 'Welcome');
+    const sender = await contactByPhone(orgA, 'ACMEBANK');
+    const phone = nextPhone();
+    const [target] = await tenant(orgA, (tx) =>
+      tx
+        .insert(contact)
+        .values({ organizationId: orgA.orgId, displayName: 'Acme Bank', phoneE164: phone })
+        .returning(),
+    );
+    await withAdminDb((db) =>
+      db
+        .update(contact)
+        .set({ mergedIntoId: target?.id })
+        .where(and(eq(contact.id, sender?.id as string), eq(contact.organizationId, orgA.orgId))),
+    );
+    await inbound(orgA, 'ACMEBANK', 'STOP');
+    expect(await permissionEventsOf(orgA, target?.id as string)).toHaveLength(0);
+  });
+
+  it.each([
+    ['punctuation', '!!!'],
+    ['one letter', 'x'],
+    ['a too-long number', '123456789'],
+  ])('a sender that is %s is still dropped', async (_name, from) => {
+    const providerMessageId = pmid();
+    const { rawEventId, msg } = await inbound(orgA, from, 'junk', { providerMessageId });
+    expect(msg?.ack).toHaveBeenCalledTimes(1);
+    expect((await rawRow(rawEventId))?.processedAt).toBeInstanceOf(Date);
+    expect(await messagesByProviderId(orgA, providerMessageId)).toHaveLength(0);
+    expect(await contactsByPhone(orgA, from)).toHaveLength(0);
+  });
+
+  it('a WhatsApp message from a short code is dropped: WhatsApp senders are phone numbers', async () => {
+    const providerMessageId = pmid();
+    await inbound(orgA, '44556', 'hi', { providerMessageId, channel: 'whatsapp' });
+    expect(await messagesByProviderId(orgA, providerMessageId)).toHaveLength(0);
+    expect(await contactsByPhone(orgA, '44556')).toHaveLength(0);
   });
 });
 

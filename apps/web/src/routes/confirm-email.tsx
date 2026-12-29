@@ -8,6 +8,7 @@ import { AuthSkeleton } from '../components/skeletons/auth-skeleton';
  * Signed in or not: the person may open the email on another device.
  */
 export const Route = createFileRoute('/confirm-email')({
+  staticData: { title: 'Confirm your email' },
   validateSearch: (search: Record<string, unknown>): { token?: string } =>
     typeof search.token === 'string' && search.token ? { token: search.token } : {},
   pendingComponent: () => <AuthSkeleton route="confirm-email" />,

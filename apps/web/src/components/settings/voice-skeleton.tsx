@@ -1,3 +1,4 @@
+import { editionProvidesNumbers } from '../../lib/setup-steps';
 import { SkeletonBlock, SkeletonGroup, SkeletonLines } from '../calls/call-skeletons';
 import { SettingsSection } from './section';
 
@@ -14,10 +15,21 @@ export const CONNECTORS_SECTION = {
     'Connect the telephony provider your calls and numbers go through. A workspace uses one at a time.',
 };
 
+/**
+ * The section's heading where the workspace's numbers come from the edition (`PhoneLine` other than
+ * `own_provider`): no provider to connect, so the description says where calls and texts run.
+ */
+export const EDITION_NUMBERS_SECTION = {
+  ...CONNECTORS_SECTION,
+  description: 'Calls and texts in this workspace run on numbers from KNOQRA.',
+};
+
 /** The whole Connectors section while the signed-in account (and so the role) is still loading. */
 export function VoiceSectionSkeleton() {
+  // Where the edition provides numbers, most workspaces have no provider of their own to connect.
+  const section = editionProvidesNumbers() ? EDITION_NUMBERS_SECTION : CONNECTORS_SECTION;
   return (
-    <SettingsSection {...CONNECTORS_SECTION}>
+    <SettingsSection {...section}>
       <VoiceSkeleton />
     </SettingsSection>
   );

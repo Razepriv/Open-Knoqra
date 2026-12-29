@@ -179,6 +179,7 @@
                   "otto_upgrade_required",
                   "invalid_api_key",
                   "send_blocked",
+                  "not_textable",
                   "send_paused",
                   "template_required",
                   "duplicate_template",
@@ -189,6 +190,7 @@
                   "needs_review",
                   "call_in_progress",
                   "spend_blocked",
+                  "price_changed",
                   "invalid_state",
                   "outcome_exists",
                   "number_not_owned",
@@ -203,9 +205,17 @@
                   "license_required",
                   "license_invalid",
                   "invalid_password",
+                  "invalid_two_factor_code",
                   "sole_owner_with_members",
                   "admin_two_factor_required",
                   "reauth_required",
+                  "session_not_fresh",
+                  "search_timeout",
+                  "seats_full",
+                  "invite_invalid",
+                  "seat_lapsed",
+                  "recording_consent_required",
+                  "recording_unavailable",
                   "outside_calling_window",
                   "daily_call_cap",
                   "us_call_confirmation_required"
@@ -306,6 +316,40 @@
         },
         "required": ["name"]
       },
+      "TwoFactorStepUpOpened": {
+        "type": "object",
+        "properties": {
+          "token": {
+            "type": "string",
+            "description": "Send it as the `x-knoqra-step-up` header with the change it opens. It works once, for that change on this session, within `expiresInSeconds`."
+          },
+          "expiresInSeconds": {
+            "type": "integer"
+          }
+        },
+        "required": ["token", "expiresInSeconds"]
+      },
+      "TwoFactorStepUp": {
+        "type": "object",
+        "properties": {
+          "action": {
+            "type": "string",
+            "enum": ["disable", "generate-backup-codes", "add-passkey", "admin-reset"],
+            "description": "The one change the token opens: `disable` (turn two-factor off), `generate-backup-codes` (new backup codes), `add-passkey` (`POST /api/auth/passkey/confirm-password`, the first step of adding a passkey) or `admin-reset` (KNOQRA Cloud: a platform admin resetting another account)."
+          },
+          "password": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "A code from the authenticator app (six digits) or a backup code, checked as at sign-in. A backup code is used up. Left out only by someone who signed in with their last backup code in the last 15 minutes and now asks for new backup codes."
+          }
+        },
+        "required": ["action", "password"]
+      },
       "AccountDeleted": {
         "type": "object",
         "properties": {
@@ -323,6 +367,11 @@
             "type": "string",
             "minLength": 1,
             "maxLength": 1024
+          },
+          "code": {
+            "type": "string",
+            "maxLength": 64,
+            "description": "With two-factor on, while the server asks for it (ACCOUNT_DELETE_TWO_FACTOR): a code from the authenticator app (six digits) or a backup code, checked as at sign-in. A backup code is used up. Ignored otherwise."
           }
         },
         "required": ["password"]
@@ -463,6 +512,7 @@
                         "otto_upgrade_required",
                         "invalid_api_key",
                         "send_blocked",
+                        "not_textable",
                         "send_paused",
                         "template_required",
                         "duplicate_template",
@@ -473,6 +523,7 @@
                         "needs_review",
                         "call_in_progress",
                         "spend_blocked",
+                        "price_changed",
                         "invalid_state",
                         "outcome_exists",
                         "number_not_owned",
@@ -487,9 +538,17 @@
                         "license_required",
                         "license_invalid",
                         "invalid_password",
+                        "invalid_two_factor_code",
                         "sole_owner_with_members",
                         "admin_two_factor_required",
                         "reauth_required",
+                        "session_not_fresh",
+                        "search_timeout",
+                        "seats_full",
+                        "invite_invalid",
+                        "seat_lapsed",
+                        "recording_consent_required",
+                        "recording_unavailable",
                         "outside_calling_window",
                         "daily_call_cap",
                         "us_call_confirmation_required"
@@ -566,7 +625,8 @@
           },
           "phoneE164": {
             "type": "string",
-            "example": "+12025550123"
+            "example": "+12025550123",
+            "description": "The phone number in E.164. For texts from a short code or sender ID (receive only), the sender as received, such as 22395 or GOOGLE, with no leading +."
           },
           "timezone": {
             "type": ["string", "null"]
@@ -1308,6 +1368,332 @@
         },
         "required": ["url"]
       },
+      "CallQueue": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/QueueItem"
+            }
+          },
+          "left": {
+            "type": "object",
+            "properties": {
+              "noConsent": {
+                "type": "number"
+              },
+              "wrongNumber": {
+                "type": "number"
+              },
+              "coolingDown": {
+                "type": "number"
+              },
+              "closedHours": {
+                "type": "number"
+              }
+            },
+            "required": ["noConsent", "wrongNumber", "coolingDown", "closedHours"]
+          }
+        },
+        "required": ["items", "left"]
+      },
+      "QueueItem": {
+        "type": "object",
+        "properties": {
+          "contactId": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "company": {
+            "type": ["string", "null"]
+          },
+          "phoneE164": {
+            "type": "string"
+          },
+          "timezone": {
+            "type": ["string", "null"]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "score": {
+            "type": "number"
+          },
+          "priority": {
+            "type": "string",
+            "enum": ["now", "today", "later"]
+          },
+          "reasons": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Why, strongest first."
+          },
+          "callableNow": {
+            "type": "boolean"
+          },
+          "opensAt": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "needsReview": {
+            "type": "boolean"
+          },
+          "dueTask": {
+            "type": ["object", "null"],
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "title": {
+                "type": "string"
+              },
+              "dueAt": {
+                "type": ["string", "null"],
+                "format": "date-time"
+              }
+            },
+            "required": ["id", "title", "dueAt"]
+          }
+        },
+        "required": [
+          "contactId",
+          "displayName",
+          "company",
+          "phoneE164",
+          "timezone",
+          "tags",
+          "score",
+          "priority",
+          "reasons",
+          "callableNow",
+          "opensAt",
+          "needsReview",
+          "dueTask"
+        ]
+      },
+      "DialSession": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["ready", "running", "done", "cancelled"]
+          },
+          "source": {
+            "type": "string",
+            "enum": ["desk", "agent"]
+          },
+          "createdAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "startedAt": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "finishedAt": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "counts": {
+            "type": "object",
+            "properties": {
+              "total": {
+                "type": "integer"
+              },
+              "pending": {
+                "type": "integer"
+              },
+              "calling": {
+                "type": "integer"
+              },
+              "done": {
+                "type": "integer"
+              },
+              "skipped": {
+                "type": "integer"
+              }
+            },
+            "required": ["total", "pending", "calling", "done", "skipped"]
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DialSessionItem"
+            }
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "status",
+          "source",
+          "createdAt",
+          "startedAt",
+          "finishedAt",
+          "counts"
+        ]
+      },
+      "DialSessionItem": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "position": {
+            "type": "integer"
+          },
+          "status": {
+            "type": "string",
+            "enum": ["pending", "calling", "done", "skipped"]
+          },
+          "callId": {
+            "type": ["string", "null"]
+          },
+          "note": {
+            "type": ["string", "null"]
+          },
+          "contact": {
+            "$ref": "#/components/schemas/DialContact"
+          }
+        },
+        "required": ["id", "position", "status", "callId", "note", "contact"]
+      },
+      "DialContact": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "displayName": {
+            "type": "string"
+          },
+          "company": {
+            "type": ["string", "null"]
+          },
+          "phoneE164": {
+            "type": "string"
+          },
+          "timezone": {
+            "type": ["string", "null"]
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        },
+        "required": ["id", "displayName", "company", "phoneE164", "timezone", "tags"]
+      },
+      "CreateDialSession": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120
+          },
+          "contactIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^ct_[0-9a-f]{32}$"
+            },
+            "minItems": 1,
+            "maxItems": 200
+          },
+          "fromQueue": {
+            "type": "object",
+            "properties": {
+              "limit": {
+                "type": "integer",
+                "minimum": 1,
+                "maximum": 200
+              }
+            },
+            "required": ["limit"]
+          }
+        }
+      },
+      "DialSessionList": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DialSession"
+            }
+          }
+        },
+        "required": ["items"]
+      },
+      "AddDialSessionItems": {
+        "type": "object",
+        "properties": {
+          "contactIds": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^ct_[0-9a-f]{32}$"
+            },
+            "minItems": 1,
+            "maxItems": 200
+          }
+        },
+        "required": ["contactIds"]
+      },
+      "DialNext": {
+        "type": "object",
+        "properties": {
+          "item": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/DialSessionItem"
+              },
+              {
+                "type": ["object", "null"]
+              }
+            ]
+          },
+          "session": {
+            "$ref": "#/components/schemas/DialSession"
+          }
+        },
+        "required": ["item", "session"]
+      },
+      "CompleteDialItem": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": ["done", "skipped"]
+          },
+          "callId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "note": {
+            "type": "string",
+            "maxLength": 200
+          }
+        },
+        "required": ["status"]
+      },
       "TodaySummary": {
         "type": "object",
         "properties": {
@@ -1584,6 +1970,13 @@
           },
           "liveEnabled": {
             "type": "boolean"
+          },
+          "holdsEverySend": {
+            "type": "boolean"
+          },
+          "holdReason": {
+            "type": ["string", "null"],
+            "enum": ["registration_pending", "registration_rejected", "live_disabled", null]
           }
         },
         "required": [
@@ -1593,7 +1986,9 @@
           "address",
           "registrationStatus",
           "sandbox",
-          "liveEnabled"
+          "liveEnabled",
+          "holdsEverySend",
+          "holdReason"
         ]
       },
       "SandboxSenders": {
@@ -1972,6 +2367,134 @@
           },
           "needsFields": {
             "type": "boolean"
+          },
+          "sendFields": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageTemplateSendField"
+            }
+          },
+          "unsupportedFields": {
+            "type": "boolean"
+          },
+          "parts": {
+            "$ref": "#/components/schemas/TemplateParts"
+          },
+          "draft": {
+            "type": ["object", "null"],
+            "properties": {
+              "name": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "category": {
+                "type": "string",
+                "enum": ["utility", "marketing"]
+              },
+              "language": {
+                "type": "string",
+                "maxLength": 10
+              },
+              "header": {
+                "type": ["object", "null"],
+                "properties": {
+                  "text": {
+                    "type": "string",
+                    "maxLength": 200
+                  },
+                  "example": {
+                    "type": ["string", "null"],
+                    "maxLength": 400
+                  }
+                },
+                "required": ["text"]
+              },
+              "body": {
+                "type": "string",
+                "maxLength": 2000
+              },
+              "examples": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "maxLength": 400
+                },
+                "default": {}
+              },
+              "footer": {
+                "type": ["string", "null"],
+                "maxLength": 200
+              },
+              "buttons": {
+                "type": "array",
+                "items": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": ["url"]
+                        },
+                        "text": {
+                          "type": "string",
+                          "maxLength": 100
+                        },
+                        "url": {
+                          "type": "string",
+                          "maxLength": 2100
+                        },
+                        "example": {
+                          "type": ["string", "null"],
+                          "maxLength": 400
+                        }
+                      },
+                      "required": ["type", "text", "url"]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": ["phone"]
+                        },
+                        "text": {
+                          "type": "string",
+                          "maxLength": 100
+                        },
+                        "phone": {
+                          "type": "string",
+                          "maxLength": 20
+                        }
+                      },
+                      "required": ["type", "text", "phone"]
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "type": {
+                          "type": "string",
+                          "enum": ["quick_reply"]
+                        },
+                        "text": {
+                          "type": "string",
+                          "maxLength": 100
+                        }
+                      },
+                      "required": ["type", "text"]
+                    }
+                  ]
+                },
+                "maxItems": 10
+              }
+            },
+            "required": ["name", "category", "language", "header", "body", "footer", "buttons"]
+          },
+          "canEdit": {
+            "type": "boolean"
+          },
+          "onWhatsApp": {
+            "type": "boolean"
           }
         },
         "required": [
@@ -1990,8 +2513,143 @@
           "whatsappRejectionReason",
           "whatsappQuality",
           "whatsappSyncedAt",
-          "needsFields"
+          "needsFields",
+          "sendFields",
+          "unsupportedFields",
+          "parts",
+          "draft",
+          "canEdit",
+          "onWhatsApp"
         ]
+      },
+      "MessageTemplateSendField": {
+        "type": "object",
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "part": {
+            "type": "string",
+            "enum": ["header", "body", "button"]
+          },
+          "label": {
+            "type": "string"
+          },
+          "example": {
+            "type": ["string", "null"]
+          },
+          "maxLength": {
+            "type": "integer"
+          },
+          "linkPrefix": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["key", "part", "label", "example", "maxLength", "linkPrefix"]
+      },
+      "TemplateParts": {
+        "type": ["object", "null"],
+        "properties": {
+          "header": {
+            "anyOf": [
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": ["text"]
+                  },
+                  "text": {
+                    "type": "string"
+                  }
+                },
+                "required": ["kind", "text"]
+              },
+              {
+                "type": "object",
+                "properties": {
+                  "kind": {
+                    "type": "string",
+                    "enum": ["image", "video", "document", "location"]
+                  }
+                },
+                "required": ["kind"]
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "footer": {
+            "type": ["string", "null"]
+          },
+          "buttons": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["url"]
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "url": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "text", "url"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["phone"]
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "phone": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "text", "phone"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["quick_reply"]
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "text"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["other"]
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["type", "text"]
+                }
+              ]
+            }
+          }
+        },
+        "required": ["header", "footer", "buttons"]
       },
       "CreateMessageTemplate": {
         "type": "object",
@@ -2040,6 +2698,302 @@
         },
         "required": ["result", "items"]
       },
+      "WhatsAppTemplateCheck": {
+        "type": "object",
+        "properties": {
+          "problems": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": ["field", "message"]
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "field": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": ["field", "message"]
+            }
+          },
+          "metaName": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "parts": {
+            "$ref": "#/components/schemas/TemplateParts"
+          },
+          "editsLeft": {
+            "type": ["integer", "null"]
+          },
+          "writesLeft": {
+            "type": "integer"
+          }
+        },
+        "required": ["problems", "warnings", "metaName", "body", "parts", "editsLeft", "writesLeft"]
+      },
+      "WhatsAppTemplateCheckRequest": {
+        "type": "object",
+        "properties": {
+          "draft": {
+            "$ref": "#/components/schemas/WhatsAppTemplateDraft"
+          },
+          "templateId": {
+            "type": "string",
+            "maxLength": 64
+          }
+        },
+        "required": ["draft"]
+      },
+      "WhatsAppTemplateDraft": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "category": {
+            "type": "string",
+            "enum": ["utility", "marketing"]
+          },
+          "language": {
+            "type": "string",
+            "maxLength": 10
+          },
+          "header": {
+            "type": ["object", "null"],
+            "properties": {
+              "text": {
+                "type": "string",
+                "maxLength": 200
+              },
+              "example": {
+                "type": ["string", "null"],
+                "maxLength": 400
+              }
+            },
+            "required": ["text"]
+          },
+          "body": {
+            "type": "string",
+            "maxLength": 2000
+          },
+          "examples": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 400
+            },
+            "default": {}
+          },
+          "footer": {
+            "type": ["string", "null"],
+            "maxLength": 200
+          },
+          "buttons": {
+            "type": "array",
+            "items": {
+              "oneOf": [
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["url"]
+                    },
+                    "text": {
+                      "type": "string",
+                      "maxLength": 100
+                    },
+                    "url": {
+                      "type": "string",
+                      "maxLength": 2100
+                    },
+                    "example": {
+                      "type": ["string", "null"],
+                      "maxLength": 400
+                    }
+                  },
+                  "required": ["type", "text", "url"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["phone"]
+                    },
+                    "text": {
+                      "type": "string",
+                      "maxLength": 100
+                    },
+                    "phone": {
+                      "type": "string",
+                      "maxLength": 20
+                    }
+                  },
+                  "required": ["type", "text", "phone"]
+                },
+                {
+                  "type": "object",
+                  "properties": {
+                    "type": {
+                      "type": "string",
+                      "enum": ["quick_reply"]
+                    },
+                    "text": {
+                      "type": "string",
+                      "maxLength": 100
+                    }
+                  },
+                  "required": ["type", "text"]
+                }
+              ]
+            },
+            "maxItems": 10
+          }
+        },
+        "required": ["name", "category", "language", "header", "body", "footer", "buttons"]
+      },
+      "WhatsAppStarterOffer": {
+        "type": "object",
+        "properties": {
+          "canAdd": {
+            "type": "boolean"
+          },
+          "connected": {
+            "type": "boolean"
+          },
+          "live": {
+            "type": "boolean"
+          },
+          "business": {
+            "type": "string"
+          },
+          "starters": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "enum": ["missed_call", "follow_up", "hello", "continue_chat"]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "category": {
+                  "type": "string",
+                  "enum": ["utility", "marketing"]
+                },
+                "before": {
+                  "type": "string"
+                },
+                "after": {
+                  "type": "string"
+                },
+                "note": {
+                  "type": "string"
+                },
+                "needs": {
+                  "type": ["string", "null"],
+                  "enum": ["live", "website", null]
+                },
+                "reachesUs": {
+                  "type": "boolean"
+                },
+                "present": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "key",
+                "name",
+                "category",
+                "before",
+                "after",
+                "note",
+                "needs",
+                "reachesUs",
+                "present"
+              ]
+            }
+          }
+        },
+        "required": ["canAdd", "connected", "live", "business", "starters"]
+      },
+      "WhatsAppStartersResult": {
+        "type": "object",
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "key": {
+                  "type": "string",
+                  "enum": ["missed_call", "follow_up", "hello", "continue_chat"]
+                },
+                "name": {
+                  "type": "string"
+                },
+                "outcome": {
+                  "type": "string",
+                  "enum": ["added", "skipped", "failed"]
+                },
+                "message": {
+                  "type": ["string", "null"]
+                },
+                "template": {
+                  "$ref": "#/components/schemas/MessageTemplate"
+                }
+              },
+              "required": ["key", "name", "outcome", "message"]
+            }
+          }
+        },
+        "required": ["results"]
+      },
+      "WhatsAppStartersRequest": {
+        "type": "object",
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["missed_call", "follow_up", "hello", "continue_chat"]
+            },
+            "minItems": 1,
+            "maxItems": 4
+          },
+          "business": {
+            "type": "string",
+            "maxLength": 200
+          },
+          "website": {
+            "type": ["string", "null"],
+            "maxLength": 500
+          }
+        },
+        "required": ["keys", "business"]
+      },
       "ConversationPage": {
         "type": "object",
         "properties": {
@@ -2075,7 +3029,8 @@
                 "type": "string"
               },
               "phone": {
-                "type": "string"
+                "type": "string",
+                "description": "The phone number in E.164. For texts from a short code or sender ID (receive only), the sender as received, such as 22395 or GOOGLE, with no leading +."
               },
               "company": {
                 "type": ["string", "null"]
@@ -2140,7 +3095,8 @@
               "registration_pending",
               "registration_rejected",
               "live_disabled",
-              "window_closed"
+              "window_closed",
+              "sender_id"
             ]
           },
           "windowExpiresAt": {
@@ -2340,6 +3296,9 @@
           },
           "replyable": {
             "type": "boolean"
+          },
+          "templateParts": {
+            "$ref": "#/components/schemas/TemplateParts"
           }
         },
         "required": [
@@ -2360,7 +3319,8 @@
           "attachments",
           "reactions",
           "replyTo",
-          "replyable"
+          "replyable",
+          "templateParts"
         ]
       },
       "MessageAttachment": {
@@ -2486,6 +3446,87 @@
         },
         "required": ["body"]
       },
+      "MessageSearchPage": {
+        "type": "object",
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MessageSearchHit"
+            }
+          },
+          "nextCursor": {
+            "type": ["string", "null"]
+          }
+        },
+        "required": ["items", "nextCursor"]
+      },
+      "MessageSearchHit": {
+        "type": "object",
+        "properties": {
+          "messageId": {
+            "type": "string"
+          },
+          "conversationId": {
+            "type": "string"
+          },
+          "channel": {
+            "type": "string",
+            "enum": ["sms", "whatsapp"]
+          },
+          "direction": {
+            "type": "string",
+            "enum": ["inbound", "outbound"]
+          },
+          "occurredAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "snippet": {
+            "type": "string"
+          },
+          "match": {
+            "type": ["object", "null"],
+            "properties": {
+              "start": {
+                "type": "integer"
+              },
+              "length": {
+                "type": "integer"
+              }
+            },
+            "required": ["start", "length"]
+          },
+          "contact": {
+            "type": "object",
+            "properties": {
+              "id": {
+                "type": "string"
+              },
+              "displayName": {
+                "type": "string"
+              },
+              "phone": {
+                "type": "string"
+              },
+              "company": {
+                "type": ["string", "null"]
+              }
+            },
+            "required": ["id", "displayName", "phone", "company"]
+          }
+        },
+        "required": [
+          "messageId",
+          "conversationId",
+          "channel",
+          "direction",
+          "occurredAt",
+          "snippet",
+          "match",
+          "contact"
+        ]
+      },
       "SendMessage": {
         "type": "object",
         "properties": {
@@ -2503,6 +3544,18 @@
             "minLength": 1,
             "maxLength": 64
           },
+          "templateFields": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 4000
+            }
+          },
+          "expectedPriceMicros": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 1000000000
+          },
           "attachmentId": {
             "type": "string",
             "minLength": 1,
@@ -2515,6 +3568,42 @@
           }
         },
         "required": ["clientMessageId"]
+      },
+      "TemplatePreview": {
+        "type": "object",
+        "properties": {
+          "body": {
+            "type": "string"
+          },
+          "parts": {
+            "$ref": "#/components/schemas/TemplateParts"
+          },
+          "priceMicros": {
+            "type": "integer"
+          },
+          "mayBeIncluded": {
+            "type": "boolean"
+          }
+        },
+        "required": ["body", "parts", "priceMicros", "mayBeIncluded"]
+      },
+      "PreviewTemplateMessage": {
+        "type": "object",
+        "properties": {
+          "templateId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64
+          },
+          "templateFields": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 4000
+            }
+          }
+        },
+        "required": ["templateId"]
       },
       "SetReaction": {
         "type": "object",
@@ -3784,7 +4873,14 @@
               },
               "numberType": {
                 "type": "string",
-                "enum": ["landline", "mobile", "mobile_or_landline", "toll_free", "special"]
+                "enum": [
+                  "landline",
+                  "mobile",
+                  "mobile_or_landline",
+                  "toll_free",
+                  "special",
+                  "high_cost"
+                ]
               },
               "priceMicrosPerMinute": {
                 "type": "integer"
@@ -3916,7 +5012,8 @@
               "busy",
               "no_answer",
               "canceled"
-            ]
+            ],
+            "description": "The call state. The final states are completed, failed, busy, no_answer and canceled. An inbound call that ended with no answeredAt is a missed call, whichever final state it ended in (an unanswered inbound call usually ends canceled or no_answer, at the time the caller hung up): show it as Missed."
           },
           "contact": {
             "$ref": "#/components/schemas/CallContact"
@@ -3933,7 +5030,8 @@
           },
           "answeredAt": {
             "type": ["string", "null"],
-            "format": "date-time"
+            "format": "date-time",
+            "description": "When the call was answered, or null when it never was. A final inbound call with no answer is a missed call."
           },
           "endedAt": {
             "type": ["string", "null"],
@@ -4073,6 +5171,7 @@
                   "otto_upgrade_required",
                   "invalid_api_key",
                   "send_blocked",
+                  "not_textable",
                   "send_paused",
                   "template_required",
                   "duplicate_template",
@@ -4083,6 +5182,7 @@
                   "needs_review",
                   "call_in_progress",
                   "spend_blocked",
+                  "price_changed",
                   "invalid_state",
                   "outcome_exists",
                   "number_not_owned",
@@ -4097,9 +5197,17 @@
                   "license_required",
                   "license_invalid",
                   "invalid_password",
+                  "invalid_two_factor_code",
                   "sole_owner_with_members",
                   "admin_two_factor_required",
                   "reauth_required",
+                  "session_not_fresh",
+                  "search_timeout",
+                  "seats_full",
+                  "invite_invalid",
+                  "seat_lapsed",
+                  "recording_consent_required",
+                  "recording_unavailable",
                   "outside_calling_window",
                   "daily_call_cap",
                   "us_call_confirmation_required"
@@ -4133,6 +5241,10 @@
           "attestation": {
             "type": "string",
             "enum": ["recipient_requested", "business_line"]
+          },
+          "dialItemId": {
+            "type": "string",
+            "pattern": "^di_[0-9a-f]{32}$"
           },
           "idempotencyKey": {
             "type": "string",
@@ -4224,6 +5336,10 @@
           "transcript": {
             "type": ["string", "null"]
           },
+          "audioUrl": {
+            "type": ["string", "null"],
+            "description": "A short-lived signed link that plays the message (relative to the API’s origin, no session needed, about 15 minutes; list again for a fresh one), or null when no audio was kept."
+          },
           "listenedAt": {
             "type": ["string", "null"],
             "format": "date-time"
@@ -4240,6 +5356,7 @@
           "fromE164",
           "durationSeconds",
           "transcript",
+          "audioUrl",
           "listenedAt",
           "createdAt"
         ]
@@ -4576,7 +5693,7 @@
       "delete": {
         "tags": ["account"],
         "summary": "Delete the signed-in user's account",
-        "description": "Confirmed with the password. A workspace the user is the only member of is closed: its data is deleted and the payment and ledger records the law requires are kept, anonymised. In a workspace with another owner the data stays and the user leaves. Every session ends.",
+        "description": "Confirmed with the password and, with two-factor on while the server asks for it (ACCOUNT_DELETE_TWO_FACTOR), a code from the authenticator app or a backup code. A client that can ask for the code sends the header `x-knoqra-delete-code: 1`; it changes only the wording of the answer when the code is missing. A workspace the user is the only member of is closed: its data is deleted and the payment and ledger records the law requires are kept, anonymised. In a workspace with another owner the data stays and the user leaves. Every session ends.",
         "security": [
           {
             "session": []
@@ -4613,7 +5730,7 @@
             }
           },
           "400": {
-            "description": "Wrong password",
+            "description": "Wrong password (invalid_password), or two-factor is on and the code is missing or not right (invalid_two_factor_code)",
             "content": {
               "application/json": {
                 "schema": {
@@ -4633,7 +5750,17 @@
             }
           },
           "409": {
-            "description": "The user is the only owner of a workspace other people use",
+            "description": "The user is the only owner of a workspace other people use, or a workspace changed during the deletion",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many tries, or too many wrong two-factor codes in a row",
             "content": {
               "application/json": {
                 "schema": {
@@ -4644,6 +5771,99 @@
           },
           "502": {
             "description": "A subscription could not be cancelled; nothing was deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/me/two-factor/step-up": {
+      "post": {
+        "tags": ["account"],
+        "summary": "Confirm a two-factor change with the password and a current code",
+        "description": "With two-factor on, turning it off, making new backup codes and adding a passkey need a code typed for that one change while the server asks for it (TWO_FACTOR_STEP_UP): Better Auth then answers 403 `TWO_FACTOR_CODE_REQUIRED`. This checks the password and a code from the authenticator app or a backup code, as at sign-in (the same lock after too many wrong codes), and returns a short-lived token for that change, this session and this client only. The authenticator code used to sign in, or at an earlier step-up, is refused while it is still valid.",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TwoFactorStepUp"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The change may go ahead once, with the token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/TwoFactorStepUpOpened"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Wrong password (invalid_password), or the code is missing, not right or was just used (invalid_two_factor_code)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "This session was signed in without two-factor; sign in again with a code (reauth_required). Or, for adding a passkey, the sign-in is too old to finish one; sign in again (session_not_fresh)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Two-factor sign-in is off for this account (invalid_state)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many tries, or too many wrong two-factor codes in a row",
             "content": {
               "application/json": {
                 "schema": {
@@ -5301,6 +6521,16 @@
           },
           "401": {
             "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "A connected app cannot change the number of a contact with a consent record",
             "content": {
               "application/json": {
                 "schema": {
@@ -6253,7 +7483,7 @@
             }
           },
           "422": {
-            "description": "Self merge, or a contact that is merged or archived",
+            "description": "Self merge, a contact that is merged or archived, or a phone contact merged into a short code or sender ID",
             "content": {
               "application/json": {
                 "schema": {
@@ -7552,6 +8782,770 @@
           },
           "503": {
             "description": "Keys cannot be stored on this server",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/queue": {
+      "get": {
+        "tags": ["queue"],
+        "summary": "Who to call next, ranked, with the reason for each",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 200,
+              "default": 25
+            },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "enum": ["true", "false"],
+              "default": "false"
+            },
+            "required": false,
+            "name": "includeClosed",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ranked call queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/CallQueue"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions": {
+      "post": {
+        "tags": ["dialer"],
+        "summary": "Prepare a power dialer session from contacts or from the call queue",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateDialSession"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSession"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body, or no contact can be called",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": ["dialer"],
+        "summary": "Your recent power dialer sessions",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sessions, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSessionList"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions/{id}": {
+      "get": {
+        "tags": ["dialer"],
+        "summary": "One session with its contacts in call order",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^ds_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSession"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions/{id}/items": {
+      "post": {
+        "tags": ["dialer"],
+        "summary": "Add contacts to the end of a session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^ds_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AddDialSessionItems"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSession"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions/{id}/cancel": {
+      "post": {
+        "tags": ["dialer"],
+        "summary": "Cancel a session",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^ds_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSession"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions/{id}/start": {
+      "post": {
+        "tags": ["dialer"],
+        "summary": "Start running a session (Desk only)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^ds_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSession"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions/{id}/next": {
+      "post": {
+        "tags": ["dialer"],
+        "summary": "Take the next contact to call, or the one still in progress (Desk only)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^ds_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The contact to call, or null when the list is finished",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialNext"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/dial-sessions/{id}/items/{itemId}/complete": {
+      "post": {
+        "tags": ["dialer"],
+        "summary": "Mark the contact in progress as called or skipped (Desk only)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^ds_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "pattern": "^di_[0-9a-f]{32}$"
+            },
+            "required": true,
+            "name": "itemId",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CompleteDialItem"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/DialSession"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session or token",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Not allowed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The session is not in a state that allows this",
             "content": {
               "application/json": {
                 "schema": {
@@ -8949,6 +10943,598 @@
         }
       }
     },
+    "/api/v1/messaging/templates/whatsapp/check": {
+      "post": {
+        "tags": ["messaging"],
+        "summary": "Check a WhatsApp template against Meta's rules before submitting it (owners and admins)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhatsAppTemplateCheckRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WhatsAppTemplateCheck"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid body",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only owners and admins can write WhatsApp templates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messaging/templates/whatsapp": {
+      "post": {
+        "tags": ["messaging"],
+        "summary": "Submit a new WhatsApp template to Meta for review (owners and admins)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhatsAppTemplateDraft"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Submitted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/MessageTemplate"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The template breaks one of Meta's rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only owners and admins can write WhatsApp templates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such template in the active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No live WhatsApp number, the name is taken, or the template is in review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "WhatsApp refused the template",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Today's template changes are used up, or Meta's limit on changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "WhatsApp could not be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messaging/templates/whatsapp/starters": {
+      "get": {
+        "tags": ["messaging"],
+        "summary": "The starter WhatsApp templates offered once WhatsApp is connected",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The offer",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WhatsAppStarterOffer"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": ["messaging"],
+        "summary": "Add the starter WhatsApp templates an owner or admin picked",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhatsAppStartersRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "What happened to each starter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/WhatsAppStartersResult"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "A business name or website that cannot be used",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only owners and admins can write WhatsApp templates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No WhatsApp number connected",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/messaging/templates/{id}/whatsapp": {
+      "put": {
+        "tags": ["messaging"],
+        "summary": "Change a WhatsApp template; Meta reviews it again (owners and admins)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/WhatsAppTemplateDraft"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/MessageTemplate"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The template breaks one of Meta's rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only owners and admins can write WhatsApp templates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such template in the active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No live WhatsApp number, the name is taken, or the template is in review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "WhatsApp refused the template",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Today's template changes are used up, or Meta's limit on changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "WhatsApp could not be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": ["messaging"],
+        "summary": "Delete a WhatsApp template at Meta and archive it (owners and admins)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/MessageTemplate"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The template breaks one of Meta's rules",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Only owners and admins can write WhatsApp templates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such template in the active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No live WhatsApp number, the name is taken, or the template is in review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "WhatsApp refused the template",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Today's template changes are used up, or Meta's limit on changes",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "WhatsApp could not be reached",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conversations": {
       "get": {
         "tags": ["conversations"],
@@ -9491,6 +12077,121 @@
         }
       }
     },
+    "/api/v1/search/messages": {
+      "get": {
+        "tags": ["conversations"],
+        "summary": "Messages of the active organization whose text holds the words searched for, newest first",
+        "description": "A case-insensitive substring of the message text (SMS and WhatsApp, both ways), at least 3 characters. Internal notes are not searched. Each hit names its conversation and contact.",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 3,
+              "maxLength": 100
+            },
+            "required": true,
+            "name": "q",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 50,
+              "default": 20
+            },
+            "required": false,
+            "name": "limit",
+            "in": "query"
+          },
+          {
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            },
+            "required": false,
+            "name": "cursor",
+            "in": "query"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Matching messages",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/MessageSearchPage"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Fewer than 3 characters, an unsafe character or an invalid cursor",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many searches",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The search took too long",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/conversations/{id}/messages": {
       "post": {
         "tags": ["conversations"],
@@ -9602,7 +12303,7 @@
             }
           },
           "409": {
-            "description": "No active organization",
+            "description": "No active organization, or the template's price is not the one shown (price_changed)",
             "content": {
               "application/json": {
                 "schema": {
@@ -9623,6 +12324,120 @@
           },
           "429": {
             "description": "Too many requests",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/conversations/{id}/messages/preview": {
+      "post": {
+        "tags": ["conversations"],
+        "summary": "The template message a send would make now, and its price (nothing is sent or held)",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "parameters": [
+          {
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64
+            },
+            "required": true,
+            "name": "id",
+            "in": "path"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PreviewTemplateMessage"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The message as it would be sent",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "$ref": "#/components/schemas/TemplatePreview"
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Body failed validation",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "402": {
+            "description": "Not used: a preview holds nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such conversation or template in the active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The send would be refused: blocked, paused, or a value is missing or wrong",
             "content": {
               "application/json": {
                 "schema": {
@@ -12737,6 +15552,62 @@
         }
       }
     },
+    "/api/v1/calls/ringing": {
+      "get": {
+        "tags": ["calls"],
+        "summary": "The workspace's inbound calls that still ring and nobody else answered",
+        "description": "Every member's phone line rings for the workspace's inbound calls, but the call's record names one member until someone answers it. A line that rings looks up the record here before it answers through `POST /calls/{id}/answer`, and picks the one whose caller rings on it: two calls can ring at once. Only calls from the last two minutes count, newest first, at most 10.",
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The ringing calls, newest first (empty when none rings)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "data": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/Call"
+                      }
+                    },
+                    "error": {
+                      "type": "null"
+                    }
+                  },
+                  "required": ["data", "error"]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "No valid session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "No active organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/calls/{id}": {
       "get": {
         "tags": ["calls"],
@@ -12908,7 +15779,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Answered call",
+            "description": "Answered call. Answering again before it connects (the same user) returns it unchanged",
             "content": {
               "application/json": {
                 "schema": {
@@ -12957,7 +15828,7 @@
             }
           },
           "409": {
-            "description": "Not a ringing inbound call, another call is active, or no active organization",
+            "description": "Not a ringing inbound call, answered by someone else, another call is active, or no active organization",
             "content": {
               "application/json": {
                 "schema": {

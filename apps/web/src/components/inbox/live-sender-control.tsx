@@ -14,6 +14,7 @@ import {
   liveSenderStatus,
   showLiveSender,
 } from '../../lib/inbox-format';
+import { usRegistrationLabel } from '../../lib/sms-status';
 import { focusRing, textPill } from '../../lib/ui-classes';
 import { useVoiceConnection } from '../../lib/voice-connection';
 import { isOwnerOrAdmin } from '../../lib/wallet-form';
@@ -26,6 +27,11 @@ export const REGISTRATION_LABEL: Record<RegistrationStatus, string> = {
   approved: 'Approved',
   rejected: 'Rejected',
 };
+
+/** A sender's registration in words: SMS names the US registration, WhatsApp Meta's approval. */
+export function registrationLabel(channel: InboxChannel, status: RegistrationStatus): string {
+  return channel === 'sms' ? usRegistrationLabel(status) : REGISTRATION_LABEL[status];
+}
 
 const select = `h-[30px] min-w-0 flex-1 cursor-pointer rounded-full border border-[color:var(--pillBorder)] bg-[color:var(--pill)] px-3 text-[12.5px] text-[color:var(--text)] [box-shadow:var(--pillShadow)] ${focusRing}`;
 
@@ -114,7 +120,7 @@ function LiveSenderForm({
         </select>
       </div>
       <p className="text-[12px] text-[color:var(--muted)] leading-[1.35]">
-        {current ? `${REGISTRATION_LABEL[current.registrationStatus]}. ` : ''}
+        {current ? `${registrationLabel(channel, current.registrationStatus)}. ` : ''}
         {liveSenderStatus(channel).note}
       </p>
       <div className="flex items-center gap-2">

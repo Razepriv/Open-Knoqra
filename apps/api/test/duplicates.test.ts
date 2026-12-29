@@ -560,6 +560,81 @@ describe('POST merge', () => {
     expect(merged.tags.slice(0, 15)).toEqual(tags('a'));
   });
 
+  describe('a short code or sender ID contact', () => {
+    // Inbound texts from a short code or sender ID make a contact whose phone_e164 holds the
+    // sender as received, never with a leading `+`. Only ingest creates them, so insert directly.
+    async function mkSender(name: string, address: string): Promise<ContactJson> {
+      const [row] = await withAppDb((db) =>
+        withTenant(db, orgA, (tx) =>
+          tx
+            .insert(contact)
+            .values({
+              organizationId: orgA,
+              displayName: name,
+              phoneE164: address,
+              source: 'inbound',
+            })
+            .returning(),
+        ),
+      );
+      if (!row) throw new Error('sender insert returned no row');
+      return { ...row, archivedAt: null, mergedIntoId: null } as unknown as ContactJson;
+    }
+    const senderAddress = () => `S${crypto.randomUUID().slice(0, 8)}`;
+
+    it('refuses to keep the sender and fold a phone contact into it, and changes nothing', async () => {
+      const name = uniqueName('Amazon');
+      const person = await mk(cookieA, { displayName: name });
+      const sender = await mkSender(name, senderAddress());
+      await post(`/api/v1/contacts/${person.id}/notes`, cookieA, { body: 'Person note' });
+
+      const r = await merge(cookieA, sender.id, person.id);
+      expect(r.status).toBe(422);
+      expect(((await r.json()) as Envelope<null>).error).toEqual({
+        code: 'validation_error',
+        message:
+          'Keep the contact with the phone number. Open that one and merge this sender into it.',
+      });
+      const row = await rowOf(person.id);
+      expect(row?.mergedIntoId).toBeNull();
+      expect(row?.archivedAt).toBeNull();
+      expect((await timeline(cookieA, person.id)).some((i) => i.body === 'Person note')).toBe(true);
+      const log = (await audits(orgA)).find(
+        (e) => e.action === 'contact.merge' && e.entityId === sender.id,
+      );
+      expect(log).toMatchObject({
+        outcome: 'denied',
+        metadata: { reason: 'target_sender_id', sourceId: person.id },
+      });
+    });
+
+    it('still folds the sender into the phone contact', async () => {
+      const name = uniqueName('Amazon');
+      const person = await mk(cookieA, { displayName: name });
+      const sender = await mkSender(name, senderAddress());
+      const r = await merge(cookieA, person.id, sender.id);
+      expect(r.status).toBe(200);
+      expect((await data<ContactJson>(r)).id).toBe(person.id);
+      expect((await rowOf(sender.id))?.mergedIntoId).toBe(person.id);
+    });
+
+    it('still merges two sender contacts', async () => {
+      const name = uniqueName('Codes');
+      const kept = await mkSender(name, senderAddress());
+      const folded = await mkSender(name, senderAddress());
+      expect((await merge(cookieA, kept.id, folded.id)).status).toBe(200);
+      expect((await rowOf(folded.id))?.mergedIntoId).toBe(kept.id);
+    });
+
+    it('leaves two phone contacts merging both ways', async () => {
+      const a = await mk(cookieA, { displayName: uniqueName('Phones A') });
+      const b = await mk(cookieA, { displayName: uniqueName('Phones B') });
+      const c = await mk(cookieA, { displayName: uniqueName('Phones C') });
+      expect((await merge(cookieA, a.id, b.id)).status).toBe(200);
+      expect((await merge(cookieA, c.id, a.id)).status).toBe(200);
+    });
+  });
+
   it('refuses self, merged and archived contacts, and bad ids', async () => {
     const a = await mk(cookieA, { displayName: uniqueName('Refuse A') });
     const b = await mk(cookieA, { displayName: uniqueName('Refuse B') });

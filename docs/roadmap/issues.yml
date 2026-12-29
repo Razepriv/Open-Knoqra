@@ -1229,19 +1229,24 @@ issues:
       ## Context
 
       Below 1024px the Inbox stacks the thread list above the conversation, and the list's height
-      follows its row count. The outline cannot know that count, so content under the list moves
-      when it loads. `e2e/skeletons.spec.ts` measures CLS 0.25 on the list and 0.34 with a thread
-      open at 390px (the budget is 0.01). It records this as an annotation, not a failure.
+      follows its row count. The outline draws a fixed set of rows, as it cannot know that count,
+      so the list and the conversation below it move when the rows load. At 390px
+      `e2e/skeletons.spec.ts` measures CLS 0.27 to 0.46 on the list and with a thread open, against
+      a budget of 0.01. It is larger when the rows and the conversation land in the same frame.
+      The spec holds both pages to 0.6 (a `knownShift` entry), so a larger shift still fails, and
+      `docs/quality.md` lists the shift under "Skeletons: known shifts".
 
       ## Scope
 
       - Decide the phone layout: a list with a fixed, scrolling height, or the list and the open
         thread as separate views
-      - Make the outline match, and turn the spec annotation into an assertion
+      - Make the outline match, and remove the Inbox's `knownShift` entries and its row in
+        `docs/quality.md`
 
       ## Acceptance criteria
 
       - [ ] Phone Inbox CLS at most 0.01 in `e2e/skeletons.spec.ts`, list and open thread
+      - [ ] No `knownShift` entry left for the Inbox
 
       ## Spec reference
 
@@ -1678,3 +1683,38 @@ issues:
       ## Acceptance criteria
 
       - [ ] Two quick toggles never show a reverted state, including on a slow server
+  - title: Today shifts as the week grid loads
+    milestone: M6 Hardening
+    labels:
+      - type:bug
+      - area:web
+      - priority:p2
+      - phase:1
+      - status:needs-design
+    body: |
+      ## Context
+
+      Today's week grid has one row per person this week, and its outline draws one person row,
+      so the widgets below the grid move down a row (46px) for each person past the first when it
+      loads. `e2e/skeletons.spec.ts` holds Today to the shift this causes in its seeded week of two
+      people (`knownShift`: 0.02 at 1440, 0.03 at 390), and `docs/quality.md` lists it under
+      "Skeletons: known shifts". The phone Inbox has its own issue, "Phone Inbox shifts as the
+      thread list loads".
+
+      The outline cannot draw the row count of the last load: the Desk keeps no query cache
+      between page loads, and the spec opens each page in a fresh browser context.
+
+      ## Scope
+
+      - Decide how the grid keeps its height before its rows arrive: a fixed height with the rows
+        scrolling inside it, or a place on the page where its growth moves nothing below it
+      - Make the outline match, and remove Today's `knownShift` entries and its row in
+        `docs/quality.md`
+      - Remove the `belowList` exemption on Today's `widget` anchor in `e2e/skeletons.spec.ts`:
+        while it is there, the spec does not check the first widget's y against its outline
+
+      ## Acceptance criteria
+
+      - [ ] Today loads with CLS at most 0.01 in `e2e/skeletons.spec.ts`, at 1440 and 390
+      - [ ] No `knownShift` entry left for Today
+      - [ ] Today's `widget` anchor has no `belowList`, so its y is checked again

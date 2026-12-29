@@ -1,5 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
-import { openOwnTelnyxForm, PROVIDES_NUMBERS } from './edition';
+import { PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 import { PIPELINE } from './usage-helpers';
 import { CALLER_ID_TAKEN } from './voice-helpers';
@@ -30,8 +30,28 @@ test.afterEach(async ({ page }) => {
 });
 
 async function connectTelnyx(page: Page): Promise<void> {
-  // The wizard's connect step, or Settings > Connectors where the edition provides numbers.
-  const form = await openOwnTelnyxForm(page);
+  if (PROVIDES_NUMBERS) {
+    // The Desk offers no connector form to a workspace without its own provider account there (it
+    // points to a KNOQRA number): save the workspace's own account through the API instead.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const response = await page.request.put('/api/v1/connectors/telnyx', {
+        data: {
+          apiKey: 'KEY0123456789ABCDEFtestonly',
+          connectionId: 'conn-test',
+          callerIdE164: randomCallerId(),
+        },
+      });
+      if (response.status() === 409) continue;
+      expect(response.ok(), `Saving the Telnyx connection answered ${response.status()}`).toBe(
+        true,
+      );
+      return;
+    }
+    throw new Error(`${CALLER_ID_TAKEN} Every caller id tried was claimed by another workspace.`);
+  }
+  // The wizard's connect step.
+  await page.goto('/setup?step=connect');
+  const form = page;
   await form.getByLabel('API key').fill('KEY0123456789ABCDEFtestonly');
   await form.getByLabel('Credential connection id').fill('conn-test');
   const taken = form.getByText(CALLER_ID_TAKEN);

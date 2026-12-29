@@ -1,8 +1,8 @@
 import { defaultComplianceTexts } from '@knoqra/core';
 import { describe, expect, it } from 'vitest';
 import type { ChannelStatus } from '../../lib/inbox';
-import { channelAction } from './channels-bar';
-import { registrationRequest } from './sms-enable-dialog';
+import { channelAction, memberNote, needsNumber, signupWithoutNumber } from './channels-bar';
+import { registrationRequest, smsEnableDescription } from './sms-enable-dialog';
 
 const channel = (patch: Partial<ChannelStatus>): ChannelStatus => ({
   channel: 'sms',
@@ -24,6 +24,74 @@ describe('channelAction', () => {
     expect(
       channelAction(channel({ enable: { available: false, reason: 'not_manager' } })),
     ).toBeNull();
+  });
+});
+
+describe('needsNumber', () => {
+  const noConnection = channel({ enable: { available: false, reason: 'no_connection' } });
+
+  it('sends a workspace without a number to get one, where the edition provides numbers', () => {
+    expect(needsNumber(noConnection, 'get_number')).toBe(true);
+    expect(needsNumber({ ...noConnection, channel: 'whatsapp' }, 'get_number')).toBe(true);
+  });
+
+  it('leaves the channel alone with an own provider, a number, or another reason', () => {
+    expect(needsNumber(noConnection, 'own_provider')).toBe(false);
+    expect(needsNumber(noConnection, 'edition_number')).toBe(false);
+    expect(needsNumber(channel({}), 'get_number')).toBe(false);
+    expect(
+      needsNumber(channel({ enable: { available: false, reason: 'not_manager' } }), 'get_number'),
+    ).toBe(false);
+    expect(needsNumber({ ...noConnection, state: 'live' }, 'get_number')).toBe(false);
+  });
+});
+
+describe('signupWithoutNumber', () => {
+  const noConnection = channel({ enable: { available: false, reason: 'no_connection' } });
+  const whatsapp = { ...noConnection, channel: 'whatsapp' as const };
+
+  it('lets WhatsApp start without a number where the edition signs it up itself', () => {
+    expect(signupWithoutNumber(whatsapp, 'get_number', true)).toBe(true);
+  });
+
+  it('keeps SMS, an edition without a signup, and any other case on its usual path', () => {
+    expect(signupWithoutNumber(noConnection, 'get_number', true)).toBe(false);
+    expect(signupWithoutNumber(whatsapp, 'get_number', false)).toBe(false);
+    expect(signupWithoutNumber(whatsapp, 'own_provider', true)).toBe(false);
+    expect(signupWithoutNumber({ ...whatsapp, state: 'pending' }, 'get_number', true)).toBe(false);
+    expect(
+      signupWithoutNumber(
+        { ...whatsapp, enable: { available: false, reason: 'not_manager' } },
+        'get_number',
+        true,
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('memberNote', () => {
+  const member = { available: false, reason: 'not_manager' } as const;
+
+  it('tells a member who can enable WhatsApp', () => {
+    expect(memberNote(channel({ channel: 'whatsapp', enable: member }))).toBe(
+      'Ask an owner or admin to enable WhatsApp.',
+    );
+  });
+
+  it('says nothing for a live WhatsApp, SMS, or an owner or admin', () => {
+    expect(memberNote(channel({ channel: 'whatsapp', state: 'live', enable: member }))).toBeNull();
+    expect(memberNote(channel({ enable: member }))).toBeNull();
+    expect(memberNote(channel({ channel: 'whatsapp' }))).toBeNull();
+  });
+});
+
+describe('smsEnableDescription', () => {
+  it('names the provider fee only for a workspace with its own provider account', () => {
+    expect(smsEnableDescription('own_provider')).toMatch(/billed by your phone provider/);
+    for (const line of ['get_number', 'edition_number'] as const) {
+      expect(smsEnableDescription(line)).not.toMatch(/provider/);
+      expect(smsEnableDescription(line)).toMatch(/Approval usually takes 1 to 3 business days/);
+    }
   });
 });
 

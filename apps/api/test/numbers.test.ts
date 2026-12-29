@@ -23,6 +23,7 @@ import {
   seedSyncedNumber,
   signUp,
   uniqueEmail,
+  usNumber,
   withAdminDb,
   withAppDb,
 } from './helpers';
@@ -501,9 +502,6 @@ describe('numbers on the telnyx provider', () => {
 });
 
 describe('numbers on Telnyx: inbound routes', () => {
-  const randomDigits = (n: number) =>
-    Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
-  const usNumber = () => `+1202555${randomDigits(4)}`;
   const routeOf = async (e164: string) =>
     (
       await withAdminDb((db) =>

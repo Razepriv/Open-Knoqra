@@ -147,19 +147,32 @@ interface ThreadItem {
   message?: { body: string; direction: string; providerMessageId: string | null; status: string };
 }
 
-/** The provider's id for our latest outbound message with this body, as the API stores it. */
+/**
+ * The provider's id for our latest outbound message with this body, as the API stores it. The
+ * API answers the send first and hands the message to the provider in the background, so the id
+ * can land a moment after the bubble shows: wait for it.
+ */
 export async function providerMessageIdFor(
   page: Page,
   conversationId: string,
   body: string,
 ): Promise<string> {
-  const data = await dataOf<{ items: ThreadItem[] }>(
-    await page.request.get(`/api/v1/conversations/${conversationId}/items`),
-  );
-  const found = data.items.find(
-    (item) => item.message?.direction === 'outbound' && item.message.body === body,
-  );
-  const id = found?.message?.providerMessageId;
+  let id: string | null | undefined;
+  await expect
+    .poll(
+      async () => {
+        const data = await dataOf<{ items: ThreadItem[] }>(
+          await page.request.get(`/api/v1/conversations/${conversationId}/items`),
+        );
+        const found = data.items.find(
+          (item) => item.message?.direction === 'outbound' && item.message.body === body,
+        );
+        id = found?.message?.providerMessageId;
+        return id ?? null;
+      },
+      { ...ARRIVES, message: 'No provider message id for that outbound message.' },
+    )
+    .not.toBeNull();
   if (!id) throw new Error('No provider message id for that outbound message.');
   return id;
 }

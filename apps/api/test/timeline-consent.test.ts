@@ -83,7 +83,9 @@ const permissions = async (cookie: string, id: string) =>
 const timeline = async (cookie: string, id: string, query = '') =>
   data<TimelinePage>(await get(`/api/v1/contacts/${id}/timeline${query}`, cookie));
 const audits = (orgId: string) =>
-  withAppDb((db) => withTenant(db, orgId, (tx) => tx.select().from(auditEvent)));
+  withAppDb((db) =>
+    withTenant(db, orgId, (tx) => tx.select().from(auditEvent).orderBy(auditEvent.createdAt)),
+  );
 
 const b64url = (s: string) => btoa(s).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 
@@ -736,9 +738,55 @@ describe('entries whose body is never shown', () => {
           ...(await digestSources(tx, { userId }, since)),
         ]),
       );
-      expect(sources.some((s) => s.text.includes('Call transcript'))).toBe(true);
+      // The entry says nothing without its body, so Otto does not see it at all.
+      expect(sources.some((s) => s.text.includes('Call transcript'))).toBe(false);
       expect(sources.some((s) => s.text.includes('Prefers mornings'))).toBe(true);
       expect(JSON.stringify(sources)).not.toContain('floor price');
+    }
+  });
+
+  it('does not let hidden entries use up the list limits of the digest or a contact brief', async () => {
+    const id = await newContact(cookieA);
+    const ownerId = (
+      (await (await get('/api/v1/me', cookieA)).json()) as Envelope<{ user: { id: string } }>
+    ).data?.user.id as string;
+    const base = Date.now() + 60_000;
+    const hidden = Array.from({ length: 25 }, (_, i) => ({
+      organizationId: orgA,
+      contactId: id,
+      kind: 'call' as const,
+      title: 'Call transcript',
+      body: null,
+      source: 'transcription',
+      refType: 'call_transcript',
+      refId: `cl_${crypto.randomUUID().replaceAll('-', '')}`,
+      occurredAt: new Date(base + i * 1000),
+    }));
+    await withAdminDb((db) =>
+      db.insert(timelineEvent).values([
+        ...hidden,
+        {
+          organizationId: orgA,
+          contactId: id,
+          kind: 'note' as const,
+          title: 'Note',
+          body: 'Older but visible',
+          source: 'desk',
+          // Older than the hidden entries, newer than every other event of this workspace.
+          occurredAt: new Date(base - 30_000),
+        },
+      ]),
+    );
+    const since = new Date(Date.now() - 3_600_000);
+    const sources = await withAppDb((db) =>
+      withTenant(db, orgA, async (tx) => ({
+        brief: await contactSources(tx, id, ownerId),
+        digest: await digestSources(tx, { userId: 'someone-else' }, since),
+      })),
+    );
+    for (const list of [sources.brief, sources.digest]) {
+      expect(list.some((s) => s.text.includes('Older but visible'))).toBe(true);
+      expect(list.some((s) => s.text.includes('Call transcript'))).toBe(false);
     }
   });
 });

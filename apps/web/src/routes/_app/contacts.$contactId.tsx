@@ -15,6 +15,7 @@ import {
   ContactViewSkeleton,
 } from '../../components/skeletons/contact360-skeleton';
 import { QueryStatePanel, StatePanel } from '../../components/states/state-panel';
+import { deskSlot } from '../../extensions';
 import { ApiError } from '../../lib/api';
 import {
   type TimelineFilter,
@@ -52,10 +53,15 @@ function ContactView({ contactId }: { contactId: string }) {
   const contact = useContact(contactId);
   const permissions = usePermissions(contactId);
   const [filter, setFilter] = useState<TimelineFilter>('all');
+  // Whether permissions have answered once, even with an error. A later refetch must not bring the
+  // outline back: with a failing request, the consent panel mounting retried it, the page went back
+  // to its outline and unmounted the panel, and that looped. The panel shows its own states.
+  const [permissionsSettled, setPermissionsSettled] = useState(false);
+  if (!permissions.isPending && !permissionsSettled) setPermissionsSettled(true);
 
   // Wait for permissions too (they load in parallel): the header pills and consent rows change
   // size when they arrive, which would shift the timeline and the ribbon after first paint.
-  if (contact.isPending || permissions.isPending) {
+  if (contact.isPending || (permissions.isPending && !permissionsSettled)) {
     // The header, timeline and Permissions ribbon in outline, so the columns are set before data.
     return (
       <>
@@ -95,6 +101,7 @@ function ContactView({ contactId }: { contactId: string }) {
 
   const data = contact.data;
   const readOnly = data.archivedAt !== null || data.mergedIntoId !== null;
+  const ContactPanel = deskSlot('ContactPanel');
   return (
     <div className={contact360Layout.view}>
       <BackToContacts />
@@ -109,8 +116,13 @@ function ContactView({ contactId }: { contactId: string }) {
       <PageRibbon label="Permissions">
         <Panel className="flex flex-1 flex-col gap-4 overflow-auto p-[18px]">
           <ConsentPanel contactId={contactId} contactName={data.displayName} readOnly={readOnly} />
+          {ContactPanel ? <ContactPanel contactId={contactId} readOnly={readOnly} /> : null}
           {readOnly ? null : (
-            <DuplicateCards contactId={contactId} contactName={data.displayName} />
+            <DuplicateCards
+              contactId={contactId}
+              contactName={data.displayName}
+              contactPhone={data.phoneE164}
+            />
           )}
           <Provenance contact={data} />
         </Panel>

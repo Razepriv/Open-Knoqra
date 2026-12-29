@@ -211,12 +211,19 @@ Create these once per environment, in Sentry's UI. Menu names change over time, 
 
 ### Uptime check
 
-Alerts, Create Alert, Uptime Monitor (or any HTTP monitor from another tool).
+Point an HTTP monitor at the API, the Desk and your website, if you run one. Sentry has one (Alerts,
+Create Alert, Uptime Monitor), and any other HTTP monitor works too.
 
-- Request: `GET https://<api-host>/api/health`
-- Interval: every 1 minute
-- Expect: HTTP `200` and a body containing `"status":"ok"`
-- Alert after 2 consecutive failures
+- Requests: `GET https://<api-host>/api/health`, `GET https://<desk-host>/` and your website's home page
+- Interval: every 1 minute, with a timeout of about 10 seconds. No answer counts as a failure
+- Expect: HTTP `200` after redirects, and for the health route a body containing `"status":"ok"`
+- Alert after 2 consecutive failures, and once more when it has passed 2 checks in a row again, so
+  a host that flaps doesn't send a pair of alerts every few minutes. One alert per incident, no
+  repeats while it stays down
+
+KNOQRA Cloud runs this check from a small scheduled Worker of its own, which emails the owner. A
+monitor that runs outside Cloudflare also catches an outage of Cloudflare itself, so it is worth
+keeping one as well.
 
 ### Error spike
 

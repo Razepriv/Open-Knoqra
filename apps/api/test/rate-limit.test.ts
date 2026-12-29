@@ -6,9 +6,12 @@ import {
   type MessagingProvider,
 } from '@knoqra/providers';
 import { and, eq } from 'drizzle-orm';
+import type { Context } from 'hono';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
-import { addressGroup, clientIp } from '../src/lib/rate-limit';
+import type { AppEnv } from '../src/lib/context';
+import { ErrorEnvelope } from '../src/lib/envelope';
+import { addressGroup, clientIp, RULES } from '../src/lib/rate-limit';
 import {
   api,
   BASE,
@@ -794,5 +797,61 @@ describe('usage rate limits', () => {
       expect(response.status, path).toBe(200);
     }
     for (const limiter of limiters) expect(limiter.keys).toEqual([]);
+  });
+});
+
+describe('session-free token pages', () => {
+  const at = (path: string) =>
+    ({
+      req: {
+        path,
+        raw: new Request(`${BASE}${path}`, { headers: { 'cf-connecting-ip': '203.0.113.7' } }),
+      },
+    }) as unknown as Context<AppEnv>;
+
+  it('keys by address group only, so every token shares one bucket', () => {
+    expect(RULES.public_token.key(at('/api/invite/aaaa'))).toBe('token-page:203.0.113.7');
+    expect(RULES.public_token.key(at('/api/invite/bbbb'))).toBe(
+      RULES.public_token.key(at('/api/invite/aaaa')),
+    );
+  });
+
+  it('keys invitation sending per user', () => {
+    const as = (userId: string) =>
+      ({
+        var: { tenant: { userId, orgId: 'org_x', role: 'owner' } },
+      }) as unknown as Context<AppEnv>;
+    expect(RULES.invite_send.key(as('user_a'))).toBe('invite:user_a');
+  });
+
+  it('lets editions answer seats_full, invite_invalid and seat_lapsed', () => {
+    for (const code of ['seats_full', 'invite_invalid', 'seat_lapsed']) {
+      expect(ErrorEnvelope.safeParse({ data: null, error: { code, message: 'x' } }).success).toBe(
+        true,
+      );
+    }
+  });
+});
+
+describe('message search rate limit', () => {
+  const SEARCH = '/api/v1/search/messages?q=invoice';
+  const getInit = (cookie: string) =>
+    ({ method: 'GET', headers: { cookie } }) satisfies RequestInit;
+
+  it('limits the 31st search by one person, and not a teammate or another workspace', async () => {
+    const u = await newUser('rl-search');
+    const limiter = fakeLimiter(30);
+    const target = envWith({ RL_MESSAGE_SEND: limiter.binding });
+    for (let i = 0; i < 30; i += 1) {
+      const { response } = await send(SEARCH, getInit(u.cookie), target);
+      expect(response.status).toBe(200);
+    }
+    await expectLimited((await send(SEARCH, getInit(u.cookie), target)).response);
+    expect(new Set(limiter.keys)).toEqual(new Set([`message-search:${u.orgId}:${u.userId}`]));
+
+    const mate = await signUpTeammate(u.orgId);
+    expect((await send(SEARCH, getInit(mate.cookie), target)).response.status).toBe(200);
+    const other = await newUser('rl-search-other');
+    expect((await send(SEARCH, getInit(other.cookie), target)).response.status).toBe(200);
   });
 });

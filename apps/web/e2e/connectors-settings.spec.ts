@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
+import { connectOwnTelnyx, PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 import { CALLER_ID_TAKEN, randomCallerId } from './voice-helpers';
 
@@ -30,7 +31,14 @@ async function saveTelnyx(page: Page, card: Locator, saved: Locator): Promise<vo
   throw new Error('Every caller id tried was claimed by another workspace.');
 }
 
+// Where the edition provides numbers, a workspace without a provider account of its own never sees
+// the connector forms: the form tests are the open-source build's, and that edition gets its own.
+const FORMS_SHOWN = !PROVIDES_NUMBERS;
+const FORMS_SKIP_REASON =
+  'Where the edition provides numbers, a new workspace gets the way to a KNOQRA number instead.';
+
 test('connect Telnyx, never see the key again, and disconnect it', async ({ page }) => {
+  test.skip(!FORMS_SHOWN, FORMS_SKIP_REASON);
   await signUp(page);
   await page.goto('/settings');
   const card = telnyx(page);
@@ -69,6 +77,7 @@ test('the connectors anchor opens on the Connectors card', async ({ page }) => {
 });
 
 test('required fields and a bad caller id are explained', async ({ page }) => {
+  test.skip(!FORMS_SHOWN, FORMS_SKIP_REASON);
   await signUp(page);
   await page.goto('/settings');
   const card = telnyx(page);
@@ -83,4 +92,25 @@ test('required fields and a bad caller id are explained', async ({ page }) => {
     card.getByText('Enter a full number with country code, like +1 202 555 0123.'),
   ).toBeVisible();
   await expect(card.getByText('Not connected')).toBeVisible();
+});
+
+test('a workspace without its own provider gets the way to a KNOQRA number, not a form', async ({
+  page,
+}) => {
+  test.skip(FORMS_SHOWN, 'The open-source build offers the connector forms (tests above).');
+  await signUp(page);
+  await page.goto('/settings#connectors');
+  const section = connectors(page);
+  await expect(section.getByText(/KNOQRA provides your business number/)).toBeVisible();
+  await expect(section.getByRole('link', { name: 'Get a KNOQRA number' })).toHaveAttribute(
+    'href',
+    '/numbers#get-a-number',
+  );
+  await expect(section.getByRole('region', { name: 'Telnyx' })).toHaveCount(0);
+  await expect(section.getByRole('button', { name: /^Connect / })).toHaveCount(0);
+  await expect(section).not.toContainText(/telephony provider|phone provider/i);
+
+  // A workspace whose own account is saved keeps its card, as before.
+  await connectOwnTelnyx(page);
+  await expect(telnyx(page).getByRole('button', { name: 'Disconnect Telnyx' })).toBeVisible();
 });

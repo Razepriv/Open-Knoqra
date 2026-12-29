@@ -3,6 +3,8 @@ import { SESSION_EXPIRES_IN_SECONDS } from '../auth/session-lifetime';
 import type { Env } from '../env';
 import { logger } from '../lib/logger';
 import {
+  MEMBERSHIP_ENDED_CODE,
+  REALTIME_CHECKED_HEADER,
   REALTIME_SESSION_CREATED_HEADER,
   REALTIME_SESSION_EXPIRES_HEADER,
   REALTIME_SESSION_HEADER,
@@ -33,6 +35,18 @@ interface EndedUser {
   until: number;
 }
 
+/**
+ * A user removed or paused here at `before`: an upgrade whose membership was checked by then is
+ * refused until `until`. Short, because a later upgrade is checked again by the Worker route.
+ */
+interface LeftUser {
+  before: number;
+  until: number;
+}
+
+/** How long a removal or pause refuses upgrades checked before it. */
+const LEFT_WINDOW_MS = 3 * 60 * 1000;
+
 /** Tag of the sockets one session opened. User ids never contain a colon. */
 const sessionTag = (sessionId: string) => `session:${sessionId}`;
 
@@ -40,6 +54,7 @@ const sessionTag = (sessionId: string) => `session:${sessionId}`;
 const ENDED_PREFIX = 'ended-';
 const endedSessionKey = (sessionId: string) => `${ENDED_PREFIX}session:${sessionId}`;
 const endedUserKey = (userId: string) => `${ENDED_PREFIX}user:${userId}`;
+const leftUserKey = (userId: string) => `${ENDED_PREFIX}left:${userId}`;
 
 /** `storage.delete` takes at most this many keys at once. */
 const DELETE_BATCH = 128;
@@ -88,6 +103,11 @@ export class OrgRealtime extends DurableObject<Env> {
     if (expiresAt <= Date.now()) return new Response('Session expired.', { status: 401 });
     if (await this.ended(userId, sessionId, createdAt)) {
       return new Response('Session ended.', { status: 401 });
+    }
+    // An upgrade without the stamp counts as checked long ago: refused while a removal is recent.
+    const checked = headerNumber(request, REALTIME_CHECKED_HEADER);
+    if (await this.left(userId, Number.isFinite(checked) ? checked : 0)) {
+      return new Response('Membership ended.', { status: 403 });
     }
 
     const { 0: client, 1: server } = new WebSocketPair();
@@ -146,6 +166,34 @@ export class OrgRealtime extends DurableObject<Env> {
     return endSockets(this.ctx.getWebSockets(userId).filter((ws) => !createdAfter(ws, before)));
   }
 
+  /**
+   * The user's membership here ended, or their seat was paused: closes their sockets with `code` and
+   * returns how many it closed. Also records the moment for a few minutes, so an upgrade the Worker
+   * checked before it, but that arrives after the close, is refused. An upgrade checked later goes
+   * through the Worker's membership and seat checks as usual, so a member added back, or whose seat
+   * returns, connects at once.
+   */
+  async disconnectUser(userId: string, code: number = MEMBERSHIP_ENDED_CODE): Promise<number> {
+    const key = leftUserKey(userId);
+    const known = await this.ctx.storage.get<LeftUser>(key);
+    const before = Math.max(known?.before ?? 0, Date.now());
+    await this.remember(key, { before, until: before + LEFT_WINDOW_MS } satisfies LeftUser);
+    let closed = 0;
+    for (const ws of this.ctx.getWebSockets(userId)) {
+      if (ws.readyState !== WebSocket.READY_STATE_OPEN) continue;
+      try {
+        ws.close(
+          code,
+          code === MEMBERSHIP_ENDED_CODE ? 'membership ended' : 'closed by the workspace',
+        );
+        closed += 1;
+      } catch {
+        // Already closing: nothing to do.
+      }
+    }
+    return closed;
+  }
+
   /** Removes the records whose sessions have all expired, then waits for the next one. */
   override async alarm(): Promise<void> {
     const now = Date.now();
@@ -186,8 +234,14 @@ export class OrgRealtime extends DurableObject<Env> {
     return user !== undefined && createdAt <= user.before;
   }
 
+  /** Whether the user was removed or paused here after the Worker checked this upgrade. */
+  private async left(userId: string, checkedAt: number): Promise<boolean> {
+    const record = await this.ctx.storage.get<LeftUser>(leftUserKey(userId));
+    return record !== undefined && record.until > Date.now() && checkedAt <= record.before;
+  }
+
   /** Stores a record and makes sure the alarm runs no later than its end. */
-  private async remember(key: string, record: EndedSession | EndedUser): Promise<void> {
+  private async remember(key: string, record: EndedSession | EndedUser | LeftUser): Promise<void> {
     await this.ctx.storage.put(key, record);
     const alarm = await this.ctx.storage.getAlarm();
     if (alarm === null || alarm > record.until) await this.ctx.storage.setAlarm(record.until);

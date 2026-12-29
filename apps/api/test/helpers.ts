@@ -19,6 +19,7 @@ import type { AppEnv } from '../src/lib/context';
 import { requestDb } from '../src/lib/db';
 import { lastFour, sealSecret, telnyxKeyAad } from '../src/lib/secret-envelope';
 import { tenant } from '../src/middleware/tenant';
+import { callsRoutes } from '../src/routes/calls';
 import { messagingSendersRoutes } from '../src/routes/messaging-senders';
 
 export const BASE = 'http://localhost:8787';
@@ -27,6 +28,20 @@ export const PASSWORD = 'correct-horse-battery-staple';
 /** A fresh address per call, so re-running the suite against the same database never collides. */
 export function uniqueEmail(local: string): string {
   return `${local}-${crypto.randomUUID().slice(0, 8)}@example.test`;
+}
+
+let nextUsNumber = Math.floor(Math.random() * 10_000);
+
+/**
+ * A US test number, +1 202 555 then four digits, that no earlier call in this test file returned:
+ * a counter from a random start. Four random digits each time gave one file the same number twice
+ * now and then, and a workspace cannot hold one number twice. The random start keeps a re-run
+ * against the same database off the numbers the last run left behind, most of the time.
+ */
+export function usNumber(): string {
+  const digits = String(nextUsNumber).padStart(4, '0');
+  nextUsNumber = (nextUsNumber + 1) % 10_000;
+  return `+1202555${digits}`;
 }
 
 export function api(path: string, init?: RequestInit): Promise<Response> {
@@ -276,4 +291,54 @@ export async function sendersRequest(
   const response = await app.request(path, init, bindings, ctx);
   await waitOnExecutionContext(ctx);
   return response;
+}
+
+/**
+ * POST /api/v1/calls/{id}/cancel through the call routes behind the real session chain, with
+ * `fetch` as the provider's fetch. `afterLegCheck` runs once, right after the route's first
+ * database transaction (its read of the call's provider leg) and before any other: the gap in
+ * which a queued provider event can bind the leg in production. When that read found no leg, the
+ * next transaction is the cancel's locked read.
+ */
+export async function cancelThroughRoutes(
+  cookie: string,
+  callId: string,
+  opts: { fetch?: typeof fetch; afterLegCheck?: () => Promise<void> } = {},
+): Promise<Response> {
+  const { fetch: fetchImpl, afterLegCheck } = opts;
+  const app = new OpenAPIHono<AppEnv>();
+  app.use('/api/v1/*', requestDb, requestAuth, tenant());
+  if (afterLegCheck) {
+    app.use('/api/v1/*', async (c, next) => {
+      c.set('db', afterFirstTransaction(c.var.db, afterLegCheck));
+      await next();
+    });
+  }
+  app.route('/', callsRoutes(fetchImpl ? { fetch: fetchImpl } : {}));
+  const ctx = createExecutionContext();
+  const response = await app.request(
+    `/api/v1/calls/${callId}/cancel`,
+    { method: 'POST', headers: { cookie, 'content-type': 'application/json' } },
+    env as unknown as Env,
+    ctx,
+  );
+  await waitOnExecutionContext(ctx);
+  return response;
+}
+
+/** `db`, with `then` run once, right after its first transaction ends. */
+function afterFirstTransaction(db: Database, then: () => Promise<void>): Database {
+  let pending: (() => Promise<void>) | null = then;
+  return new Proxy(db, {
+    get(target, property, receiver) {
+      if (property !== 'transaction') return Reflect.get(target, property, receiver);
+      return async (...args: Parameters<Database['transaction']>) => {
+        const result = await target.transaction(...args);
+        const run = pending;
+        pending = null;
+        if (run) await run();
+        return result;
+      };
+    },
+  });
 }

@@ -20,6 +20,19 @@ export type CallGuard = components['schemas']['CallGuard'];
 export type CallAttestation = CallGuard['attestations'][number];
 export type Voicemail = components['schemas']['Voicemail'];
 export type CallDirectionFilter = 'all' | 'outbound' | 'inbound';
+/** The History chips: Missed is the inbound calls nobody answered. */
+export type CallFilter = 'all' | 'missed' | 'inbound' | 'outbound';
+export const CALL_FILTERS: readonly { value: CallFilter; label: string }[] = [
+  { value: 'all', label: 'All' },
+  { value: 'missed', label: 'Missed' },
+  { value: 'inbound', label: 'Inbound' },
+  { value: 'outbound', label: 'Outbound' },
+];
+
+/** The list the server is asked for to fill a chip: Missed reads the inbound calls and filters. */
+export function directionFor(filter: CallFilter): CallDirectionFilter {
+  return filter === 'missed' ? 'inbound' : filter;
+}
 
 export const callsRoot = ['calls'] as const;
 export const callsListRoot = ['calls', 'list'] as const;
@@ -91,13 +104,17 @@ const RECENT_STATE_COPY: Record<Call['state'], string> = {
   canceled: 'Canceled',
 };
 
+/** An inbound call that ended and was never answered: a missed call. */
+export function isMissedCall(call: Call): boolean {
+  return call.direction === 'inbound' && call.answeredAt === null && isEndedCallState(call.state);
+}
+
 /**
  * How a call reads in Recents: `Completed · 2:14` once talked, `Missed` for an inbound call nobody
  * answered (as the contact timeline says), otherwise the state.
  */
 export function recentStateCopy(call: Call): string {
-  const answered = call.answeredAt !== null;
-  if (call.direction === 'inbound' && !answered && isEndedCallState(call.state)) return 'Missed';
+  if (isMissedCall(call)) return 'Missed';
   if (call.state === 'completed') return `Completed · ${formatDuration(call.billableSeconds ?? 0)}`;
   return RECENT_STATE_COPY[call.state];
 }
@@ -142,6 +159,7 @@ const ERROR_COPY: Record<string, string> = {
   connect_failed: 'Could not connect to the phone service. Try again in a moment.',
   dial_failed: 'The call could not be placed. Try again in a moment.',
   hangup_failed: 'The call could not be ended. Press Hang up to try again.',
+  answer_not_ready: 'This call is still connecting. Press Answer again in a moment, or decline it.',
   voice_not_configured: 'Calling is not set up for this workspace yet.',
   call_blocked: 'This contact cannot be called.',
   needs_review: 'Call consent is unknown. Confirm you may call this number.',
@@ -159,7 +177,7 @@ const ERROR_COPY: Record<string, string> = {
   internal_error: 'Something went wrong on our side. Try again in a moment.',
   rate_limited: 'Too many call attempts. Wait a minute and try again.',
   rate_unavailable:
-    "KNOQRA can't call this destination yet. Call rates lists the countries you can call.",
+    "This number can't be called from KNOQRA. Call rates lists the countries you can call.",
   outside_calling_window:
     "It's outside calling hours for this number: 8 a.m. to 8 p.m. their time. Try again later.",
   daily_call_cap: 'This number has had 3 call attempts in the last 24 hours. Try again later.',
@@ -294,10 +312,19 @@ export function secondsUntilCutOff(call: Pick<Call, 'cutOff' | 'state'>, now: Da
   return Number.isFinite(ms) ? Math.max(0, Math.ceil(ms / 1000)) : null;
 }
 
+/**
+ * The server's own words for a refusal (`forbidden`), since only the server knows why (a paused
+ * workspace, say), and `fallback` for any other failure.
+ */
+export function refusalMessage(error: unknown, fallback: string): string {
+  const refused = error instanceof ApiError && error.code === 'forbidden';
+  return refused && error.message ? error.message : fallback;
+}
+
 /** The copy for whatever a call mutation threw (ApiError and VoiceError both carry a `code`). */
 export function callErrorMessage(error: unknown, reason?: string): string {
   const code = (error as { code?: unknown } | null)?.code;
-  return callErrorCopy(typeof code === 'string' ? code : undefined, reason);
+  return refusalMessage(error, callErrorCopy(typeof code === 'string' ? code : undefined, reason));
 }
 
 // --- Queries ----------------------------------------------------------------------------------
@@ -360,6 +387,51 @@ export function useActiveCall() {
   });
 }
 
+/**
+ * The workspace's inbound calls that still ring and that nobody else answered, newest first. Every
+ * member's line rings for them, but a record names one member until someone answers, so the line
+ * looks them up here before it answers, and picks its own with `pickRingingCall`.
+ */
+export async function fetchRingingCalls(): Promise<Call[]> {
+  const result = await api.GET('/api/v1/calls/ringing');
+  if (result.data) return result.data.data;
+  throw new ApiError(
+    result.response.status,
+    result.error?.error?.message ?? 'Could not load the ringing calls.',
+    result.error?.error?.code,
+  );
+}
+
+const lastDigits = (n: string) => n.replace(/\D/g, '').slice(-10);
+
+/**
+ * Whether a ringing line's invite can be the call `record` describes: the same caller, or the
+ * number that was dialed (a ring that can't show the caller shows that), whenever both show a
+ * number. A blank or hidden number can't be told apart, so it never rules a record out.
+ */
+export function inviteMatchesCall(inviteFrom: string, record: Pick<Call, 'fromE164' | 'toE164'>) {
+  const ring = lastDigits(inviteFrom);
+  const caller = lastDigits(record.fromE164);
+  if (ring.length < 7 || caller.length < 7) return true;
+  return ring === caller || ring === lastDigits(record.toE164);
+}
+
+/**
+ * The call a line's invite rings for, among the workspace's ringing calls (two can ring at once):
+ * first one whose caller is the ring's own (both hidden counts), else the newest that can be it.
+ */
+export function pickRingingCall<T extends Pick<Call, 'fromE164' | 'toE164'>>(
+  inviteFrom: string,
+  calls: readonly T[],
+): T | null {
+  const ring = lastDigits(inviteFrom);
+  const shown = (n: string) => lastDigits(n).length >= 7;
+  const own = calls.find((c) =>
+    shown(inviteFrom) ? lastDigits(c.fromE164) === ring : !shown(c.fromE164),
+  );
+  return own ?? calls.find((c) => inviteMatchesCall(inviteFrom, c)) ?? null;
+}
+
 export function useCalls(direction: CallDirectionFilter) {
   return useInfiniteQuery({
     queryKey: callsListKey(direction),
@@ -406,6 +478,8 @@ export interface StartCallInput {
   reviewConfirmed?: boolean;
   /** The caller's reason for a US call without call consent, when the dial check asked for one. */
   attestation?: CallAttestation;
+  /** The power dialer item this call is for: the server binds the call to it. */
+  dialItemId?: string;
   /** Reuse the same key to retry one dial attempt safely; a fresh one is made when omitted. */
   idempotencyKey?: string;
 }
@@ -445,6 +519,7 @@ export function useStartCall() {
               ? {}
               : { reviewConfirmed: input.reviewConfirmed }),
             ...(input.attestation === undefined ? {} : { attestation: input.attestation }),
+            ...(input.dialItemId === undefined ? {} : { dialItemId: input.dialItemId }),
             idempotencyKey: input.idempotencyKey ?? crypto.randomUUID(),
           },
         }),

@@ -10,14 +10,15 @@ import {
   phoneNumber,
   providerCredential,
   providerNumberRoute,
+  smsRegistration as smsRegistrationTable,
   withTenant,
 } from '@knoqra/db';
 import type { NumbersProvider } from '@knoqra/providers';
 import { and, eq, inArray } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { app } from '../src/app';
+import { app, createApp } from '../src/app';
 import type { Env } from '../src/env';
-import { resolveRoute } from '../src/messaging/routing';
+import { dropReleasedRoute, resolveRoute } from '../src/messaging/routing';
 import { liveEnabled, refreshTelnyxSenders } from '../src/messaging/senders';
 import { syncNumbers } from '../src/services/numbers';
 import { sendableFor, smsRegistration } from '../src/services/sender-registration';
@@ -243,6 +244,95 @@ describe('messaging senders and sandbox', () => {
     });
   });
 
+  describe('what holds back every send (holdsEverySend, holdReason)', () => {
+    type Held = Sender & { holdsEverySend: boolean; holdReason: string | null };
+    /** The API with an edition that refuses US texting registration, as for KNOQRA numbers. */
+    const refusing = createApp([
+      {
+        name: 'refusing-edition',
+        smsRegistrationRefusal: async () => 'Not available on these numbers.',
+      },
+    ]);
+    const sendersWith = async (
+      cookie: string,
+      on: { request: typeof app.request } = app,
+      bindings: Env = env as unknown as Env,
+    ) => {
+      const init = { headers: { cookie } };
+      const r = await on.request('/api/v1/messaging/senders', init, bindings, executionContext);
+      expect(r.status).toBe(200);
+      return ((await r.json()) as Envelope<{ items: Held[] }>).data?.items ?? [];
+    };
+    const sandboxed = async (label: string, sms: string, whatsapp: string) => {
+      const cookie = await signUp(uniqueEmail(label), `Owner ${label}`);
+      expect((await put('/api/v1/messaging/sandbox', cookie, { sms, whatsapp })).status).toBe(200);
+      return cookie;
+    };
+
+    it('holds nothing back on a pending SMS sender, which still texts numbers abroad', async () => {
+      const cookie = await sandboxed('snd-hold-us', 'pending', 'pending');
+      const items = await sendersWith(cookie);
+      expect(bySms(items, 'sms')).toMatchObject({ holdsEverySend: false, holdReason: null });
+      // WhatsApp always waits for Meta's approval, whoever the message is to.
+      expect(bySms(items, 'whatsapp')).toMatchObject({
+        holdsEverySend: true,
+        holdReason: 'registration_pending',
+      });
+    });
+
+    it('holds back every text where the workspace may never register', async () => {
+      const cookie = await sandboxed('snd-hold-ro', 'pending', 'approved');
+      const items = await sendersWith(cookie, refusing);
+      expect(bySms(items, 'sms')).toMatchObject({
+        holdsEverySend: true,
+        holdReason: 'registration_pending',
+      });
+      expect(bySms(items, 'whatsapp')).toMatchObject({ holdsEverySend: false, holdReason: null });
+    });
+
+    it('holds nothing back on an approved SMS sender there, and names a rejection', async () => {
+      const approved = await sandboxed('snd-hold-ok', 'approved', 'rejected');
+      const items = await sendersWith(approved, refusing);
+      expect(bySms(items, 'sms')).toMatchObject({ holdsEverySend: false, holdReason: null });
+      expect(bySms(items, 'whatsapp')).toMatchObject({
+        holdsEverySend: true,
+        holdReason: 'registration_rejected',
+      });
+      const rejected = await sandboxed('snd-hold-rej', 'rejected', 'approved');
+      expect(bySms(await sendersWith(rejected, refusing), 'sms')).toMatchObject({
+        holdsEverySend: true,
+        holdReason: 'registration_rejected',
+      });
+    });
+
+    it('says live sending is off when nothing can reach the provider', async () => {
+      const cookie = await sandboxed('snd-hold-off', 'approved', 'approved');
+      // No fake webhook secret: the sandbox is not live here.
+      const off = { ...env, FAKE_WEBHOOK_SECRET: undefined } as unknown as Env;
+      for (const sender of await sendersWith(cookie, app, off)) {
+        expect(sender).toMatchObject({
+          liveEnabled: false,
+          holdsEverySend: true,
+          holdReason: 'live_disabled',
+        });
+      }
+    });
+
+    it('carries the fields on the sandbox answer too', async () => {
+      const cookie = await signUp(uniqueEmail('snd-hold-put'), 'Owner put');
+      const r = await put('/api/v1/messaging/sandbox', cookie, {
+        sms: 'approved',
+        whatsapp: 'pending',
+      });
+      const items = ((await r.json()) as Envelope<{ items: Held[] }>).data?.items ?? [];
+      expect(bySms(items, 'sms')).toMatchObject({ holdsEverySend: false, holdReason: null });
+      expect(bySms(items, 'whatsapp')).toMatchObject({
+        holdsEverySend: true,
+        holdReason: 'registration_pending',
+      });
+    });
+  });
+
   it('computes liveEnabled from provider, PROVIDER and the credential, ignoring the retired flags', () => {
     const base = env as unknown as Env;
     expect(liveEnabled('fake', 'sms', base, false)).toBe(true);
@@ -265,7 +355,12 @@ describe('messaging senders and sandbox', () => {
 });
 
 /** Sender numbers used only by this file; their telnyx routes are cleared before the run. */
-const LIVE_NUMBERS = Array.from({ length: 22 }, (_, i) => `+12025550${170 + i}`);
+// Routes are global, so each file claims its own numbers: 0170 to 0191 here, then 617-555-01xx for
+// the receive-only cases (other files rely on 0192 onwards having no route).
+const LIVE_NUMBERS = [
+  ...Array.from({ length: 22 }, (_, i) => `+12025550${170 + i}`),
+  ...Array.from({ length: 26 }, (_, i) => `+16175550${100 + i}`),
+];
 const num = (i: number) => LIVE_NUMBERS[i] as string;
 
 /** Telnyx selected for this deployment: the senders route only works there (ruling AI). */
@@ -362,9 +457,14 @@ describe('PUT /api/v1/messaging/senders/{channel}', () => {
       })),
   });
 
-  const syncAs = (orgId: string, provider: 'fake' | 'telnyx', numbers: NumbersProvider) =>
+  const syncAs = (
+    orgId: string,
+    provider: 'fake' | 'telnyx',
+    numbers: NumbersProvider,
+    opts: { receiveOnlySms?: boolean } = {},
+  ) =>
     withAppDb((db) =>
-      withTenant(db, orgId, (tx) => syncNumbers(tx, orgId, provider, numbers, new Date())),
+      withTenant(db, orgId, (tx) => syncNumbers(tx, orgId, provider, numbers, new Date(), opts)),
     );
 
   beforeAll(async () => {
@@ -1021,6 +1121,283 @@ describe('PUT /api/v1/messaging/senders/{channel}', () => {
       // The number still sends WhatsApp, so it becomes the WhatsApp sender; SMS is gone.
       expect((await connectionsOf(orgId)).map((c) => c.channel)).toEqual(['whatsapp']);
       expect(await resolveWith('sms', number)).toBeNull();
+    });
+
+    describe('a workspace that may not register for US texting (receive-only SMS)', () => {
+      const smsOf = async (orgId: string) =>
+        (await connectionsOf(orgId))
+          .filter((c) => c.channel === 'sms')
+          .map((c) => [c.address, c.registrationStatus]);
+
+      it('makes the caller id a receive-only SMS sender, so texts to it route here', async () => {
+        const number = num(22);
+        const { orgId } = await ownerWithCredential('snd-ro', number, []);
+        const unregistered = listing([{ e164: number, tenDlc: 'none' }]);
+        await syncAs(orgId, 'telnyx', unregistered, { receiveOnlySms: true });
+        expect(await smsOf(orgId)).toEqual([[number, 'not_started']]);
+        expect((await resolveWith('sms', number))?.orgId).toBe(orgId);
+
+        // The next sync keeps it, still unregistered.
+        await syncAs(orgId, 'telnyx', unregistered, { receiveOnlySms: true });
+        expect(await smsOf(orgId)).toEqual([[number, 'not_started']]);
+      });
+
+      it('takes the first SMS number when the credential has no caller id', async () => {
+        const [first, second] = [num(23), num(24)];
+        const { orgId } = await ownerWithCredential('snd-ro-first', null, []);
+        await syncAs(
+          orgId,
+          'telnyx',
+          listing([
+            { e164: second, tenDlc: 'none' },
+            { e164: first, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        expect(await smsOf(orgId)).toEqual([[first, 'not_started']]);
+      });
+
+      it('routes every SMS number of the workspace to its one sender', async () => {
+        const [first, second, third] = [num(33), num(34), num(35)];
+        const { orgId } = await ownerWithCredential('snd-ro-all', second, []);
+        const three = listing([
+          { e164: first, tenDlc: 'none' },
+          { e164: second, tenDlc: 'none' },
+          { e164: third, tenDlc: 'none' },
+        ]);
+        await syncAs(orgId, 'telnyx', three, { receiveOnlySms: true });
+        const [sender, ...others] = await connectionsOf(orgId);
+        expect(others).toEqual([]);
+        expect(sender).toMatchObject({ channel: 'sms', address: second });
+        for (const number of [first, second, third]) {
+          expect(await resolveWith('sms', number)).toEqual({
+            orgId,
+            connectionId: sender?.id,
+          });
+        }
+        // The next sync adds nothing twice.
+        await syncAs(orgId, 'telnyx', three, { receiveOnlySms: true });
+        expect((await routesOf(orgId)).map((r) => r.address).sort()).toEqual(
+          [first, second, third].sort(),
+        );
+      });
+
+      it('drops the route of a number that leaves and keeps the sender', async () => {
+        const [first, second] = [num(36), num(37)];
+        const { orgId } = await ownerWithCredential('snd-ro-drop', first, []);
+        await syncAs(
+          orgId,
+          'telnyx',
+          listing([
+            { e164: first, tenDlc: 'none' },
+            { e164: second, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        const [before] = await connectionsOf(orgId);
+        expect((await resolveWith('sms', second))?.orgId).toBe(orgId);
+        await setSynced(orgId, second, { status: 'inactive' });
+        await withAppDb((db) =>
+          withTenant(db, orgId, (tx) => refreshTelnyxSenders(tx, { receiveOnlySms: true })),
+        );
+        expect(await resolveWith('sms', second)).toBeNull();
+        expect(await connectionsOf(orgId)).toEqual([before]);
+        expect(await resolveWith('sms', first)).toEqual({ orgId, connectionId: before?.id });
+      });
+
+      it('drops only a route of its own, for a number it no longer holds, never its sender’s', async () => {
+        const [first, second] = [num(42), num(43)];
+        const { orgId } = await ownerWithCredential('snd-ro-guard', first, []);
+        const other = await ownerWithCredential('snd-ro-guard-other', null, []);
+        await syncAs(
+          orgId,
+          'telnyx',
+          listing([
+            { e164: first, tenDlc: 'none' },
+            { e164: second, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        const drop = (asOrg: string, address: string) =>
+          withAppDb((db) =>
+            withTenant(db, asOrg, (tx) => dropReleasedRoute(tx, orgId, 'telnyx', 'sms', address)),
+          );
+        // Still held: nothing goes.
+        expect(await drop(orgId, second)).toBe(false);
+        // Another workspace cannot drop it.
+        await expect(drop(other.orgId, second)).rejects.toThrow();
+        // The sender's own number goes with the sender, never on its own.
+        await setSynced(orgId, first, { status: 'inactive' });
+        expect(await drop(orgId, first)).toBe(false);
+        await setSynced(orgId, second, { status: 'inactive' });
+        expect(await drop(orgId, second)).toBe(true);
+        expect((await routesOf(orgId)).map((r) => r.address)).toEqual([first]);
+      });
+
+      it('keeps every number routed when the workspace switches its SMS sender', async () => {
+        const [first, second] = [num(44), num(45)];
+        const { cookie, orgId } = await ownerWithCredential('snd-ro-switch', first, []);
+        await syncAs(
+          orgId,
+          'telnyx',
+          listing([
+            { e164: first, tenDlc: 'none' },
+            { e164: second, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        // An edition that refuses US texting registration, as for KNOQRA numbers.
+        const receiveOnlyEnv = {
+          ...telnyxEnv,
+          EXTENSIONS: [{ smsRegistrationRefusal: async () => 'Not available on these numbers.' }],
+        } as unknown as Env;
+        const r = await putSender(cookie, 'sms', { address: second }, owningAll(), receiveOnlyEnv);
+        expect(r.status).toBe(200);
+        const [sender, ...others] = await connectionsOf(orgId);
+        expect(others).toEqual([]);
+        expect(sender).toMatchObject({ channel: 'sms', address: second });
+        for (const number of [first, second]) {
+          expect(await resolveWith('sms', number)).toEqual({ orgId, connectionId: sender?.id });
+        }
+      });
+
+      it('takes over only the route of a number its old workspace no longer holds', async () => {
+        const [kept, moved] = [num(38), num(39)];
+        const old = await ownerWithCredential('snd-ro-old', kept, []);
+        await syncAs(
+          old.orgId,
+          'telnyx',
+          listing([
+            { e164: kept, tenDlc: 'none' },
+            { e164: moved, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        const [oldSender] = await connectionsOf(old.orgId);
+        // The old workspace's syncs stopped two days ago; another workspace lists the number now.
+        await setSynced(old.orgId, moved, {
+          lastSyncedAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000),
+        });
+        const next = await ownerWithCredential('snd-ro-next', moved, []);
+        await syncAs(next.orgId, 'telnyx', listing([{ e164: moved, tenDlc: 'none' }]), {
+          receiveOnlySms: true,
+        });
+        expect(await smsOf(next.orgId)).toEqual([[moved, 'not_started']]);
+        expect((await resolveWith('sms', moved))?.orgId).toBe(next.orgId);
+        // The old workspace keeps its sender and the route of the number it still has.
+        expect(await connectionsOf(old.orgId)).toEqual([oldSender]);
+        expect(await resolveWith('sms', kept)).toEqual({
+          orgId: old.orgId,
+          connectionId: oldSender?.id,
+        });
+      });
+
+      it('gives a workspace that may register no sender until it registers', async () => {
+        const number = num(25);
+        const { orgId } = await ownerWithCredential('snd-ro-own', number, []);
+        await syncAs(orgId, 'telnyx', listing([{ e164: number, tenDlc: 'none' }]));
+        expect(await smsOf(orgId)).toEqual([]);
+        expect(await resolveWith('sms', number)).toBeNull();
+      });
+
+      it('never takes a number another workspace still holds', async () => {
+        const number = num(26);
+        const holder = await ownerWithCredential('snd-ro-holder', number);
+        expect((await putSender(holder.cookie, 'sms', {})).status).toBe(200);
+        const other = await ownerWithCredential('snd-ro-other', number, []);
+        await syncAs(other.orgId, 'telnyx', listing([{ e164: number, tenDlc: 'none' }]), {
+          receiveOnlySms: true,
+        });
+        expect(await smsOf(other.orgId)).toEqual([]);
+        expect((await resolveWith('sms', number))?.orgId).toBe(holder.orgId);
+      });
+
+      it('never routes another workspace’s number to its sender', async () => {
+        const [held, own] = [num(40), num(41)];
+        const holder = await ownerWithCredential('snd-ro-held', held);
+        expect((await putSender(holder.cookie, 'sms', {})).status).toBe(200);
+        const other = await ownerWithCredential('snd-ro-own2', own, []);
+        await syncAs(
+          other.orgId,
+          'telnyx',
+          listing([
+            { e164: held, tenDlc: 'none' },
+            { e164: own, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        expect(await smsOf(other.orgId)).toEqual([[own, 'not_started']]);
+        expect((await resolveWith('sms', own))?.orgId).toBe(other.orgId);
+        expect((await resolveWith('sms', held))?.orgId).toBe(holder.orgId);
+      });
+
+      it('moves to another number at once when the sender’s number leaves', async () => {
+        const [first, second] = [num(29), num(30)];
+        const { orgId } = await ownerWithCredential('snd-ro-leave', first, []);
+        await syncAs(
+          orgId,
+          'telnyx',
+          listing([
+            { e164: first, tenDlc: 'none' },
+            { e164: second, tenDlc: 'none' },
+          ]),
+          { receiveOnlySms: true },
+        );
+        expect(await smsOf(orgId)).toEqual([[first, 'not_started']]);
+        // The number is released (a rent ending): the same refresh makes the other one the sender.
+        await setSynced(orgId, first, { status: 'inactive' });
+        await withAppDb((db) =>
+          withTenant(db, orgId, (tx) => refreshTelnyxSenders(tx, { receiveOnlySms: true })),
+        );
+        expect(await smsOf(orgId)).toEqual([[second, 'not_started']]);
+        expect(await resolveWith('sms', first)).toBeNull();
+        expect((await resolveWith('sms', second))?.orgId).toBe(orgId);
+      });
+
+      it('is not stopped by a registration whose number the workspace no longer has', async () => {
+        const [number, gone] = [num(31), num(32)];
+        const { orgId } = await ownerWithCredential('snd-ro-stale-reg', number, []);
+        await withAppDb((db) =>
+          withTenant(db, orgId, (tx) =>
+            tx.insert(smsRegistrationTable).values({
+              organizationId: orgId,
+              provider: 'telnyx',
+              entityType: 'private_profit',
+              phoneE164: gone,
+              details: {},
+              state: 'rejected',
+            }),
+          ),
+        );
+        const unregistered = listing([{ e164: number, tenDlc: 'none' }]);
+        // A workspace that may register keeps waiting for its registration.
+        await syncAs(orgId, 'telnyx', unregistered);
+        expect(await smsOf(orgId)).toEqual([]);
+        await syncAs(orgId, 'telnyx', unregistered, { receiveOnlySms: true });
+        expect(await smsOf(orgId)).toEqual([[number, 'not_started']]);
+      });
+
+      it('leaves an existing approved sender as it is', async () => {
+        const [number, another] = [num(27), num(28)];
+        const { cookie, orgId } = await ownerWithCredential('snd-ro-approved', number);
+        expect((await putSender(cookie, 'sms', {})).status).toBe(200);
+        const [before] = await connectionsOf(orgId);
+        await syncAs(
+          orgId,
+          'telnyx',
+          listing([{ e164: another, tenDlc: 'none' }, { e164: number }]),
+          { receiveOnlySms: true },
+        );
+        const after = await connectionsOf(orgId);
+        expect(after).toHaveLength(1);
+        expect(after[0]).toMatchObject({
+          id: before?.id,
+          address: number,
+          registrationStatus: 'approved',
+        });
+        // Texts to the workspace's other number reach the same sender.
+        expect(await resolveWith('sms', another)).toEqual({ orgId, connectionId: before?.id });
+      });
     });
 
     it('a fake-provider sync leaves telnyx senders alone', async () => {

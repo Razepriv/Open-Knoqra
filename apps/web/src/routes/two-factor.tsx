@@ -10,18 +10,33 @@ import { AuthSkeleton } from '../components/skeletons/auth-skeleton';
 import { safeNext } from '../lib/api';
 import { authClient, currentSession } from '../lib/auth';
 import { type AuthErrorLike, copy, twoFactorErrorMessage } from '../lib/auth-errors';
-import { normalizeCode } from '../lib/two-factor';
+import {
+  clearTwoFactorPending,
+  normalizeCode,
+  twoFactorEnded,
+  twoFactorLanding,
+  twoFactorPending,
+} from '../lib/two-factor';
+import { authLink, tapTarget } from '../lib/ui-classes';
 
 export const Route = createFileRoute('/two-factor')({
+  staticData: { title: 'Two-factor check' },
   // Only a same-origin path survives, as on the sign-in page.
   validateSearch: (search: Record<string, unknown>): { next?: string } => {
     const next = safeNext(search.next);
     return next ? { next } : {};
   },
   beforeLoad: async ({ search }) => {
-    // Already signed in (a second tab, a back button): nothing to verify.
-    if ((await currentSession()).status !== 'authenticated') return;
-    if (search.next) throw redirect({ href: search.next });
+    const { status } = await currentSession();
+    // Signed in: nothing to verify. Signed out with no sign-in waiting for its code (the address
+    // opened directly): nothing to confirm, so sign in first. Each keeps `next`.
+    const landing = twoFactorLanding(status, twoFactorPending(), search.next);
+    if (landing === null) return;
+    if (landing.kind === 'sign-in') {
+      throw redirect({ to: '/sign-in', search: landing.next ? { next: landing.next } : {} });
+    }
+    clearTwoFactorPending();
+    if (landing.kind === 'next') throw redirect({ href: landing.href });
     throw redirect({ to: '/' });
   },
   pendingComponent: () => <AuthSkeleton route="two-factor" />,
@@ -70,9 +85,13 @@ function TwoFactor() {
     }
     if (error) {
       setPending(false); // Stay disabled on success so navigation cannot be double-submitted.
+      // The server dropped this sign-in: the message stays, but a reload goes to sign in.
+      if (twoFactorEnded(error)) clearTwoFactorPending();
       setFormError(twoFactorErrorMessage(error));
       return;
     }
+    // Signed in: the code step is done, so the address no longer opens it.
+    clearTwoFactorPending();
     try {
       queryClient.clear(); // a new sign-in must not see the previous user's cached data
       if (next) router.history.push(next);
@@ -92,11 +111,7 @@ function TwoFactor() {
       footer={
         <>
           Wrong account?{' '}
-          <Link
-            to="/sign-in"
-            search={next ? { next } : {}}
-            className="font-medium text-[color:var(--text)] underline underline-offset-4"
-          >
+          <Link to="/sign-in" search={next ? { next } : {}} className={authLink}>
             Back to sign in
           </Link>
         </>
@@ -136,7 +151,7 @@ function TwoFactor() {
         <button
           type="button"
           onClick={switchMethod}
-          className="cursor-pointer self-start text-[14px] text-[color:var(--muted)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2"
+          className={`cursor-pointer self-start text-[14px] text-[color:var(--muted)] underline underline-offset-4 focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2 ${tapTarget}`}
         >
           {backup ? 'Use an authentication code instead' : 'Use a backup code instead'}
         </button>

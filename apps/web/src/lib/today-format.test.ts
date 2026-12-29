@@ -7,6 +7,7 @@ import {
   heatCellLabel,
   heatmapMonths,
   hourIn,
+  shortWeekRangeLabel,
   streakLine,
   weekRangeLabel,
 } from './today-format';
@@ -21,6 +22,12 @@ describe('today formatting', () => {
     expect(weekRangeLabel('2026-11-09')).toBe('9 – 15 November');
     expect(weekRangeLabel('2026-10-26')).toBe('26 October – 1 November');
     expect(weekRangeLabel('2026-12-28')).toBe('28 December 2026 – 3 January 2027');
+  });
+
+  it('writes a short week range for phones, without years even across New Year', () => {
+    expect(shortWeekRangeLabel('2026-11-09')).toBe('9 – 15 Nov');
+    expect(shortWeekRangeLabel('2026-10-26')).toBe('26 Oct – 1 Nov');
+    expect(shortWeekRangeLabel('2026-12-28')).toBe('28 Dec – 3 Jan');
   });
 
   it('writes day headers', () => {

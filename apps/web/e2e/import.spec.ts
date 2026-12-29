@@ -1,6 +1,7 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { expect, type Page, test } from '@playwright/test';
+import { SIGNED_UP } from './session';
 
 const fixture = fileURLToPath(new URL('./fixtures/contacts.csv', import.meta.url));
 
@@ -15,7 +16,7 @@ async function signUp(page: Page) {
   await page.getByRole('button', { name: 'Create account' }).click();
   await expect(
     page.getByRole('heading', { name: /Good (morning|afternoon|evening), Ana/ }),
-  ).toBeVisible();
+  ).toBeVisible(SIGNED_UP);
 }
 
 async function uploadFixture(page: Page) {
@@ -32,7 +33,7 @@ test('import wizard: upload, map, review, run and download the rejected rows', a
   await expect(page.getByLabel('Name', { exact: true })).toHaveValue('0');
   await expect(page.getByLabel('Phone', { exact: true })).toHaveValue('1');
   await expect(page.getByLabel('Company', { exact: true })).toHaveValue('2');
-  await expect(page.getByRole('textbox', { name: 'Email', exact: true })).toHaveValue('3');
+  await expect(page.getByRole('combobox', { name: 'Email', exact: true })).toHaveValue('3');
   await expect(page.getByLabel('Job title', { exact: true })).toHaveValue('4');
   await expect(page.getByLabel('Time zone', { exact: true })).toHaveValue('5');
   await expect(page.getByLabel('Tags', { exact: true })).toHaveValue('6');

@@ -36,6 +36,7 @@ import { ConsentRowSkeleton } from '../skeletons/contact360-skeleton';
 import { QueryStatePanel } from '../states/state-panel';
 import { TextareaField } from '../textarea-field';
 import { useToast } from '../use-toast';
+import { RecordConsentDialog } from './record-consent-dialog';
 
 /** Where focus goes when the control that was focused is replaced (merge, dismiss). */
 export const PERMISSIONS_HEADING_ID = 'permissions-heading';
@@ -68,6 +69,7 @@ export function ConsentPanel({ contactId, contactName, readOnly }: ConsentPanelP
   const permissions = usePermissions(contactId);
   const now = useNow(60_000);
   const [pending, setPending] = useState<PendingChange | null>(null);
+  const [recording, setRecording] = useState(false);
   // The menu button that opened the dialog: it gets focus back, since the menu item is gone.
   const opener = useRef<HTMLElement | null>(null);
   const failedFirstLoad = permissions.isError && !permissions.data;
@@ -125,6 +127,24 @@ export function ConsentPanel({ contactId, contactName, readOnly }: ConsentPanelP
             );
           })}
         </ul>
+      )}
+      {readOnly ? null : (
+        <>
+          <button
+            type="button"
+            className={`${textPill} self-start`}
+            onClick={() => setRecording(true)}
+          >
+            Record consent
+          </button>
+          <RecordConsentDialog
+            contactId={contactId}
+            contactName={contactName}
+            open={recording}
+            onOpenChange={setRecording}
+            onSaved={show}
+          />
+        </>
       )}
       <ConsentChangeDialog
         contactId={contactId}

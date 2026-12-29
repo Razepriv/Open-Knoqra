@@ -294,6 +294,37 @@ describe('PATCH /api/v1/contacts/{id}', () => {
     expect(((await r.json()) as Envelope<Contact>).error?.code).toBe('invalid_phone');
   });
 
+  it('saves a short code contact edited with its sender ID unchanged, and refuses another one', async () => {
+    const [sender] = await withAppDb((db) =>
+      withTenant(db, orgA, (tx) =>
+        tx
+          .insert(contact)
+          .values({ organizationId: orgA, displayName: '22395', phoneE164: '22395' })
+          .returning(),
+      ),
+    );
+    const id = sender?.id as string;
+    // The Desk's edit form sends every field back, the sender ID included.
+    const renamed = await patch(`/api/v1/contacts/${id}`, cookieA, {
+      displayName: 'Step codes',
+      phone: '22395',
+    });
+    expect(renamed.status).toBe(200);
+    expect(((await renamed.json()) as Envelope<Contact>).data).toMatchObject({
+      displayName: 'Step codes',
+      phoneE164: '22395',
+    });
+    // A sender ID is never typed in: only the one the contact already has passes.
+    const other = await patch(`/api/v1/contacts/${id}`, cookieA, { phone: '78156' });
+    expect(other.status).toBe(422);
+    expect(((await other.json()) as Envelope<Contact>).error?.code).toBe('invalid_phone');
+    const created = await post('/api/v1/contacts', cookieA, {
+      displayName: 'Typed',
+      phone: '78156',
+    });
+    expect(created.status).toBe(422);
+  });
+
   it.each([
     ['a bad timezone', { timezone: 'Mars/Base' }],
     ['an offset timezone', { timezone: '+05:00' }],

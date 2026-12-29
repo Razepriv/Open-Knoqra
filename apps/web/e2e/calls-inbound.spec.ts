@@ -1,5 +1,6 @@
 import { expect, test } from '@playwright/test';
 import {
+  activeCallState,
   callState,
   callsPanel,
   createContact,
@@ -11,6 +12,7 @@ import {
   PIPELINE,
 } from './call-helpers';
 import { timeline } from './contact-helpers';
+import { PROVIDES_NUMBERS } from './edition';
 import { signUp } from './session';
 
 // Inbound calls on the fake provider: the dev endpoint rings the workspace through the real
@@ -70,6 +72,41 @@ test('a declined inbound call is listed without a Log outcome button', async ({ 
   await expect(row.getByRole('button', { name: 'Log outcome' })).toHaveCount(0);
 });
 
+test('a call that starts ringing while the live connection opens still rings', async ({ page }) => {
+  await signUp(page);
+  await createContact(page, 'Lena Fischer', '+1 202 555 0174');
+  // Hold the page's realtime socket until the call rings on the server: the ring goes out before
+  // the socket is open and never reaches it, so the Desk must fetch the call once it opens.
+  let release = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  await page.routeWebSocket(/\/api\/v1\/realtime$/, async (ws) => {
+    await released;
+    ws.connectToServer();
+  });
+  // While the socket is not open the Desk also asks for the call every 3 s, and would find the ring
+  // that way (call-session-incoming.test.tsx covers it). Until the release those reads get the
+  // answer from before the ring, so only the read the open socket sets off can show the call.
+  let open = false;
+  await page.route('**/api/v1/calls/active', (route) =>
+    open ? route.continue() : route.fulfill({ json: { data: null, error: null } }),
+  );
+  const firstRead = page.waitForResponse('**/api/v1/calls/active');
+  await page.goto('/calls');
+  await firstRead;
+  await expect(callsPanel(page).getByText(/^No calls yet/)).toBeVisible();
+
+  await fakeInbound(page, '+12025550174', 'ring');
+  await expect.poll(() => activeCallState(page), PIPELINE).toBe('ringing');
+  await expect(incomingDialog(page)).toHaveCount(0);
+  open = true;
+  release();
+  const ringing = incomingDialog(page);
+  await expect(ringing).toBeVisible(PIPELINE);
+  await expect(ringing).toContainText('Lena Fischer');
+});
+
 test('an inbound voicemail shows on the Voicemail tab with its transcript until listened to', async ({
   page,
 }) => {
@@ -90,7 +127,14 @@ test('an inbound voicemail shows on the Voicemail tab with its transcript until 
   await expect(item).toContainText('0:22');
   await expect(item).toContainText('Transcript may be inaccurate');
   await expect(item).toContainText("Hi, it's about Thursday's review. Call me back.");
-  await expect(item).toContainText('Audio playback arrives with live Telnyx');
+  if (PROVIDES_NUMBERS) {
+    // No provider account of its own: the edition's workspace is never told to connect one.
+    await expect(item).not.toContainText('phone provider');
+  } else {
+    await expect(item).toContainText(
+      'Audio playback arrives once your phone provider is connected',
+    );
+  }
   await item.getByRole('button', { name: 'Mark listened' }).click();
   await expect(tabs.getByRole('tab', { name: 'Voicemail', exact: true })).toBeVisible();
   await expect(item.getByRole('button', { name: 'Mark listened' })).toHaveCount(0);

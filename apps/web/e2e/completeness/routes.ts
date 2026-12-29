@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 
 export interface RoutePattern {
@@ -48,6 +48,43 @@ export function parseRoutePatterns(routeTreeSource: string): RoutePattern[] {
 export function readRoutePatterns(): RoutePattern[] {
   const file = fileURLToPath(new URL('../../src/routeTree.gen.ts', import.meta.url));
   return parseRoutePatterns(readFileSync(file, 'utf8'));
+}
+
+/**
+ * The pages a Desk extension adds in its entry's `pages` (under the shell) and `publicPages`
+ * (beside the sign-in page), as patterns. Their `path` is relative to the root.
+ */
+export function parseExtensionPagePatterns(entrySource: string): RoutePattern[] {
+  const patterns: RoutePattern[] = [];
+  let auth: RoutePattern['auth'] | null = null;
+  let indent = '';
+  for (const line of entrySource.split('\n')) {
+    const open = /^(\s*)(publicPages|pages): \[/.exec(line);
+    if (open) {
+      indent = open[1] ?? '';
+      auth = open[2] === 'pages' ? 'app' : 'public';
+      continue;
+    }
+    if (auth === null) continue;
+    if (line.startsWith(`${indent}]`)) {
+      auth = null;
+      continue;
+    }
+    for (const match of line.matchAll(/\bpath: '([^']+)'/g)) {
+      patterns.push({ pattern: `/${match[1]}`, auth });
+    }
+  }
+  return patterns;
+}
+
+/**
+ * KNOQRA Cloud's extra Desk pages (`pro/index.tsx`), where this tree has them. They are link
+ * targets the crawl must know, not pages it crawls: their own specs cover them. The open-source
+ * tree has no extension, so there this is empty.
+ */
+export function readExtensionPagePatterns(): RoutePattern[] {
+  const file = fileURLToPath(new URL('../../pro/index.tsx', import.meta.url));
+  return existsSync(file) ? parseExtensionPagePatterns(readFileSync(file, 'utf8')) : [];
 }
 
 /** `$contactId` expands to these seeded contacts, in this order. */

@@ -8,6 +8,7 @@ import { useThemePreference } from '../../lib/use-theme-preference';
 import { CheckboxField } from '../checkbox-field';
 import { FormAlert } from '../form-alert';
 import { useToast } from '../use-toast';
+import { CallAlertsField } from './call-alerts-field';
 import { SettingsSection } from './section';
 
 type Prefs = Me['prefs'];
@@ -100,6 +101,7 @@ export function PreferencesSection({ me }: { me: Me }) {
           checked={prefs.notifyDesktop}
           onChange={(event) => save.mutate({ notifyDesktop: event.target.checked })}
         />
+        <CallAlertsField />
         <CheckboxField
           id="newsletter"
           label="Product news"

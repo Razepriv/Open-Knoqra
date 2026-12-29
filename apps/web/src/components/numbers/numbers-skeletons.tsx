@@ -14,7 +14,7 @@ export const NUMBER_HEADERS = [
   'Number',
   'Capabilities',
   'Status',
-  '10DLC',
+  'US registration',
   'WhatsApp',
   'Assigned use',
 ];
@@ -56,10 +56,14 @@ export function SetupChecksSkeleton({ rows = 6 }: { rows?: number }) {
   );
 }
 
-/** Positioned, so the rows' absolutely placed screen-reader labels scroll with the table. */
+/**
+ * Positioned, so the rows' absolutely placed screen-reader labels stay inside it. It clips the
+ * wide rows instead of scrolling: a scroll region must take keyboard focus, and a placeholder has
+ * nothing to reach. The loaded list scrolls in its own focusable region (ScrollRegion).
+ */
 export function NumberListSkeleton({ rows = 3 }: { rows?: number }) {
   return (
-    <Panel className="relative overflow-x-auto p-5 sm:p-6">
+    <Panel className="relative overflow-x-hidden p-5 sm:p-6">
       <div className="flex min-w-[820px] flex-col gap-5" aria-busy="true">
         <Skeleton height={40} width={150} label="Loading numbers heading" />
         <div className="flex flex-col gap-2">

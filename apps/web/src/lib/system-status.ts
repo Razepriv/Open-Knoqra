@@ -2,6 +2,7 @@ import type { components } from '@knoqra/api-client';
 import { useQuery } from '@tanstack/react-query';
 import { api, throwIfFailed } from './api';
 import type { ConfigIssue, WebObservabilityConfig } from './observability/config';
+import { rolesOf } from './roles';
 
 export type SystemHealth = components['schemas']['SystemHealth'];
 export type CheckResult = components['schemas']['CheckResult'];
@@ -15,7 +16,7 @@ export type CheckResultLike = Pick<CheckResult, 'id' | 'label' | 'status' | 'det
 const SYSTEM_STATUS_ROLES: readonly string[] = ['owner', 'admin'];
 
 export function canViewSystemStatus(role: string | undefined): boolean {
-  return role !== undefined && SYSTEM_STATUS_ROLES.includes(role);
+  return rolesOf(role).some((r) => SYSTEM_STATUS_ROLES.includes(r));
 }
 
 /** Label and dot colour (a design token) for each check status. */

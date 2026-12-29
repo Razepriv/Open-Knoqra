@@ -67,6 +67,7 @@ The API reads secrets for `wrangler dev` from `apps/api/.dev.vars`, which is git
 | `API_PUBLIC_ORIGIN` | Optional. The API's public origin, for example `https://api.example.com`. Settings › Connectors then shows each connection's full webhook URLs, not just their paths |
 | `TELNYX_PUBLIC_KEY` | Optional. Base64 Ed25519 platform webhook key. Unset, `/webhooks/telnyx` is a 404, which is what you want locally |
 | `SMS_10DLC_APPROVED`, `WHATSAPP_META_APPROVED` | Retired and ignored: live sending follows each workspace's own registration status, read from its provider |
+| `SMS_HELP_REPLY_FROM` | Optional. Comma list of E.164 numbers that answer a HELP or INFO text with an automatic help reply. Unset: no number answers |
 | `SENTRY_DSN`, `SENTRY_RELEASE`, `SENTRY_TRACES_SAMPLE_RATE` | Optional. Commented out in the example. Blank or unset means Sentry is off |
 | `POSTHOG_KEY`, `POSTHOG_HOST` | Optional. Commented out in the example. Blank or unset means server-side PostHog is off |
 
@@ -158,14 +159,14 @@ The perf seed, explain, load, realtime and web commands, their budgets and how t
 pnpm --filter @knoqra/web e2e
 ```
 
-Playwright starts both servers itself (`reuseExistingServer: false`) and runs the migration first. Requirements and notes:
+Playwright starts both servers itself (`reuseExistingServer: false`), runs the migration, then opens the sign-in page and each main page once with a throwaway account, so Vite has compiled the Desk and the API has answered a first sign-up before the first test. With `KNOQRA_E2E_BUILD=1` it serves the production build in `apps/web/dist` with `vite preview` instead of the dev server, as CI does; run `pnpm --filter @knoqra/web build` first. Requirements and notes:
 
 - `apps/api/.dev.vars` must exist and set every key: `BETTER_AUTH_URL` (the web origin, `http://localhost:5173` by default), a non-empty `BETTER_AUTH_SECRET`, `DATABASE_URL`, `FAKE_WEBHOOK_SECRET`, and a `CREDENTIALS_MASTER_KEY` that is base64 of 32 bytes (`openssl rand -base64 32`). The setup refuses to start without the key: every Telnyx connection save would answer 503, so the voice, setup and numbers specs could not connect.
 - Ports **8787** (API) and **5173** (web) must be free. The suite never adopts a running server, because a stale one would test the wrong code. Stop `pnpm dev` before running it.
 - The browser is launched with a fake microphone, so calls never wait on a permission prompt.
 - First time only: `pnpm --filter @knoqra/web exec playwright install chromium`.
 - Failures leave traces in `apps/web/test-results` and a report in `apps/web/playwright-report` (both gitignored).
-- Playwright runs at most **4 workers** (`workers: 4` in `apps/web/playwright.config.ts`). One local `wrangler dev` and one Postgres serve every worker, and at the default (half the CPU threads) sign-ups timed out. Raise it only if your machine keeps up.
+- Playwright runs **4 workers** locally (`workers` in `apps/web/playwright.config.ts`). One local `wrangler dev` and one Postgres serve every worker, and at the default (half the CPU threads) sign-ups timed out. Raise it only if your machine keeps up. In CI it runs one worker per core, up to 4.
 - **Parallel worktrees:** every Playwright, migrate, database and API test run must set `MIGRATION_DATABASE_URL` as well as `DATABASE_URL`, pointing at your own database. Playwright's global setup migrates the database named in `apps/api/.dev.vars`, but a bare `db migrate` or test run falls back to the shared `knoqra` database. Use separate ports too (`KNOQRA_WEB_PORT`, `KNOQRA_API_PORT`).
 - **The focus timer:** tests drive the 25-minute timer with Playwright's clock instead of waiting. Call `page.clock.install()` before the page loads, `page.clock.pauseAt(...)` once it is running, then `page.clock.runFor(...)` or `page.clock.fastForward('25:00')`. See `apps/web/e2e/today.spec.ts`.
 - **Windows:** `wrangler dev` can leave an orphaned `workerd.exe` holding port 8787 if its parent dies. The next run then fails with "already used". Find it with `netstat -ano | findstr :8787` and stop it with `taskkill /PID <pid> /F`.
@@ -297,7 +298,7 @@ A row belongs to a workspace (`organization_id`) when it came through that works
 | `parked`, `unknown_call` | No call or number route matched. Normal for `outbound-answered`, or for an inbound number nobody owns | Usually nothing |
 | `parked`, `call_id_mismatch` | The call is already bound to a different provider call id | Investigate: this should not happen |
 | `parked`, `no_owner` | A new inbound call for an organization with no owner | Fix the membership |
-| `dead_lettered` | The consumer failed five times and the dead-letter consumer gave up | Read the `queue.process_failed` log lines for the id and fix the cause. Do not wait for the provider: it got a 200 at ingest and will not redeliver. To replay, set the row back to `status = 'pending'` and send `{ "rawEventId": "<id>" }` to the provider-events queue with a one-off script (anything with the `PROVIDER_EVENTS` binding), within 7 days of `received_at` when it has no `organization_id` (the purge deletes it after that). A built-in replay command is a follow-up |
+| `dead_lettered` | The consumer failed on every retry and the dead-letter consumer gave up | Read the `queue.process_failed` log lines for the id and fix the cause. The `provider-event-recovery` job tries it again by itself for 48 hours after `received_at` (never a `call.initiated`). The provider got a 200 at ingest and will not redeliver. To replay an older one, set the row back to `status = 'pending'` and send `{ "rawEventId": "<id>" }` to the provider-events queue with a one-off script (anything with the `PROVIDER_EVENTS` binding), within 7 days of `received_at` when it has no `organization_id` (the purge deletes it after that). |
 | `ignored` | The event carries nothing to apply | Nothing |
 
 A `parked` row is claimed again if the provider redelivers the same event.

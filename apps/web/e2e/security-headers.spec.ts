@@ -25,13 +25,15 @@ import {
 import { WEB_ORIGIN } from './ports';
 import { signUp } from './session';
 
-// The Desk under its real security headers. The rest of the suite runs on Vite's dev server, which
-// injects inline scripts of its own, so this spec serves the production build (dist/) itself, adds
-// the `/*` headers of the finished dist/_headers to each document, and lets /api through to the
-// API as usual. Any script, style, image, font, worker or request the policy blocks shows up as a
-// securitypolicyviolation event, and so does a form post an edition's report-only line reports.
+// The Desk under its real security headers. The rest of the suite runs on Vite's dev server (which
+// injects inline scripts of its own) or, in CI, on `vite preview`, and neither sends the Desk's
+// headers. So this spec serves the production build (dist/) itself, adds the `/*` headers of the
+// finished dist/_headers to each document, and lets /api through to the API as usual. Any script,
+// style, image, font, worker or request the policy blocks shows up as a securitypolicyviolation
+// event, and so does a form post an edition's report-only line reports.
 //
-// Needs `pnpm --filter @knoqra/web build` first (CI builds before the E2E step).
+// Needs `pnpm --filter @knoqra/web build` first. Locally it skips without one. CI's E2E jobs build
+// the Desk before the suite, so there a missing or unfinished build fails these tests instead.
 
 const dist = new URL('../dist/', import.meta.url);
 const headersFile = new URL('_headers', dist);
@@ -106,12 +108,20 @@ async function violations(page: Page): Promise<string[]> {
 }
 
 test.describe('Desk security headers', () => {
-  test.skip(!built, 'needs a production build: pnpm --filter @knoqra/web build');
+  test.skip(!built && !process.env.CI, 'needs a production build: pnpm --filter @knoqra/web build');
+  test.beforeEach(() => {
+    if (!built) {
+      throw new Error(
+        'dist/_headers is missing or unfinished: CI must run `pnpm --filter @knoqra/web build` before the E2E.',
+      );
+    }
+  });
 
   test('the finished policy is enforced, with the hashes and the protections', () => {
     const desk = headersFor('/*');
     const full = desk['content-security-policy'] ?? '';
-    expect(full).toMatch(/^default-src 'self'; script-src 'self' ('sha256-[A-Za-z0-9+/=]+' ){2}/);
+    // One hash for each of index.html's inline scripts: saved theme, stale build, outline picker.
+    expect(full).toMatch(/^default-src 'self'; script-src 'self' ('sha256-[A-Za-z0-9+/=]+' ){3}/);
     expect(full).not.toMatch(/script-src[^;]*'unsafe-/);
     for (const directive of ["frame-ancestors 'none'", "object-src 'none'", "base-uri 'self'"]) {
       expect(full).toContain(directive);
@@ -137,6 +147,41 @@ test.describe('Desk security headers', () => {
     await page.goto('/sign-in');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
     expect(await violations(page)).toEqual([]);
+    expect(errors).toEqual([]);
+  });
+
+  test('a page from the build before a deploy reloads once, then loads', async ({ page }) => {
+    const errors = await underPolicy(page);
+    // An edge still on the previous build serves its index.html, which names hashed files this
+    // build does not have: they fall back to index.html, which no browser runs as a module.
+    const current = readFileSync(new URL('index.html', dist), 'utf8');
+    const stale = current.replace(/\/assets\/([^"/]+?)-[\w-]{8}\.js/g, '/assets/$1-0ld0ld00.js');
+    expect(stale).not.toBe(current);
+    let staleLeft = 1;
+    let documents = 0;
+    await page.route(`${WEB_ORIGIN}/sign-in`, async (route) => {
+      documents += 1;
+      if (staleLeft <= 0) return route.fallback();
+      staleLeft -= 1;
+      await route.fulfill({
+        status: 200,
+        body: stale,
+        headers: { ...headersFor('/*'), 'content-type': 'text/html; charset=utf-8' },
+      });
+    });
+    await page.goto('/sign-in');
+    await expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible();
+    expect(documents, 'the stale page, then one reload').toBe(2);
+    expect(await violations(page)).toEqual([]);
+
+    // The same stale page again in this tab, and the edge keeps serving it: no reload loop, the
+    // page stays on its outline.
+    documents = 0;
+    staleLeft = Number.POSITIVE_INFINITY;
+    await page.goto('/sign-in');
+    await page.waitForTimeout(1_500);
+    expect(documents, 'no second reload').toBe(1);
+    await expect(page.locator('#kq-outline')).toBeVisible();
     expect(errors).toEqual([]);
   });
 

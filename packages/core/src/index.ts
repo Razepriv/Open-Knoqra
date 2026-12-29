@@ -1,5 +1,7 @@
+export * from './agent-scopes';
 export * from './calendar';
 export * from './call-meter';
+export * from './call-queue';
 export * from './call-state';
 export * from './calling-window';
 export * from './consent';
@@ -10,6 +12,7 @@ export * from './ledger';
 export * from './license';
 export * from './license-public-key';
 export * from './messaging';
+export * from './otto-text';
 export * from './outbound-call-guard';
 export * from './phone';
 export * from './provider-balance';

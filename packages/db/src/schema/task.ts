@@ -1,6 +1,6 @@
 import { newId } from '@knoqra/core';
 import { sql } from 'drizzle-orm';
-import { check, foreignKey, index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { check, foreignKey, index, pgTable, text, timestamp, unique } from 'drizzle-orm/pg-core';
 import { organization, user } from './auth';
 import { createdAt } from './columns';
 import { contact } from './contact';
@@ -47,6 +47,8 @@ export const task = pgTable(
       .generatedAlwaysAs(sql`coalesce(due_at, 'infinity'::timestamptz)`),
   },
   (table) => [
+    // Target of tenant-scoped composite foreign keys from edition tables (core 0021).
+    unique('task_organization_id_id_unique').on(table.organizationId, table.id),
     foreignKey({
       name: 'task_contact_fk',
       columns: [table.organizationId, table.contactId],

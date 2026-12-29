@@ -171,36 +171,77 @@ describe('CRON_JOBS', () => {
       ['media-draft-sweep', '*/30 * * * *'],
       ['message-hold-sweep', '*/30 * * * *'],
       ['raw-event-purge', '15 3 * * *'],
+      ['provider-event-recovery', '*/5 * * * *'],
+      ['inbound-media-retry', '*/5 * * * *'],
     ]);
   });
 });
 
 describe('forEachOrganization', () => {
-  it('visits every organization across batches and continues past a failure', async () => {
+  const made: string[] = [];
+  /** Three organizations that sort last, and the cursor just before them. */
+  async function threeOrgs(): Promise<{ ids: string[]; afterId: string }> {
     const prefix = `zzzz_cron_${crypto.randomUUID().replaceAll('-', '')}`;
     const ids = ['a', 'b', 'c'].map((suffix) => `${prefix}_${suffix}`);
+    made.push(...ids);
     await withAdminDb((db) =>
       db
         .insert(organization)
         .values(ids.map((id) => ({ id, name: id, slug: id, createdAt: new Date() }))),
     );
+    return { ids, afterId: prefix };
+  }
+  afterEach(async () => {
+    const ids = made.splice(0);
+    await withAdminDb((db) => db.delete(organization).where(inArray(organization.id, ids)));
+  });
+
+  /** A job that walks the three organizations, failing for those `fails` picks. */
+  const walk = (label: string, afterId: string, visit: (orgId: string) => void) =>
+    job(label, () =>
+      withAdminDb((db) => forEachOrganization(db, async (id) => visit(id), 1, { afterId })),
+    );
+
+  it('visits every organization past a failure, reports it once and records the job ok', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const reporter = vi.fn();
+    setErrorReporter(reporter);
+    const { ids, afterId } = await threeOrgs();
     const visited: string[] = [];
-    try {
-      await withAdminDb((db) =>
-        forEachOrganization(
-          db,
-          async (orgId) => {
-            visited.push(orgId);
-            if (orgId === ids[0]) throw new Error('org failed');
-          },
-          1,
-          { afterId: prefix },
-        ),
-      );
-    } finally {
-      await withAdminDb((db) => db.delete(organization).where(inArray(organization.id, ids)));
-    }
+    const some = walk('some-fail', afterId, (orgId) => {
+      visited.push(orgId);
+      if (orgId === ids[0]) throw new TypeError('secret +12025550100');
+      if (orgId === ids[1]) throw new RangeError('secret');
+    });
+    await handleScheduled(controller(EVERY_FIVE), env, ctx, [some]);
+
     expect(visited).toEqual(ids);
-    expect(new Set(visited).size).toBe(visited.length);
+    // One broken workspace does not turn the job (and the health check) red.
+    expect((await readRun(some.name))?.lastStatus).toBe('ok');
+    expect(reporter).toHaveBeenCalledTimes(1);
+    const [error, context] = reporter.mock.calls[0] ?? [];
+    expect(context).toMatchObject({ where: 'cron' });
+    expect((error as Error).message).toBe('2 of 3 workspaces failed (TypeError x1, RangeError x1)');
+    expect((error as Error).cause).toBeUndefined();
+  });
+
+  it('fails the job when every organization failed, reported once', async () => {
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const reporter = vi.fn();
+    setErrorReporter(reporter);
+    const { ids, afterId } = await threeOrgs();
+    const visited: string[] = [];
+    const all = walk('all-fail', afterId, (orgId) => {
+      visited.push(orgId);
+      throw new TypeError('secret');
+    });
+    await expect(handleScheduled(controller(EVERY_FIVE), env, ctx, [all])).rejects.toThrow(
+      '3 of 3 workspaces failed (TypeError x3)',
+    );
+    expect(visited).toEqual(ids);
+    expect((await readRun(all.name))?.lastStatus).toBe('error');
+    expect(reporter).toHaveBeenCalledTimes(1);
   });
 });

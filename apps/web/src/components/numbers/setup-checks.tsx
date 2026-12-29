@@ -1,10 +1,19 @@
 import { Panel } from '@knoqra/ui';
 import { Link } from '@tanstack/react-router';
 import { ExternalLink } from 'lucide-react';
+import { useSenders } from '../../lib/inbox';
 import { type MicState, useMicPermission } from '../../lib/mic-permission';
 import type { CheckStatus } from '../../lib/numbers';
-import { editionProvidesNumbers, type Setup, type SetupCheck } from '../../lib/setup';
+import {
+  editionProvidesNumbers,
+  type PhoneLine,
+  phoneLine,
+  type Setup,
+  type SetupCheck,
+} from '../../lib/setup';
+import { smsReceiveOnly, smsSendingCopy, usRegistrationFromCheck } from '../../lib/sms-status';
 import { focusRing } from '../../lib/ui-classes';
+import { useMediaQuery } from '../../lib/use-media-query';
 import { SetupStepLink } from '../setup/setup-step-link';
 import { sectionHeading } from '../usage/usage-layout';
 import { CHECK_ROW_HEIGHT as ROW_HEIGHT } from './numbers-skeletons';
@@ -35,6 +44,11 @@ export function micCheck(state: MicState): CheckRow {
       detail: 'Microphone access is blocked for KNOQRA.',
       fix: 'mic',
     };
+  }
+  if (state === 'checking') {
+    // No action yet: a "Continue" that vanishes once the browser answers "granted" is a link the
+    // reader can reach for and miss.
+    return { ...base, status: 'pending', detail: 'Checking microphone access.' };
   }
   if (state === 'unsupported') {
     return {
@@ -87,10 +101,75 @@ function shownChecks(checks: readonly SetupCheck[]): SetupCheck[] {
     : [...checks];
 }
 
+/**
+ * A check in the words of the workspace's `PhoneLine`. The server writes them for a workspace with
+ * a provider account of its own; one on the edition's numbers is never sent to a provider account,
+ * or to Meta's developer pages to bring its own WhatsApp number: the Inbox enables WhatsApp there.
+ */
+export function checkForLine(
+  check: SetupCheck,
+  line: PhoneLine,
+  /** `smsReceiveOnly` of the senders list: every text is held, whoever it is to. */
+  receiveOnly = false,
+): SetupCheck {
+  // One message about texting, whoever the line belongs to, and no link: US registration is
+  // started from the Inbox's channels, which the message does not need to send people to.
+  if (check.id === 'ten_dlc') {
+    const status = usRegistrationFromCheck(check.status);
+    return {
+      ...check,
+      title: 'US texting registration',
+      detail: smsSendingCopy(status, receiveOnly),
+      fix: null,
+    };
+  }
+  if (line === 'own_provider') return check;
+  if (check.id === 'whatsapp' && check.fix?.kind === 'external') {
+    return {
+      ...check,
+      fix: { kind: 'external', href: '/inbox', label: 'Enable WhatsApp in the Inbox' },
+    };
+  }
+  return check;
+}
+
+function CheckList({ rows }: { rows: readonly CheckRow[] }) {
+  return (
+    <ul className="flex flex-col gap-3">
+      {rows.map((row) => (
+        <li
+          key={row.id}
+          className={`${ROW_HEIGHT} flex flex-wrap items-center gap-x-4 gap-y-2 rounded-[20px] bg-[color:var(--cell)] p-4`}
+        >
+          <div className="w-[92px]">
+            <StatusBadge status={row.status} />
+          </div>
+          <div className="min-w-[200px] flex-1">
+            <p className="font-medium text-[15px]">{row.title}</p>
+            <p className="text-[13px] text-[color:var(--muted)] leading-snug">{row.detail}</p>
+          </div>
+          <CheckAction row={row} />
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Below Tailwind's sm breakpoint. */
+const PHONE_QUERY = '(max-width: 639px)';
+
 export function SetupChecks({ setup }: { setup: Setup }) {
   const mic = useMicPermission();
-  const rows: CheckRow[] = [...shownChecks(setup.checks), micCheck(mic.state)];
+  const line = phoneLine(setup.credentialSource);
+  const senders = useSenders();
+  const receiveOnly = smsReceiveOnly(senders.data?.items);
+  const rows: CheckRow[] = [
+    ...shownChecks(setup.checks).map((check) => checkForLine(check, line, receiveOnly)),
+    micCheck(mic.state),
+  ];
   const passing = rows.filter((row) => row.status === 'pass').length;
+  // Only on a phone: there the computer-only checks sit behind a fold. A computer shows them all.
+  const phone = useMediaQuery(PHONE_QUERY);
   return (
     <section aria-labelledby="setup-checks-heading">
       <Panel className="flex flex-col gap-4 p-5 sm:p-6">
@@ -105,23 +184,23 @@ export function SetupChecks({ setup }: { setup: Setup }) {
             {`${passing} of ${rows.length} checks pass`}
           </p>
         </div>
-        <ul className="flex flex-col gap-3">
-          {rows.map((row) => (
-            <li
-              key={row.id}
-              className={`${ROW_HEIGHT} flex flex-wrap items-center gap-x-4 gap-y-2 rounded-[20px] bg-[color:var(--cell)] p-4`}
-            >
-              <div className="w-[92px]">
-                <StatusBadge status={row.status} />
+        {line === 'get_number' && phone ? (
+          <>
+            {/* Someone getting a number on a phone does not need the computer-only checks yet. The
+                count above still covers every check. */}
+            <CheckList rows={rows.filter((row) => row.id === 'number')} />
+            <details className="group">
+              <summary className="cursor-pointer font-medium text-[13px] text-[color:var(--muted)] underline-offset-4 hover:underline focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2 max-sm:flex max-sm:min-h-11 max-sm:items-center">
+                Checks for calling from a computer
+              </summary>
+              <div className="mt-3">
+                <CheckList rows={rows.filter((row) => row.id !== 'number')} />
               </div>
-              <div className="min-w-[200px] flex-1">
-                <p className="font-medium text-[15px]">{row.title}</p>
-                <p className="text-[13px] text-[color:var(--muted)] leading-snug">{row.detail}</p>
-              </div>
-              <CheckAction row={row} />
-            </li>
-          ))}
-        </ul>
+            </details>
+          </>
+        ) : (
+          <CheckList rows={rows} />
+        )}
       </Panel>
     </section>
   );

@@ -24,6 +24,7 @@ export const ERROR_CODES = [
   'otto_upgrade_required',
   'invalid_api_key',
   'send_blocked',
+  'not_textable',
   'send_paused',
   'template_required',
   'duplicate_template',
@@ -34,6 +35,7 @@ export const ERROR_CODES = [
   'needs_review',
   'call_in_progress',
   'spend_blocked',
+  'price_changed',
   'invalid_state',
   'outcome_exists',
   'number_not_owned',
@@ -48,9 +50,25 @@ export const ERROR_CODES = [
   'license_required',
   'license_invalid',
   'invalid_password',
+  // Account deletion with two-factor on: no code from the authenticator app or backup code was
+  // given, or it is not right (routes/me.ts).
+  'invalid_two_factor_code',
   'sole_owner_with_members',
   'admin_two_factor_required',
   'reauth_required',
+  // Adding a passkey from a sign-in too old to finish it (auth/passkeys.ts, passkeyTooLate): sign
+  // in again first. Answered before any password or code is checked.
+  'session_not_fresh',
+  // A message text search that ran past its time limit (routes/message-search.ts).
+  'search_timeout',
+  // Editions' team routes: every seat is taken; an invitation link is unknown, used, revoked,
+  // expired or for another address; the caller's seat in the workspace is paused.
+  'seats_full',
+  'invite_invalid',
+  'seat_lapsed',
+  // An edition's call recording; the core alone never answers these.
+  'recording_consent_required',
+  'recording_unavailable',
   // An edition's outbound call guard (lib/outbound-call-guard.ts); the core alone never answers these.
   ...CALL_GUARD_CODES,
 ] as const;

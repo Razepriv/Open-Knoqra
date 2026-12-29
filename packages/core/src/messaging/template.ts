@@ -30,16 +30,29 @@ export function templatePlaceholders(body: string): Result<string[], { unknown: 
   return unknown.length > 0 ? err({ unknown }) : ok(names);
 }
 
+/** Whether a name is one of the contact fields a template can hold. */
+export function isTemplatePlaceholder(name: string): boolean {
+  return isKnown(name);
+}
+
+/** The contact's value for each placeholder (empty when the contact has none). */
+export function placeholderValues(contact: {
+  displayName: string;
+  company: string | null;
+}): Record<Placeholder, string> {
+  return {
+    first_name: contact.displayName.trim().split(/\s+/)[0] ?? '',
+    name: contact.displayName.trim(),
+    company: contact.company?.trim() ?? '',
+  };
+}
+
 /** Fills placeholders from a contact. Unknown or empty values are reported as `missing`. */
 export function renderTemplate(
   body: string,
   contact: { displayName: string; company: string | null },
 ): Result<string, { missing: string[] }> {
-  const values: Record<Placeholder, string> = {
-    first_name: contact.displayName.trim().split(/\s+/)[0] ?? '',
-    name: contact.displayName.trim(),
-    company: contact.company?.trim() ?? '',
-  };
+  const values = placeholderValues(contact);
   const missing = distinctNames(body).filter((n) => !isKnown(n) || values[n] === '');
   if (missing.length > 0) return err({ missing });
   return ok(

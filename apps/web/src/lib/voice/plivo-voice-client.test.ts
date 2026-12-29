@@ -1,8 +1,11 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CLIENT_STATE_HEADER, type PlivoSdkCtor, PlivoVoiceClient } from './plivo-voice-client';
 import { VoiceError } from './voice-client';
 
 type Handler = (...args: unknown[]) => void;
+
+/** The page's `onbeforeunload` handler, which Plivo's SDK sets itself. */
+type UnloadWindow = { onbeforeunload?: ((event: Event) => void) | null };
 
 class StubClient {
   handlers = new Map<string, Handler>();
@@ -10,7 +13,14 @@ class StubClient {
   loginResult: 'onLogin' | 'onLoginFailed' | 'never' = 'onLogin';
   accepted = true;
   token: string | null = null;
-  call = vi.fn((_to: string, _headers: Record<string, string>) => this.accepted);
+  /** The SDK's `closeProtection` option. */
+  closeProtection = false;
+  /** The SDK ending the call by itself (its session's terminate), not through `hangup`. */
+  terminate = vi.fn();
+  call = vi.fn((_to: string, _headers: Record<string, string>) => {
+    this.guardUnload();
+    return this.accepted;
+  });
   answer = vi.fn((_uuid?: string, _action?: string) => true);
   hangup = vi.fn(() => true);
   reject = vi.fn(() => true);
@@ -36,6 +46,16 @@ class StubClient {
   emit(event: string, ...args: unknown[]) {
     this.handlers.get(event)?.(...args);
   }
+  /**
+   * As Plivo's SDK 2.2.21 does once a call starts: with `closeProtection` its beforeunload handler
+   * only asks the browser to confirm; without it, the handler ends the call.
+   */
+  private guardUnload() {
+    if (typeof window === 'undefined') return;
+    (window as unknown as UnloadWindow).onbeforeunload = this.closeProtection
+      ? (event) => event.preventDefault()
+      : () => this.terminate();
+  }
 }
 
 function harness(setup: (client: StubClient) => void = () => undefined) {
@@ -46,6 +66,7 @@ function harness(setup: (client: StubClient) => void = () => undefined) {
     constructor(opts: Record<string, unknown>) {
       options.push(opts);
       this.client = new StubClient();
+      this.client.closeProtection = opts.closeProtection === true;
       setup(this.client);
       last = this.client;
     }
@@ -160,5 +181,71 @@ describe('PlivoVoiceClient', () => {
     client.disconnect();
     expect(h.client().logout).toHaveBeenCalled();
     expect(h.client().removeAllListeners).toHaveBeenCalledWith('onLogin');
+  });
+});
+
+describe('PlivoVoiceClient when the page goes away', () => {
+  beforeEach(() => {
+    vi.stubGlobal('window', new EventTarget());
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  async function onCall() {
+    const h = harness();
+    const client = new PlivoVoiceClient({ loadSdk: h.loadSdk });
+    await client.connect(CRED);
+    await client.dial(DIAL);
+    return { client, sdk: h.client(), options: h.options };
+  }
+
+  /** What a browser runs as the page starts to go: the listeners, then the `onbeforeunload` one. */
+  function beforeUnload(): Event {
+    const event = new Event('beforeunload', { cancelable: true });
+    window.dispatchEvent(event);
+    (window as unknown as UnloadWindow).onbeforeunload?.(event);
+    return event;
+  }
+
+  it('has the SDK ask on beforeunload instead of hanging up, so Stay keeps the call', async () => {
+    const { sdk, options } = await onCall();
+    expect(options[0]).toMatchObject({ closeProtection: true });
+    const event = beforeUnload();
+    // The browser asks whether to leave, and nothing has ended the call.
+    expect(event.defaultPrevented).toBe(true);
+    expect(sdk.terminate).not.toHaveBeenCalled();
+    expect(sdk.hangup).not.toHaveBeenCalled();
+  });
+
+  it('hangs up the live call once the page really goes', async () => {
+    const onCallEnded = vi.fn();
+    const h = harness();
+    const client = new PlivoVoiceClient({ loadSdk: h.loadSdk, onCallEnded });
+    await client.connect(CRED);
+    await client.dial(DIAL);
+    window.dispatchEvent(new Event('pagehide'));
+    expect(h.client().hangup).toHaveBeenCalledTimes(1);
+    // The SDK's own end event, if it still comes, names no call of ours.
+    h.client().emit('onCallTerminated');
+    expect(onCallEnded).not.toHaveBeenCalled();
+  });
+
+  it('leaves a call ringing in from outside to the SDK', async () => {
+    const h = harness();
+    const client = new PlivoVoiceClient({ loadSdk: h.loadSdk });
+    await client.connect(CRED);
+    h.client().emit('onIncomingCall', '+12025550123', {}, { callUUID: 'uuid-1' });
+    window.dispatchEvent(new Event('pagehide'));
+    expect(h.client().hangup).not.toHaveBeenCalled();
+    expect(h.client().reject).not.toHaveBeenCalled();
+  });
+
+  it('does nothing once disconnected', async () => {
+    const { client, sdk } = await onCall();
+    client.disconnect();
+    window.dispatchEvent(new Event('pagehide'));
+    expect(sdk.hangup).not.toHaveBeenCalled();
   });
 });

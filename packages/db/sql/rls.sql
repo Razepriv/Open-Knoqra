@@ -3,7 +3,7 @@
 -- NULLIF: after a transaction-local set_config commits, the setting reverts to '' (not NULL) for
 -- the rest of the session, so '' must also match nothing (fail closed).
 DO $$ DECLARE t text; BEGIN
-  FOREACH t IN ARRAY ARRAY['contact','audit_event','contact_permission_event','timeline_event','contact_duplicate_dismissal','task','notification','otto_draft','usage_event','provider_credential','call','call_event','voicemail','wallet','ledger_entry','phone_number','provider_balance_snapshot','provider_usage_record','reconciliation_report','setup_progress','number_quote','number_order','ai_credential'] LOOP
+  FOREACH t IN ARRAY ARRAY['contact','audit_event','contact_permission_event','timeline_event','contact_duplicate_dismissal','task','notification','otto_draft','usage_event','provider_credential','call','call_event','voicemail','wallet','ledger_entry','phone_number','provider_balance_snapshot','provider_usage_record','reconciliation_report','setup_progress','number_quote','number_order','ai_credential','dial_session','dial_session_item'] LOOP
     EXECUTE format('ALTER TABLE %I ENABLE ROW LEVEL SECURITY', t);
     EXECUTE format('ALTER TABLE %I FORCE ROW LEVEL SECURITY', t);
     EXECUTE format('DROP POLICY IF EXISTS tenant_isolation ON %I', t);
@@ -170,6 +170,8 @@ BEGIN
   DELETE FROM contact_permission_event WHERE organization_id = org;
   DELETE FROM contact_duplicate_dismissal WHERE organization_id = org;
   DELETE FROM otto_draft WHERE organization_id = org;
+  DELETE FROM dial_session_item WHERE organization_id = org;
+  DELETE FROM dial_session WHERE organization_id = org;
   DELETE FROM task WHERE organization_id = org;
   DELETE FROM notification WHERE organization_id = org;
   DELETE FROM contact WHERE organization_id = org;
@@ -243,7 +245,9 @@ GRANT EXECUTE ON FUNCTION public.knoqra_holds_number(text, text, text) TO knoqra
 -- sender a number sync picks) takes over the number's route from another workspace that no longer
 -- holds it (knoqra_holds_number) while the claimant does. The other workspace's sender for the
 -- number is deleted, and its route with it by the FK cascade: what that workspace's own sync does
--- once it can list its numbers again. SECURITY DEFINER because the app role cannot delete routes
+-- once it can list its numbers again. A route that is not its sender's own number (a receive-only
+-- SMS sender routes every number of its workspace) is deleted on its own: the sender keeps its
+-- number and its other routes. SECURITY DEFINER because the app role cannot delete routes
 -- and the sender belongs to another workspace. Callable only inside the claimant's tenant
 -- transaction. Returns whether the address is the claimant's to route now: no route, its own, or
 -- taken over; false while another workspace still holds the number, and false whenever
@@ -256,6 +260,7 @@ CREATE OR REPLACE FUNCTION public.knoqra_take_over_route(org text, route_provide
 DECLARE
   holder_org text;
   holder_connection text;
+  holder_address text;
 BEGIN
   IF org IS NULL OR current_setting('app.org_id', true) IS DISTINCT FROM org THEN
     RAISE EXCEPTION 'knoqra_take_over_route: call it inside the workspace''s tenant transaction';
@@ -270,9 +275,79 @@ BEGIN
      OR public.knoqra_holds_number(holder_org, route_provider, route_address) IS NOT FALSE THEN
     RETURN false;
   END IF;
-  DELETE FROM public.channel_connection c
+  SELECT c.address INTO holder_address FROM public.channel_connection c
     WHERE c.organization_id = holder_org AND c.id = holder_connection;
+  IF holder_address IS DISTINCT FROM route_address THEN
+    DELETE FROM public.channel_route r
+      WHERE r.organization_id = holder_org AND r.provider = route_provider
+        AND r.channel = route_channel AND r.address = route_address;
+  ELSE
+    DELETE FROM public.channel_connection c
+      WHERE c.organization_id = holder_org AND c.id = holder_connection;
+  END IF;
   RETURN true;
 END $$;
 REVOKE ALL ON FUNCTION public.knoqra_take_over_route(text, text, text, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.knoqra_take_over_route(text, text, text, text) TO knoqra_app;
+
+-- Routes are append-only for the app role, so a workspace drops the route of a number it no longer
+-- holds (knoqra_holds_number is false) through this function. Only its own route, only one that is
+-- not its sender's own number (a sender's own route goes with the sender), and never while the
+-- workspace holds the number or the database cannot tell. Callable only inside that workspace's
+-- tenant transaction. Returns whether a route was dropped.
+CREATE OR REPLACE FUNCTION public.knoqra_drop_released_route(org text, route_provider text, route_channel text, route_address text)
+  RETURNS boolean
+  LANGUAGE plpgsql VOLATILE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp
+  AS $$
+BEGIN
+  IF org IS NULL OR current_setting('app.org_id', true) IS DISTINCT FROM org THEN
+    RAISE EXCEPTION 'knoqra_drop_released_route: call it inside the workspace''s tenant transaction';
+  END IF;
+  IF public.knoqra_holds_number(org, route_provider, route_address) IS NOT FALSE THEN
+    RETURN false;
+  END IF;
+  DELETE FROM public.channel_route r
+    WHERE r.organization_id = org AND r.provider = route_provider
+      AND r.channel = route_channel AND r.address = route_address
+      AND NOT EXISTS (
+        SELECT 1 FROM public.channel_connection c
+        WHERE c.organization_id = org AND c.id = r.connection_id AND c.address = r.address);
+  RETURN FOUND;
+END $$;
+REVOKE ALL ON FUNCTION public.knoqra_drop_released_route(text, text, text, text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.knoqra_drop_released_route(text, text, text, text) TO knoqra_app;
+
+-- Message text search (GET /api/v1/messages/search). Under row-level security Postgres uses a
+-- condition as an index condition only when its operator is LEAKPROOF, and ILIKE is not, so a
+-- search through the policy would read every message of the workspace. This function reads only
+-- the calling workspace's messages (the workspace from app.org_id, as the policy reads it, and
+-- nothing when it is unset or empty), so it can use message_body_search_idx, or
+-- message_organization_recent_idx for a word most messages hold; it plans each call with the
+-- words searched for. It finds a substring of the body, case-insensitively, with the term's own %,
+-- _ and \ taken literally, newest first after the (before_at, before_id) keyset, and returns ids
+-- and times only: the caller reads the messages themselves through row-level security. A term
+-- shorter than 3 characters finds nothing (a trigram needs three). SECURITY DEFINER so its owner
+-- (the migrating role, a superuser or BYPASSRLS) reads past the policy; an owner without either
+-- still gets the workspace's own rows, through the policy, only slower.
+CREATE OR REPLACE FUNCTION public.knoqra_search_messages(term text, before_at timestamptz, before_id text, max_rows integer)
+  RETURNS TABLE(id text, occurred_at timestamptz)
+  LANGUAGE plpgsql STABLE SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp
+  AS $$
+DECLARE
+  org text := NULLIF(current_setting('app.org_id', true), '');
+  pattern text;
+BEGIN
+  IF org IS NULL OR term IS NULL OR length(btrim(term)) < 3 THEN
+    RETURN;
+  END IF;
+  pattern := '%' || replace(replace(replace(term, '\', '\\'), '%', '\%'), '_', '\_') || '%';
+  RETURN QUERY EXECUTE
+    'select m.id, m.occurred_at from public.message m
+      where m.organization_id = $1 and m.body ilike $2
+        and ($3::timestamptz is null or (m.occurred_at, m.id) < ($3, $4))
+      order by m.occurred_at desc, m.id desc
+      limit $5'
+    USING org, pattern, before_at, before_id, least(greatest(coalesce(max_rows, 1), 1), 101);
+END $$;
+REVOKE ALL ON FUNCTION public.knoqra_search_messages(text, timestamptz, text, integer) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.knoqra_search_messages(text, timestamptz, text, integer) TO knoqra_app;

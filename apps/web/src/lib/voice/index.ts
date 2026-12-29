@@ -11,8 +11,10 @@ export { TelnyxVoiceClient } from './telnyx-voice-client';
 export {
   type AnswerInput,
   type CallAudioStreams,
+  checkMicrophone,
   type DialInput,
   type GetUserMedia,
+  type IncomingInvite,
   NO_CALL_AUDIO,
   type VoiceClient,
   type VoiceCredential,
@@ -26,7 +28,18 @@ export interface CreateVoiceClientOptions {
   getUserMedia?: GetUserMedia | undefined;
   fake?: Partial<Pick<FakeVoiceClientOptions, 'delays' | 'onError'>> | undefined;
   telnyx?:
-    | Pick<TelnyxVoiceClientOptions, 'loadSdk' | 'connectTimeoutMs' | 'onError' | 'onCallEnded'>
+    | Pick<
+        TelnyxVoiceClientOptions,
+        | 'loadSdk'
+        | 'connectTimeoutMs'
+        | 'onError'
+        | 'onLineLost'
+        | 'onCallEnded'
+        | 'onIncoming'
+        | 'onIncomingEnded'
+        | 'ringtoneFile'
+        | 'ringbackFile'
+      >
     | undefined;
   plivo?:
     | Pick<PlivoVoiceClientOptions, 'loadSdk' | 'connectTimeoutMs' | 'onError' | 'onCallEnded'>

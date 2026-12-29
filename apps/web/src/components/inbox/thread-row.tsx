@@ -10,6 +10,8 @@ export interface ThreadRowProps {
   selected: boolean;
   now: Date;
   onSelect: (id: string) => void;
+  /** Every text of the workspace is held (`smsReceiveOnly`): a paused SMS row says receive only. */
+  receiveOnly?: boolean;
 }
 
 const DOT: Record<StateTone, string> = {
@@ -36,9 +38,18 @@ export function rowTime(value: string, now: Date): string {
 }
 
 /** One conversation in the list. A button: choosing it sets `?thread=`. */
-export function ThreadRow({ conversation, selected, now, onSelect }: ThreadRowProps) {
+export function ThreadRow({
+  conversation,
+  selected,
+  now,
+  onSelect,
+  receiveOnly = false,
+}: ThreadRowProps) {
   const { contact, channel, composer } = conversation;
-  const state = threadState(channel, composer, now);
+  const state =
+    receiveOnly && channel === 'sms' && composer.mode === 'paused'
+      ? { label: 'Receive only', tone: 'warn' as const }
+      : threadState(channel, composer, now);
   const ChannelIcon = channel === 'whatsapp' ? MessageCircle : MessageSquare;
   const preview = conversation.lastMessagePreview
     ? `${conversation.lastMessageDirection === 'outbound' ? 'You: ' : ''}${conversation.lastMessagePreview}`
@@ -49,6 +60,7 @@ export function ThreadRow({ conversation, selected, now, onSelect }: ThreadRowPr
     <li>
       <button
         type="button"
+        data-conversation-id={conversation.id}
         aria-current={selected ? 'true' : undefined}
         onClick={() => onSelect(conversation.id)}
         className={`flex w-full cursor-pointer flex-col gap-[9px] rounded-[20px] border border-[color:var(--pillBorder)] p-3 text-left ${focusRing} ${

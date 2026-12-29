@@ -10,10 +10,12 @@
   },
   "scripts": {
     "test": "vitest run",
+    "rates:prefixes": "node pro/scripts/build-prefix-rates.mjs",
+    "rates:whatsapp": "node pro/scripts/build-whatsapp-rates.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "libphonenumber-js": "^1.13.17"
+    "libphonenumber-js": "^1.13.18"
   },
   "devDependencies": {
     "@knoqra/config": "workspace:*",

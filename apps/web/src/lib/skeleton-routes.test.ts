@@ -11,6 +11,13 @@ describe('authSkeletonFor', () => {
     expect(authSkeletonFor('/confirm-email')).toBe('confirm-email');
   });
 
+  it('gives the public invite page the sign-in outline', () => {
+    expect(authSkeletonFor('/invite/abcDEF123_-abcDEF123')).toBe('sign-in');
+    expect(authSkeletonFor('/invite/x/')).toBe('sign-in');
+    expect(authSkeletonFor('/invite')).toBeNull();
+    expect(authSkeletonFor('/invitex/y')).toBeNull();
+  });
+
   it('is null for signed-in pages and look-alikes', () => {
     expect(authSkeletonFor('/')).toBeNull();
     expect(authSkeletonFor('/contacts')).toBeNull();

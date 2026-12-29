@@ -73,6 +73,10 @@ function insertColumnsOf(n: ProviderNumber, now: Date) {
  * another sync (a purchase's, say) may have committed a newer list since: a row that sync saw
  * (`lastSyncedAt` after `listedAt`) is not judged by this older list, so a stale list never takes
  * away a number just bought, its inbound route or its caller id.
+ *
+ * `receiveOnlySms`: the workspace may never register for US texting, so its SMS sender is made
+ * receive-only from its numbers (refreshTelnyxSenders). Callers pass
+ * `(await smsRegistrationRefusal(tx, env)) !== null`.
  */
 export async function syncNumbers(
   tx: Tx,
@@ -80,7 +84,7 @@ export async function syncNumbers(
   provider: NumberProviderKind,
   numbers: NumbersProvider,
   now: Date,
-  opts: { listedAt?: Date } = {},
+  opts: { listedAt?: Date; receiveOnlySms?: boolean } = {},
 ): Promise<SyncResult> {
   await lockNumbers(tx, orgId);
   const listedAt = opts.listedAt ?? new Date();
@@ -152,6 +156,7 @@ export async function syncNumbers(
     await refreshTelnyxSenders(tx, {
       orgId,
       whatsappSynced: listed.every((n) => n.whatsappSynced !== false),
+      receiveOnlySms: opts.receiveOnlySms === true,
     });
   }
   return result;

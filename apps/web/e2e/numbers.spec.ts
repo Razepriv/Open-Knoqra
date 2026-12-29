@@ -45,7 +45,8 @@ test('a new workspace sees what to fix, then the checks and tiles follow its set
       '/numbers#get-a-number',
     );
 
-    // A workspace can still bring its own provider account, in Settings; its actions come back.
+    // A workspace whose own provider account is saved (through the API: the Desk offers no form to
+    // one without) gets its provider actions back.
     await connectOwnTelnyx(page);
     await page.goto('/numbers');
     await expect(page.getByRole('button', { name: 'Sync numbers' })).toBeVisible(PIPELINE);
@@ -78,7 +79,7 @@ test('a new workspace sees what to fix, then the checks and tiles follow its set
     .getByRole('combobox', { name: 'Assigned use for +1 202 555 0100' })
     .selectOption({ label: 'Calls and messages' });
   await expect(row(page, 'Number assigned')).toContainText('Pass', PIPELINE);
-  await expect(row(page, '10DLC registration')).toContainText('Pass', PIPELINE);
+  await expect(row(page, 'US texting registration')).toContainText('Pass', PIPELINE);
   // 0102 has WhatsApp capability with approval pending; it is not ready, with a Meta link.
   const whatsapp = row(page, 'WhatsApp approval');
   await expect(whatsapp).toContainText('Pending', PIPELINE);

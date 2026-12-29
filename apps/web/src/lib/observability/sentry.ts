@@ -6,7 +6,10 @@ import type { Breadcrumb, BrowserOptions } from './sentry-sdk';
 export type SentryConfig = NonNullable<WebObservabilityConfig['sentry']>;
 
 export interface ErrorContext {
-  /** Where the error was caught: `react` (the app boundary), `route` (a route error screen). */
+  /**
+   * Where the error was caught: `react` (the app boundary), `route` (a route error screen),
+   * `on-demand` (an edition's piece, loaded on first use, whose code could not load).
+   */
   where: string;
 }
 

@@ -1,18 +1,23 @@
 import { describe, expect, it } from 'vitest';
+import { ApiError } from './api';
 import {
   ATTESTATION_LABELS,
   type Call,
   type CallGuard,
   callErrorCopy,
+  callErrorMessage,
   callStateRank,
   canLogOutcome,
   cutOffEndedCopy,
   cutOffWarningCopy,
   formatDuration,
   guardCopy,
+  inviteMatchesCall,
   isGuardRefusal,
+  pickRingingCall,
   preflightKey,
   recentStateCopy,
+  refusalMessage,
   secondsUntilCutOff,
   spendNoteCopy,
   unreadCount,
@@ -52,6 +57,22 @@ describe('callStateRank', () => {
 
   it('ranks an unknown state below every known one', () => {
     expect(callStateRank('mystery')).toBe(-1);
+  });
+});
+
+describe('a refusal', () => {
+  const paused = new ApiError(403, 'This workspace is paused. Reason: a check.', 'forbidden');
+
+  it("keeps the server's words, since only the server knows why", () => {
+    expect(callErrorMessage(paused)).toBe('This workspace is paused. Reason: a check.');
+    expect(refusalMessage(paused, 'Try again.')).toBe('This workspace is paused. Reason: a check.');
+  });
+
+  it('uses our own words for every other failure', () => {
+    const down = new ApiError(500, 'stack trace', 'internal_error');
+    expect(callErrorMessage(down)).toBe(callErrorCopy('internal_error'));
+    expect(refusalMessage(down, 'Try again.')).toBe('Try again.');
+    expect(refusalMessage(new Error('boom'), 'Try again.')).toBe('Try again.');
   });
 });
 
@@ -340,5 +361,39 @@ describe('guard refusals from POST /calls', () => {
 
   it('keys every preflight under one root, so a refusal can refresh them all', () => {
     expect(preflightKey('+12125550123', undefined).slice(0, 2)).toEqual(['calls', 'preflight']);
+  });
+});
+
+describe('inviteMatchesCall', () => {
+  const record = { fromE164: '+12025550142', toE164: '+12025550100' };
+  it("matches the record's caller, or the dialed number a ring may show instead", () => {
+    expect(inviteMatchesCall('+12025550142', record)).toBe(true);
+    expect(inviteMatchesCall('12025550142', record)).toBe(true);
+    expect(inviteMatchesCall('+12025550100', record)).toBe(true);
+  });
+  it('rules out another caller, but never a ring or record that shows no number', () => {
+    expect(inviteMatchesCall('+12025550177', record)).toBe(false);
+    expect(inviteMatchesCall('', record)).toBe(true);
+    expect(inviteMatchesCall('anonymous', record)).toBe(true);
+    expect(inviteMatchesCall('+12025550177', { fromE164: '', toE164: '+12025550100' })).toBe(true);
+  });
+});
+
+describe('pickRingingCall', () => {
+  const a = { id: 'a', fromE164: '+12025550142', toE164: '+12025550100' };
+  const b = { id: 'b', fromE164: '+12025550177', toE164: '+12025550100' };
+  const hidden = { id: 'h', fromE164: '', toE164: '+12025550100' };
+  it("picks the ring's own caller among calls ringing at once, not just the newest", () => {
+    expect(pickRingingCall('+12025550142', [b, a])?.id).toBe('a');
+    expect(pickRingingCall('+12025550177', [b, a])?.id).toBe('b');
+  });
+  it('picks the hidden caller for a ring that shows no number', () => {
+    expect(pickRingingCall('anonymous', [b, hidden, a])?.id).toBe('h');
+    expect(pickRingingCall('', [b, a])?.id).toBe('b');
+  });
+  it('falls back to a call the ring can be, and gives nothing for another caller only', () => {
+    expect(pickRingingCall('+12025550100', [b])?.id).toBe('b');
+    expect(pickRingingCall('+12025550199', [b, a])).toBeNull();
+    expect(pickRingingCall('+12025550142', [])).toBeNull();
   });
 });

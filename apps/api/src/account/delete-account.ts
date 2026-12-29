@@ -14,14 +14,17 @@ import { announceNewsletterChange, type NewsletterChange } from '../email/newsle
 import type { Env } from '../env';
 import type { ApiExtension } from '../extensions';
 import { logger } from '../lib/logger';
+import { isOwner } from '../lib/roles';
 import { storageKey } from '../messaging/attachments';
+import { lockOrganization, oldestOtherOwner, reassignMemberWork } from './member-removal';
 
 /**
  * Account deletion (`DELETE /api/v1/me`). The signed-in user confirms with their password, then:
  *
  * - a workspace where they are the only member is closed: its data is removed and the money records
  *   the law requires are kept, anonymised (`knoqra_close_workspace` in packages/db/sql/rls.sql);
- * - a workspace with another owner keeps its data, and the user simply leaves it;
+ * - a workspace with another owner keeps its data: the user leaves it, and their tasks (and each
+ *   edition's records, through `memberRemoved`) go to its oldest remaining owner;
  * - a workspace where they are the only owner but others are members blocks the deletion, because
  *   closing it would delete other people's work.
  *
@@ -38,12 +41,22 @@ export interface DeletionPlan {
   blocked: string[];
 }
 
-/** Roles may hold several comma-separated values (Better Auth's member.role). */
-export function hasOwnerRole(role: string): boolean {
-  return role
-    .split(',')
-    .map((r) => r.trim())
-    .includes('owner');
+export type Disposition = keyof DeletionPlan;
+
+/** What happens to one workspace when the user deletes their account. */
+async function dispositionOf(
+  db: Database | Tx,
+  orgId: string,
+  userId: string,
+  role: string,
+): Promise<Disposition> {
+  const others = await db
+    .select({ role: member.role })
+    .from(member)
+    .where(and(eq(member.organizationId, orgId), ne(member.userId, userId)));
+  if (others.length === 0) return 'close';
+  if (!isOwner(role) || others.some((o) => isOwner(o.role))) return 'leave';
+  return 'blocked';
 }
 
 export async function deletionPlan(db: Database, userId: string): Promise<DeletionPlan> {
@@ -53,16 +66,43 @@ export async function deletionPlan(db: Database, userId: string): Promise<Deleti
     .where(eq(member.userId, userId));
   const plan: DeletionPlan = { close: [], leave: [], blocked: [] };
   for (const { orgId, role } of memberships) {
-    const others = await db
-      .select({ role: member.role })
-      .from(member)
-      .where(and(eq(member.organizationId, orgId), ne(member.userId, userId)));
-    if (others.length === 0) plan.close.push(orgId);
-    else if (!hasOwnerRole(role) || others.some((o) => hasOwnerRole(o.role)))
-      plan.leave.push(orgId);
-    else plan.blocked.push(orgId);
+    plan[await dispositionOf(db, orgId, userId, role)].push(orgId);
   }
   return plan;
+}
+
+/**
+ * Thrown inside the deletion when a workspace changed after the plan was made (a co-owner deleted
+ * their account at the same moment, someone joined or left). Nothing has been deleted.
+ */
+export class DeletionPlanChanged extends Error {
+  constructor() {
+    super('deleteAccount: a workspace changed after the plan was made');
+    this.name = 'DeletionPlanChanged';
+  }
+}
+
+/**
+ * Takes the workspace lock and checks the plan still holds for it under the lock. Exported for
+ * tests.
+ */
+export async function lockAndConfirm(
+  tx: Tx,
+  orgId: string,
+  userId: string,
+  expected: Disposition,
+): Promise<void> {
+  await enterTenant(tx, orgId);
+  // The same lock a member removal takes, so a leave, a close and a removal never race. A close
+  // renames the workspace's slug, a key column, so it takes the lock at FOR UPDATE.
+  await lockOrganization(tx, orgId, expected === 'close' ? 'update' : 'no key update');
+  const [mine] = await tx
+    .select({ role: member.role })
+    .from(member)
+    .where(and(eq(member.organizationId, orgId), eq(member.userId, userId)));
+  if (!mine || (await dispositionOf(tx, orgId, userId, mine.role)) !== expected) {
+    throw new DeletionPlanChanged();
+  }
 }
 
 /** Whether `password` is the user's sign-in password (their email-and-password account). */
@@ -132,6 +172,14 @@ export async function deleteAccount(
 ): Promise<void> {
   if (plan.blocked.length > 0) throw new Error('deleteAccount: the plan has blocked workspaces');
   await db.transaction(async (tx) => {
+    // Every workspace is locked first, in one fixed order, so two deletions never deadlock.
+    const expected = new Map<string, Disposition>([
+      ...plan.close.map((orgId) => [orgId, 'close'] as const),
+      ...plan.leave.map((orgId) => [orgId, 'leave'] as const),
+    ]);
+    for (const orgId of [...expected.keys()].sort()) {
+      await lockAndConfirm(tx, orgId, userId, expected.get(orgId) as Disposition);
+    }
     for (const orgId of plan.close) {
       await enterTenant(tx, orgId);
       for (const extension of extensions) await extension.closeWorkspace?.(tx, orgId);
@@ -141,6 +189,17 @@ export async function deleteAccount(
     }
     for (const orgId of plan.leave) {
       await enterTenant(tx, orgId);
+      // The member's work stays with the team: the oldest remaining owner takes it. Nobody
+      // removed them, so they are the actor of what their leaving changes.
+      const reassignTo = await oldestOtherOwner(tx, orgId, userId);
+      if (reassignTo) {
+        await reassignMemberWork(tx, extensions, {
+          orgId,
+          userId,
+          reassignTo,
+          actorUserId: userId,
+        });
+      }
       await auditDeletion(tx, orgId, userId, 'left');
     }
     // Password-reset and similar tokens hold the user id as their value.

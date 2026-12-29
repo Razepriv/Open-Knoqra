@@ -1,4 +1,5 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
+import { isSenderId } from '@knoqra/core';
 import {
   type Contact,
   contact,
@@ -20,6 +21,7 @@ import {
   type SQL,
   sql,
 } from 'drizzle-orm';
+import type { ApiExtension } from '../extensions';
 import {
   auditContactAlone,
   CONTACT_ID_PATTERN,
@@ -58,6 +60,10 @@ const DismissParams = ContactIdParam.extend({
 const MergeBody = z
   .object({ sourceId: safeText({ min: 1, max: 64 }) })
   .openapi('MergeContact', { description: 'The contact to merge into the path contact.' });
+
+/** Folding a phone contact into a short code or sender ID would strand its threads receive-only. */
+const KEEP_THE_PHONE_CONTACT =
+  'Keep the contact with the phone number. Open that one and merge this sender into it.';
 
 const security = [{ session: [] }];
 const json = <T extends z.ZodType>(schema: T) => ({ 'application/json': { schema } });
@@ -106,7 +112,9 @@ const mergeRoute = createRoute({
     401: errorResponse('No valid session'),
     404: errorResponse('No such contact in the active organization'),
     409: errorResponse('No active organization'),
-    422: errorResponse('Self merge, or a contact that is merged or archived'),
+    422: errorResponse(
+      'Self merge, a contact that is merged or archived, or a phone contact merged into a short code or sender ID',
+    ),
   },
 });
 
@@ -187,7 +195,9 @@ export type MergeOutcome =
   | { kind: 'merged'; target: Contact }
   | { kind: 'not_found'; id: string }
   | { kind: 'source_unmergeable' }
-  | { kind: 'target_unmergeable' };
+  | { kind: 'target_unmergeable' }
+  /** The kept contact is a short code or sender ID and the folded one has a phone number. */
+  | { kind: 'target_sender_id' };
 
 /**
  * Merges `sourceId` into `targetId` inside the caller's tenant transaction. Exported so tests can
@@ -198,6 +208,7 @@ export async function mergeInto(
   tenant: Tenant,
   targetId: string,
   sourceId: string,
+  extensions: readonly ApiExtension[] = [],
 ): Promise<MergeOutcome> {
   const { target, source } = await lockBoth(tx, targetId, sourceId);
   // Re-check after locking: a concurrent merge may have retired either row while we waited.
@@ -205,6 +216,11 @@ export async function mergeInto(
   if (!source) return { kind: 'not_found', id: sourceId };
   if (writableAccess(source).kind !== 'ok') return { kind: 'source_unmergeable' };
   if (writableAccess(target).kind !== 'ok') return { kind: 'target_unmergeable' };
+  // A sender ID can never be texted or called, so the phone contact's threads would become
+  // receive-only. The other direction (the sender folded into the phone contact) is fine.
+  if (isSenderId(target.phoneE164) && !isSenderId(source.phoneE164)) {
+    return { kind: 'target_sender_id' };
+  }
 
   // Read both contacts' consent before the histories combine: per channel the more restrictive
   // current status is kept, even when the other contact's grant is newer.
@@ -221,7 +237,23 @@ export async function mergeInto(
     .set({ contactId: target.id })
     .where(eq(contactPermissionEvent.contactId, source.id));
   // Inbox threads follow too: one thread per channel survives, holding both contacts' messages.
-  const conversations = await moveConversationsOnMerge(tx, tenant.orgId, target.id, source.id);
+  // Editions re-point their own rows before the folded threads are deleted.
+  const conversations = await moveConversationsOnMerge(
+    tx,
+    tenant.orgId,
+    target.id,
+    source.id,
+    async (merged) => {
+      for (const extension of extensions) {
+        await extension.contactsMerged?.(tx, {
+          orgId: tenant.orgId,
+          targetId: target.id,
+          sourceId: source.id,
+          conversations: merged,
+        });
+      }
+    },
+  );
   await tx
     .delete(contactDuplicateDismissal)
     .where(
@@ -366,10 +398,21 @@ export const contactDuplicates = new OpenAPIHono<AppEnv>()
       return fail(c, 422, 'validation_error', 'A contact cannot be merged into itself');
     }
     const result = await retryOnConflict(() =>
-      withTenant(db, tenant.orgId, (tx) => mergeInto(tx, tenant, id, sourceId)),
+      withTenant(db, tenant.orgId, (tx) =>
+        mergeInto(tx, tenant, id, sourceId, c.env.EXTENSIONS ?? []),
+      ),
     );
     if (result.kind === 'merged') return ok(c, toContactJson(result.target), 200);
     if (result.kind === 'not_found') return notFound(c, db, tenant, 'contact.merge', result.id);
+    if (result.kind === 'target_sender_id') {
+      await auditContactAlone(db, tenant, {
+        action: 'contact.merge',
+        outcome: 'denied',
+        entityId: id,
+        metadata: { reason: 'target_sender_id', sourceId },
+      });
+      return fail(c, 422, 'validation_error', KEEP_THE_PHONE_CONTACT);
+    }
     const reason = result.kind === 'source_unmergeable' ? 'source' : 'target';
     await auditContactAlone(db, tenant, {
       action: 'contact.merge',

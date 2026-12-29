@@ -28,7 +28,7 @@ function LedgerPanelSkeleton() {
           </div>
         ))}
       </div>
-      <div className="relative overflow-x-auto">
+      <div className="relative overflow-x-hidden">
         <LedgerRowsSkeleton />
       </div>
     </Panel>
@@ -37,8 +37,9 @@ function LedgerPanelSkeleton() {
 
 /**
  * The whole Usage page as a placeholder: the same four rows, so nothing shifts on arrival. The
- * table scrollers are positioned so the rows' screen-reader labels (absolutely placed) stay
- * inside them instead of widening the page on a phone.
+ * table boxes are positioned so the rows' screen-reader labels (absolutely placed) stay inside
+ * them instead of widening the page on a phone. They clip the wide rows instead of scrolling: a
+ * scroll region must take keyboard focus, and a placeholder has nothing to reach.
  */
 export function UsagePageSkeleton() {
   return (
@@ -52,7 +53,7 @@ export function UsagePageSkeleton() {
       <Panel className="flex flex-col gap-4 p-5 sm:p-6">
         <ReconciliationHeading />
         <RunReconciliationSkeleton />
-        <div className="relative overflow-x-auto">
+        <div className="relative overflow-x-hidden">
           <ReconciliationRowsSkeleton />
         </div>
       </Panel>

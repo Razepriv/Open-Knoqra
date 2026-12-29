@@ -28,6 +28,36 @@
           document.documentElement.dataset.shell = 'framed';
       } catch {}
     </script>
+    <!-- Content-Security-Policy (M6d): allow this inline script by its hash. It must come before
+         the module script Vite adds at the end of the head. -->
+    <script>
+      // Stale build: for about a minute after a deploy, an edge can still serve the previous
+      // index.html, whose hashed scripts are gone, and the page would stay on its outline until
+      // reloaded by hand. While the outline is still up (nothing has drawn, so nothing is lost), a
+      // module script or module preload of this site that fails to load reloads the page once for
+      // this build: the key is the entry script, kept in sessionStorage, so a page that fails again
+      // stays as it is. Once the app has drawn this never reloads: a call may be live.
+      addEventListener(
+        'error',
+        (event) => {
+          const el = event.target;
+          const tag = el?.tagName;
+          if (!(tag === 'SCRIPT' ? el.type === 'module' : tag === 'LINK' && el.rel === 'modulepreload')) return;
+          if (!document.getElementById('kq-outline')) return;
+          try {
+            if (new URL(el.src || el.href).origin !== location.origin) return;
+            const entry = document.querySelector('script[type="module"][src]');
+            const key = `knoqra.reloaded:${entry ? entry.src : ''}`;
+            if (sessionStorage.getItem(key)) return;
+            sessionStorage.setItem(key, '1');
+          } catch {
+            return;
+          }
+          location.reload();
+        },
+        true,
+      );
+    </script>
     <!-- First paint before any script: a CSS-only outline of the shell or the auth layout, in #root,
          so React's first render replaces it. tokens.css may not be loaded yet, so each colour falls
          back to its token value (light here, dark below). Sizes follow AppShell and AuthLayout. -->
@@ -74,14 +104,19 @@
       .kq-lbl{height:19.5px;margin-bottom:8px}.kq-lbl>i{width:30%}
       .kq-hint{height:11px;margin-top:8px}.kq-hint>i{width:55%}
       .kq-link{height:21px;margin-top:-8px}
-      .kq-check{align-items:flex-start;gap:12px}
+      .kq-check,.kq-check2{align-items:flex-start;gap:12px}
+      .kq-cl{display:flex;flex-direction:column;flex:1;min-width:0}
+      .kq-pk{flex-direction:column;gap:20px;margin-top:20px}
+      .kq-or{display:flex;align-items:center;gap:12px;height:19.5px}
+      .kq-rule{flex:1;height:1px;background:var(--panelBorder,var(--o-panelBorder))}
       .kq-box{flex:none;width:18px;height:18px;margin-top:3px;border-radius:5px;border:1px solid var(--pillBorder,var(--o-pillBorder));background:var(--cell,var(--o-cell))}
       .kq-btn{display:block;height:48px;border-radius:999px;background:var(--cell,var(--o-cell))}
+      .kq-btn2{background:transparent;border:1px solid var(--pillBorder,var(--o-pillBorder))}
       .kq-after{height:21px}
-      .kq-f2,.kq-f3,.kq-h1,.kq-h3,.kq-link,.kq-check,.kq-after,.kq-t2{display:none}
-      @media (max-width:639px){.kq-r-forgot-password .kq-t2,.kq-r-reset-password .kq-t2,.kq-r-two-factor .kq-t2,.kq-r-confirm-email .kq-t2{display:flex}}
+      .kq-f2,.kq-f3,.kq-h1,.kq-h3,.kq-link,.kq-check,.kq-check2,.kq-w2,.kq-pk,.kq-after,.kq-t2{display:none}
+      @media (max-width:639px){.kq-r-forgot-password .kq-t2,.kq-r-reset-password .kq-t2,.kq-r-two-factor .kq-t2,.kq-r-confirm-email .kq-t2,.kq-r-sign-up .kq-w2{display:flex}.kq-r-sign-up .kq-check .kq-cl>.kq-ln{height:24px!important}}
       .kq-r-confirm-email .kq-f1{display:none}
-      .kq-r-sign-in .kq-f2,.kq-r-sign-in .kq-link,.kq-r-sign-up .kq-f2,.kq-r-sign-up .kq-f3,.kq-r-sign-up .kq-h3,.kq-r-reset-password .kq-h1,.kq-r-reset-password .kq-f2,.kq-r-two-factor .kq-h1,.kq-r-two-factor .kq-check,.kq-r-two-factor .kq-after{display:flex}
+      .kq-r-sign-in .kq-f2,.kq-r-sign-in .kq-link,.kq-r-sign-up .kq-f2,.kq-r-sign-up .kq-f3,.kq-r-sign-up .kq-h3,.kq-r-reset-password .kq-h1,.kq-r-reset-password .kq-f2,.kq-r-two-factor .kq-h1,.kq-r-two-factor .kq-check,.kq-r-two-factor .kq-after,.kq-r-sign-up .kq-check,.kq-r-sign-up .kq-check2,.kq-r-sign-in .kq-pk{display:flex}
       .kq-row{display:flex;align-items:center;justify-content:space-between;gap:16px}
       .kq-stack{display:flex;flex-direction:column;gap:12px}
       @media (min-width:640px){.kq-canvas{padding:16px}[data-shell="framed"] .kq-o{padding:16px}[data-shell="framed"] .kq-canvas{min-height:calc(100dvh - 2rem);border-radius:36px}.kq-circle{width:46px;height:46px}.kq-chip{display:block}.kq-hero{padding:36px}.kq-form{padding:40px}}
@@ -89,11 +124,12 @@
     </style>
   </head>
   <body>
-    <div id="root"><div id="kq-outline" class="kq-o" data-skeleton="shell"><div class="kq-canvas"><span role="status" class="kq-sr">Loading KNOQRA</span><div class="kq-frame" aria-hidden="true"><div class="kq-rail kq-panel" data-skeleton-part="rail"><span class="kq-tile"></span><span class="kq-grow"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-grow"></span><span class="kq-circle"></span></div><div class="kq-col"><div class="kq-top kq-panel" data-skeleton-part="top-bar"><span class="kq-tile"></span><span class="kq-bar" style="width:110px;height:18px;margin:0 8px"></span><span class="kq-grow"></span><span class="kq-chip"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span></div><div class="kq-main kq-panel"></div></div></div><div class="kq-auth" aria-hidden="true"><div class="kq-hero kq-panel" data-skeleton-part="auth-hero"><div class="kq-row"><span class="kq-tile"></span><span class="kq-circle" style="width:42px;height:42px"></span></div><div class="kq-hero-copy"><div><span class="kq-ln" style="height:clamp(39.2px,5.488vw,70.56px)"><i style="width:min(100%,30rem)"></i></span><span class="kq-ln" style="height:clamp(39.2px,5.488vw,70.56px)"><i style="width:min(70%,20rem)"></i></span></div><div><span class="kq-ln" style="height:26px"><i style="width:min(100%,26rem)"></i></span><span class="kq-ln" style="height:26px"><i style="width:min(80%,16rem)"></i></span></div><div class="kq-row" style="justify-content:flex-start;gap:8px"><span class="kq-pill" style="width:84px"></span><span class="kq-pill" style="width:70px"></span><span class="kq-pill" style="width:104px"></span></div></div></div><div class="kq-form kq-panel" data-skeleton-part="auth-form"><div class="kq-form-in" data-skeleton-part="auth-form-column"><div class="kq-stack"><span class="kq-ln" style="height:11px"><i style="width:28%"></i></span><div><span class="kq-ln" style="height:30px"><i style="width:64%"></i></span><span class="kq-ln kq-t2" style="height:30px"><i style="width:40%"></i></span></div></div><div class="kq-fields"><div class="kq-fld kq-f1"><span class="kq-ln kq-lbl"><i></i></span><span class="kq-field" data-skeleton-part="field"></span><span class="kq-ln kq-hint kq-h1"><i></i></span></div><div class="kq-fld kq-f2"><span class="kq-ln kq-lbl"><i></i></span><span class="kq-field" data-skeleton-part="field"></span></div><div class="kq-fld kq-f3"><span class="kq-ln kq-lbl"><i></i></span><span class="kq-field" data-skeleton-part="field"></span><span class="kq-ln kq-hint kq-h3"><i></i></span></div><span class="kq-ln kq-link"><i style="width:38%"></i></span><div class="kq-ln kq-check"><span class="kq-box"></span><span class="kq-ln" style="height:19.25px;flex:1"><i style="width:62%"></i></span></div><span class="kq-btn"></span><span class="kq-ln kq-after"><i style="width:52%"></i></span></div><span class="kq-ln" style="height:21px"><i style="width:58%"></i></span></div></div></div></div></div></div>
+    <div id="root"><div id="kq-outline" class="kq-o" data-skeleton="shell"><div class="kq-canvas"><span role="status" class="kq-sr">Loading KNOQRA</span><div class="kq-frame" aria-hidden="true"><div class="kq-rail kq-panel" data-skeleton-part="rail"><span class="kq-tile"></span><span class="kq-grow"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-grow"></span><span class="kq-circle"></span></div><div class="kq-col"><div class="kq-top kq-panel" data-skeleton-part="top-bar"><span class="kq-tile"></span><span class="kq-bar" style="width:110px;height:18px;margin:0 8px"></span><span class="kq-grow"></span><span class="kq-chip"></span><span class="kq-circle"></span><span class="kq-circle"></span><span class="kq-circle"></span></div><div class="kq-main kq-panel"></div></div></div><div class="kq-auth" aria-hidden="true"><div class="kq-hero kq-panel" data-skeleton-part="auth-hero"><div class="kq-row"><span class="kq-tile"></span><span class="kq-circle" style="width:42px;height:42px"></span></div><div class="kq-hero-copy"><div><span class="kq-ln" style="height:clamp(39.2px,5.488vw,70.56px)"><i style="width:min(100%,30rem)"></i></span><span class="kq-ln" style="height:clamp(39.2px,5.488vw,70.56px)"><i style="width:min(70%,20rem)"></i></span></div><div><span class="kq-ln" style="height:26px"><i style="width:min(100%,26rem)"></i></span><span class="kq-ln" style="height:26px"><i style="width:min(80%,16rem)"></i></span></div><div class="kq-row" style="justify-content:flex-start;gap:8px"><span class="kq-pill" style="width:84px"></span><span class="kq-pill" style="width:70px"></span><span class="kq-pill" style="width:104px"></span></div></div></div><div class="kq-form kq-panel" data-skeleton-part="auth-form"><div class="kq-form-in" data-skeleton-part="auth-form-column"><div class="kq-stack"><span class="kq-ln" style="height:11px"><i style="width:28%"></i></span><div><span class="kq-ln" style="height:30px"><i style="width:64%"></i></span><span class="kq-ln kq-t2" style="height:30px"><i style="width:40%"></i></span></div></div><div class="kq-fields"><div class="kq-fld kq-f1"><span class="kq-ln kq-lbl"><i></i></span><span class="kq-field" data-skeleton-part="field"></span><span class="kq-ln kq-hint kq-h1"><i></i></span></div><div class="kq-fld kq-f2"><span class="kq-ln kq-lbl"><i></i></span><span class="kq-field" data-skeleton-part="field"></span></div><div class="kq-fld kq-f3"><span class="kq-ln kq-lbl"><i></i></span><span class="kq-field" data-skeleton-part="field"></span><span class="kq-ln kq-hint kq-h3"><i></i></span></div><span class="kq-ln kq-link"><i style="width:38%"></i></span><div class="kq-ln kq-check"><span class="kq-box"></span><span class="kq-cl"><span class="kq-ln" style="height:19.25px"><i style="width:62%"></i></span><span class="kq-ln kq-w2" style="height:19.25px"><i style="width:30%"></i></span></span></div><div class="kq-ln kq-check2"><span class="kq-box"></span><span class="kq-cl" style="gap:4px"><span class="kq-cl"><span class="kq-ln" style="height:19.25px"><i style="width:80%"></i></span><span class="kq-ln kq-w2" style="height:19.25px"><i style="width:28%"></i></span></span><span class="kq-cl"><span class="kq-ln" style="height:17.875px"><i style="width:96%"></i></span><span class="kq-ln" style="height:17.875px"><i style="width:58%"></i></span></span></span></div><span class="kq-btn"></span><span class="kq-ln kq-after"><i style="width:52%"></i></span></div><div class="kq-pk"><div class="kq-or"><span class="kq-rule"></span><span class="kq-ln" style="height:19.5px;width:14px"><i style="width:100%"></i></span><span class="kq-rule"></span></div><span class="kq-btn kq-btn2"></span></div><span class="kq-ln" style="height:21px"><i style="width:58%"></i></span><span class="kq-ln" style="height:18px"><i style="width:112px"></i></span></div></div></div></div></div></div>
     <!-- Content-Security-Policy (M6d): allow this inline script by its hash. -->
     <script>
       (() => {
         var page = location.pathname.replace(/\/+$/, '').slice(1);
+        if (page.indexOf('invite/') === 0 && page.indexOf('/', 7) < 0) page = 'sign-in';
         if (['sign-in', 'sign-up', 'forgot-password', 'reset-password', 'two-factor', 'confirm-email'].indexOf(page) < 0) return;
         var outline = document.getElementById('kq-outline');
         outline.className += ` kq-is-auth kq-r-${page}`;

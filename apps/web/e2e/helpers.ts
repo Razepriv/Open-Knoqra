@@ -1,6 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { type Browser, type BrowserContext, expect, type Page } from '@playwright/test';
 import * as OTPAuth from 'otpauth';
+import { SIGNED_UP } from './session';
+import { PROMPT_ANSWERED_STORAGE } from './storage';
 
 export const PASSWORD = 'correct-horse-battery';
 
@@ -19,21 +21,21 @@ export async function signUp(page: Page, account: Account, name = 'Ana Silva') {
   await page.getByLabel('Password').fill(PASSWORD);
   await page.getByRole('checkbox', { name: /I agree to the Terms/ }).check();
   await page.getByRole('button', { name: 'Create account' }).click();
-  await expect(page).not.toHaveURL(/sign-up/);
+  await expect(page).not.toHaveURL(/sign-up/, SIGNED_UP);
 }
 
 export async function signIn(page: Page, account: Account) {
   await page.goto('/sign-in');
   await page.getByRole('textbox', { name: 'Email', exact: true }).fill(account.email);
   await page.getByLabel('Password').fill(PASSWORD);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
 }
 
 export async function newSignedInContext(
   browser: Browser,
   account: Account,
 ): Promise<BrowserContext> {
-  const context = await browser.newContext();
+  const context = await browser.newContext({ storageState: PROMPT_ANSWERED_STORAGE });
   const page = await context.newPage();
   await signIn(page, account);
   await expect(page).toHaveURL(/\/$/);

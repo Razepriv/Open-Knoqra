@@ -1,7 +1,8 @@
 import { SkeletonPanel, SkeletonShell, SkeletonStatus, SkeletonText } from '@knoqra/ui';
 import { useRouterState } from '@tanstack/react-router';
 import { type ComponentType, type ReactNode, useContext } from 'react';
-import { NAV_ITEMS } from '../../lib/nav-items';
+import { extensionNavItems } from '../../extensions';
+import { NAV_ITEMS, WIDE_NAV_ITEMS } from '../../lib/nav-items';
 import { type AppSkeletonId, appSkeletonFor, authSkeletonFor } from '../../lib/skeleton-routes';
 import { CallsPageSkeleton, WalletRibbonSkeleton } from '../calls/call-skeletons';
 import { InboxPageSkeleton, RibbonSkeleton } from '../inbox/inbox-skeletons';
@@ -69,7 +70,7 @@ const InboxOutline = () => (
 );
 const InboxThreadOutline = () => (
   <Quiet id="inbox-thread" label="Loading the inbox">
-    <InboxPageSkeleton />
+    <InboxPageSkeleton thread />
   </Quiet>
 );
 const UsageOutline = () => (
@@ -141,6 +142,7 @@ export function ShellSkeleton() {
     <SkeletonShell
       data-skeleton="shell"
       railItems={NAV_ITEMS.length + 1}
+      wideRailItems={WIDE_NAV_ITEMS.length + extensionNavItems().length}
       titleWidth={outline.title}
       ribbon={Ribbon ? <Ribbon /> : false}
     >

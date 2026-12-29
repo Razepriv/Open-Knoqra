@@ -1,5 +1,6 @@
+import { isSenderId } from '@knoqra/core';
 import { Button } from '@knoqra/ui';
-import { Link } from '@tanstack/react-router';
+import { Link, useNavigate } from '@tanstack/react-router';
 import { type RefObject, useRef, useState } from 'react';
 import { type DuplicateSuggestion, duplicateReasonLabel } from '../../lib/contact360';
 import { useDismissDuplicate, useDuplicates, useMergeContact } from '../../lib/contact360-queries';
@@ -17,10 +18,12 @@ function focusPermissionsHeading() {
 export interface DuplicateCardProps {
   contactId: string;
   contactName: string;
+  /** The viewed contact's phone_e164: a short code or sender ID merges into a phone contact. */
+  contactPhone: string;
 }
 
 /** Suggested matches. Nothing merges unless the person confirms; "not the same" is remembered. */
-export function DuplicateCards({ contactId, contactName }: DuplicateCardProps) {
+export function DuplicateCards({ contactId, contactName, contactPhone }: DuplicateCardProps) {
   const duplicates = useDuplicates(contactId);
   const items = duplicates.data?.items ?? [];
   // Out here, not in a card: a merged or dismissed card is gone before its toast could be read.
@@ -32,6 +35,7 @@ export function DuplicateCards({ contactId, contactName }: DuplicateCardProps) {
           key={suggestion.contact.id}
           contactId={contactId}
           contactName={contactName}
+          contactPhone={contactPhone}
           suggestion={suggestion}
           notify={show}
         />
@@ -49,8 +53,11 @@ interface CardProps extends DuplicateCardProps {
 /** The card's Merge button: a text pill, 32px high with a 19px radius in the Desk. */
 const reviewButton = textPill.replace('h-[34px]', 'h-8').replace('rounded-full', 'rounded-[19px]');
 
-function DuplicateCard({ contactId, contactName, suggestion, notify }: CardProps) {
+function DuplicateCard({ contactId, contactName, contactPhone, suggestion, notify }: CardProps) {
   const other = suggestion.contact;
+  // A short code or sender ID can't be texted or called back, so it is never the contact kept: this
+  // one folds into the phone contact instead (the API refuses the other way round).
+  const intoOther = isSenderId(contactPhone) && !isSenderId(other.phoneE164);
   const dismiss = useDismissDuplicate(contactId);
   const [merging, setMerging] = useState(false);
   const mergeButton = useRef<HTMLButtonElement>(null);
@@ -101,11 +108,11 @@ function DuplicateCard({ contactId, contactName, suggestion, notify }: CardProps
         <button
           ref={mergeButton}
           type="button"
-          aria-label={`Merge ${other.displayName}`}
+          aria-label={intoOther ? `Merge into ${other.displayName}` : `Merge ${other.displayName}`}
           className={reviewButton}
           onClick={() => setMerging(true)}
         >
-          Merge
+          {intoOther ? 'Merge into this one' : 'Merge'}
         </button>
         <button
           type="button"
@@ -127,6 +134,7 @@ function DuplicateCard({ contactId, contactName, suggestion, notify }: CardProps
         contactId={contactId}
         contactName={contactName}
         other={other}
+        intoOther={intoOther}
         open={merging}
         onOpenChange={setMerging}
         mergeButton={mergeButton}
@@ -140,6 +148,8 @@ interface MergeDialogProps {
   contactId: string;
   contactName: string;
   other: DuplicateSuggestion['contact'];
+  /** Fold the viewed contact (a sender) into `other`, then open `other`. */
+  intoOther: boolean;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   /** The Merge button that opened the dialog: cancelling returns focus there. */
@@ -151,12 +161,17 @@ function MergeDialog({
   contactId,
   contactName,
   other,
+  intoOther,
   open,
   onOpenChange,
   mergeButton,
   notify,
 }: MergeDialogProps) {
-  const merge = useMergeContact(contactId);
+  const merge = useMergeContact(intoOther ? other.id : contactId);
+  const navigate = useNavigate();
+  const [kept, folded] = intoOther
+    ? [other.displayName, contactName]
+    : [contactName, other.displayName];
   const [failed, setFailed] = useState(false);
   const [busy, setBusy] = useState(false);
   const merged = useRef(false);
@@ -167,10 +182,17 @@ function MergeDialog({
     setBusy(true);
     setFailed(false);
     try {
-      await merge.mutateAsync(other.id);
+      await merge.mutateAsync(intoOther ? contactId : other.id);
       merged.current = true;
       haptic('success');
-      notify(`Merged ${other.displayName} into ${contactName}.`);
+      notify(`Merged ${folded} into ${kept}.`);
+      if (intoOther) {
+        // This contact is now merged and archived: carry on in the one that was kept.
+        setBusy(false);
+        onOpenChange(false);
+        void navigate({ to: '/contacts/$contactId', params: { contactId: other.id } });
+        return;
+      }
       // The card may unmount before the dialog finishes closing, so move focus now as well.
       focusPermissionsHeading();
       setBusy(false);
@@ -194,8 +216,10 @@ function MergeDialog({
       }
       description={
         <>
-          {`Merge ${other.displayName} into ${contactName}? `}
-          Notes, consent history and timeline move to this contact. The other record is archived.
+          {`Merge ${folded} into ${kept}? `}
+          {intoOther
+            ? `Notes, consent history and timeline move to ${kept}, which has the phone number. This sender is archived.`
+            : 'Notes, consent history and timeline move to this contact. The other record is archived.'}
         </>
       }
     >

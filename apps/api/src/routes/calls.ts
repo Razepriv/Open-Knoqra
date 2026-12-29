@@ -22,7 +22,7 @@ import {
   timelineEvent,
   withTenant,
 } from '@knoqra/db';
-import { and, desc, eq, notInArray, sql } from 'drizzle-orm';
+import { and, desc, eq, gte, isNull, notInArray, or, sql } from 'drizzle-orm';
 import type { Context } from 'hono';
 import type { Env } from '../env';
 import { hangUpAtProvider } from '../events/call-meter';
@@ -53,6 +53,7 @@ import {
   consentRefusal,
   dialOf,
   isAnswerable,
+  isAnsweredBy,
   lockedCall,
   resolveTarget,
   warningsOf,
@@ -68,8 +69,17 @@ import {
   listRoute,
   outcomeRoute,
   preflightRoute,
+  ringingRoute,
 } from './calls-schemas';
 import { openWallet } from './wallet';
+
+/**
+ * How far back `GET /calls/ringing` looks: an inbound call rings for well under this, and an older
+ * row still marked ringing is one the stale-call sweep has yet to close.
+ */
+const RINGING_LOOKUP_MS = 2 * 60_000;
+/** The most calls `GET /calls/ringing` gives: a workspace rarely has more than a few ringing. */
+const RINGING_LOOKUP_LIMIT = 10;
 
 /** Caller id the fake provider dials from. */
 const FAKE_FROM_E164 = '+12025550100';
@@ -89,10 +99,15 @@ const SPEND_MESSAGES: Record<SpendDecision['reason'], string> = {
   ok: 'Spending is allowed.',
 };
 
+/** A short code or sender ID texts in, but has no number to call. */
+const NOT_CALLABLE_MESSAGE = "Short codes and sender IDs can't be called. They only send texts.";
+
 function targetFailure(c: Context, target: Exclude<CallTarget, { kind: 'ok' }>) {
   switch (target.kind) {
     case 'invalid_phone':
       return fail(c, 422, 'invalid_phone', 'Enter a valid phone number.');
+    case 'not_callable':
+      return fail(c, 422, 'invalid_phone', NOT_CALLABLE_MESSAGE);
     case 'emergency':
       return fail(c, 422, 'emergency_not_supported', EMERGENCY_CALL_MESSAGE);
     case 'contact_not_found':
@@ -163,6 +178,8 @@ async function refuseCreate(c: Context, db: Database, tenant: Tenant, error: Cal
       );
     case 'state':
       return fail(c, 409, 'invalid_state', 'The call cannot be authorized now.');
+    case 'dial_item':
+      return fail(c, 409, 'invalid_state', 'This contact is not the one in progress in your list.');
   }
 }
 
@@ -217,6 +234,78 @@ async function endBoundLeg(
     });
     return { kind: 'refused' };
   }
+}
+
+type CancelResult =
+  | { kind: 'not_found' }
+  | { kind: 'not_owner' }
+  | { kind: 'invalid_state' }
+  | { kind: 'bound_meanwhile' }
+  | { kind: 'ok'; json: z.infer<typeof CallSchema>; userId: string };
+
+/**
+ * The cancel itself, in one tenant transaction with the call row locked. `leg` is what
+ * `endBoundLeg` did just before; only a leg it ended lets the cancel go on. A leg bound since its
+ * read (it found none) on a call that has not connected is `bound_meanwhile`: the call's queued
+ * start event bound it in between, so it may be ringing and nothing ended it. The caller ends it
+ * and tries once more. A call that connected or ended meanwhile is `invalid_state`, and its own
+ * events settle it.
+ */
+async function cancelLockedCall(
+  db: Database,
+  env: Env,
+  tenant: Tenant,
+  id: string,
+  leg: Exclude<BoundLeg, { kind: 'refused' }>,
+): Promise<CancelResult> {
+  const endedLeg = leg.kind === 'ended' ? leg.providerCallId : null;
+  return withTenant(db, tenant.orgId, async (tx): Promise<CancelResult> => {
+    const [row] = await lockedCall(tx, id);
+    if (!row) return { kind: 'not_found' };
+    if (row.userId !== tenant.userId) {
+      await insertCallAudit(tx, tenant, notOwnerAudit('call.cancel', id));
+      return { kind: 'not_owner' };
+    }
+    if (row.providerCallId !== null && row.providerCallId !== endedLeg) {
+      const boundMeanwhile = endedLeg === null && PRE_CONNECT_STATES.includes(row.state);
+      return boundMeanwhile ? { kind: 'bound_meanwhile' } : { kind: 'invalid_state' };
+    }
+    const { next, changed } = applyCallSignal(row.state, { type: 'cancel' });
+    if (!changed) return { kind: 'invalid_state' };
+    await tx
+      .update(call)
+      .set({ state: next, endedAt: new Date(), hangupCause: 'canceled', costMicros: 0 })
+      .where(eq(call.id, id));
+    await tx.insert(callEvent).values({
+      organizationId: tenant.orgId,
+      callId: id,
+      rawEventId: 'app:cancel',
+      signal: 'cancel',
+      stateBefore: row.state,
+      stateAfter: next,
+    });
+    // Nothing was billed: every hold of the call, included or on the wallet, is released.
+    if (row.reservationId !== null || row.paidMinutes !== null) {
+      await callBillingOf(env).included.settleCallMinutes(tx, {
+        orgId: tenant.orgId,
+        callId: id,
+        billedMinutes: 0,
+      });
+      await settleCallHolds(tx, {
+        orgId: tenant.orgId,
+        callId: id,
+        reservationId: row.reservationId,
+        costMicros: 0,
+      });
+    }
+    await insertCallAudit(tx, tenant, {
+      action: 'call.cancel',
+      outcome: 'allowed',
+      entityId: id,
+      metadata: { stateBefore: row.state },
+    });
+    return { kind: 'ok', json: await callJsonById(tx, id), userId: row.userId };
+  });
 }
 
 /** The call routes. `deps` is for tests; the app mounts `calls`. */
@@ -277,6 +366,7 @@ export function callsRoutes(deps: CallsDeps = {}) {
       const { target, summary, providerDecision, quote, includedMinutes, billing, guard } = result;
       if (
         target.kind === 'invalid_phone' ||
+        target.kind === 'not_callable' ||
         target.kind === 'emergency' ||
         target.kind === 'contact_not_found'
       ) {
@@ -485,6 +575,37 @@ export function callsRoutes(deps: CallsDeps = {}) {
       });
       return ok(c, found ? toCallJson(found) : null, 200);
     })
+    .openapi(ringingRoute, async (c) => {
+      const { db, tenant } = c.var;
+      const since = new Date(Date.now() - RINGING_LOOKUP_MS);
+      // Every ringing call, not just the newest: with two calls at once, a line may ring for the
+      // older one, and it picks its own by the caller.
+      const found = await withTenant(db, tenant.orgId, async (tx) => {
+        const rows = await tx
+          .select({ row: call, contactId: contact.id, contactName: contact.displayName })
+          .from(call)
+          .leftJoin(
+            contact,
+            and(eq(contact.organizationId, call.organizationId), eq(contact.id, call.contactId)),
+          )
+          .where(
+            and(
+              eq(call.direction, 'inbound'),
+              eq(call.state, 'ringing'),
+              gte(call.createdAt, since),
+              // Not answered yet, or answered by this member and not connected yet (a retry).
+              or(
+                and(isNull(call.reservationId), isNull(call.paidMinutes)),
+                eq(call.userId, tenant.userId),
+              ),
+            ),
+          )
+          .orderBy(desc(call.createdAt), desc(call.id))
+          .limit(RINGING_LOOKUP_LIMIT);
+        return rows.map(fromJoined);
+      });
+      return ok(c, found.map(toCallJson), 200);
+    })
     .openapi(getCallRoute, async (c) => {
       const { db, tenant } = c.var;
       const { id } = c.req.valid('param');
@@ -499,69 +620,24 @@ export function callsRoutes(deps: CallsDeps = {}) {
       const { db, tenant } = c.var;
       const { id } = c.req.valid('param');
       if (!CALL_ID_PATTERN.test(id)) return callNotFound(c, db, tenant, 'call.cancel', id);
-      const leg = await endBoundLeg(db, c.env, tenant, id, deps);
-      if (leg.kind === 'refused') {
-        return fail(
-          c,
-          409,
-          'invalid_state',
-          'This call is already on the line. Hang it up instead.',
-        );
+      const onTheLine = () =>
+        fail(c, 409, 'invalid_state', 'This call is already on the line. Hang it up instead.');
+      let leg = await endBoundLeg(db, c.env, tenant, id, deps);
+      if (leg.kind === 'refused') return onTheLine();
+      let result = await cancelLockedCall(db, c.env, tenant, id, leg);
+      if (result.kind === 'bound_meanwhile') {
+        // Once, never in a loop: the leg is bound now, so this second read either ends it or finds
+        // the call connected or ended, and the locked step then cancels the call or refuses.
+        logger.info('calls.cancel.leg_bound_meanwhile', { orgId: tenant.orgId, callId: id });
+        leg = await endBoundLeg(db, c.env, tenant, id, deps);
+        if (leg.kind === 'refused') return onTheLine();
+        result = await cancelLockedCall(db, c.env, tenant, id, leg);
       }
-      const endedLeg = leg.kind === 'ended' ? leg.providerCallId : null;
-      const result = await withTenant(db, tenant.orgId, async (tx) => {
-        const [row] = await lockedCall(tx, id);
-        if (!row) return { kind: 'not_found' } as const;
-        if (row.userId !== tenant.userId) {
-          await insertCallAudit(tx, tenant, notOwnerAudit('call.cancel', id));
-          return { kind: 'not_owner' } as const;
-        }
-        // Telnyx started the call after the leg check above (the guard bound it meanwhile): its leg
-        // may be ringing, so the cancel is refused and the call's own events settle it.
-        if (row.providerCallId !== null && row.providerCallId !== endedLeg) {
-          return { kind: 'invalid_state' } as const;
-        }
-        const { next, changed } = applyCallSignal(row.state, { type: 'cancel' });
-        if (!changed) return { kind: 'invalid_state' } as const;
-        await tx
-          .update(call)
-          .set({ state: next, endedAt: new Date(), hangupCause: 'canceled', costMicros: 0 })
-          .where(eq(call.id, id));
-        await tx.insert(callEvent).values({
-          organizationId: tenant.orgId,
-          callId: id,
-          rawEventId: 'app:cancel',
-          signal: 'cancel',
-          stateBefore: row.state,
-          stateAfter: next,
-        });
-        // Nothing was billed: every hold of the call, included or on the wallet, is released.
-        if (row.reservationId !== null || row.paidMinutes !== null) {
-          await callBillingOf(c.env).included.settleCallMinutes(tx, {
-            orgId: tenant.orgId,
-            callId: id,
-            billedMinutes: 0,
-          });
-          await settleCallHolds(tx, {
-            orgId: tenant.orgId,
-            callId: id,
-            reservationId: row.reservationId,
-            costMicros: 0,
-          });
-        }
-        await insertCallAudit(tx, tenant, {
-          action: 'call.cancel',
-          outcome: 'allowed',
-          entityId: id,
-          metadata: { stateBefore: row.state },
-        });
-        return { kind: 'ok', json: await callJsonById(tx, id), userId: row.userId } as const;
-      });
       if (result.kind === 'not_found') return callNotFound(c, db, tenant, 'call.cancel', id);
       if (result.kind === 'not_owner') {
         return fail(c, 409, 'invalid_state', 'Only the person on the call can cancel it.');
       }
-      if (result.kind === 'invalid_state') {
+      if (result.kind === 'invalid_state' || result.kind === 'bound_meanwhile') {
         return fail(c, 409, 'invalid_state', 'Only a call that has not connected can be canceled.');
       }
       await releaseCallLock(c.env, result.userId, id);
@@ -576,13 +652,14 @@ export function callsRoutes(deps: CallsDeps = {}) {
         tx.select().from(call).where(eq(call.id, id)).limit(1),
       );
       if (!current) return callNotFound(c, db, tenant, 'call.answer', id);
-      if (!isAnswerable(current)) {
+      // The same person answering again before the call connects is a retry: it succeeds.
+      if (!isAnswerable(current) && !isAnsweredBy(current, tenant.userId)) {
         return fail(c, 409, 'invalid_state', 'Only a ringing inbound call can be answered.');
       }
       if (!(await claimCallLock(c.env, db, tenant, id))) {
         return fail(c, 409, 'call_in_progress', 'Another call is in progress.');
       }
-      let answered: { row: CallRow; json: z.infer<typeof CallSchema> };
+      let answered: { row: CallRow; json: z.infer<typeof CallSchema>; again: boolean };
       try {
         answered = await withTenant(db, tenant.orgId, (tx) => answerCall(tx, c.env, tenant, id));
       } catch (error) {
@@ -600,7 +677,9 @@ export function callsRoutes(deps: CallsDeps = {}) {
         }
         throw error;
       }
-      await publish(c.env, tenant.orgId, { type: 'call.updated', data: answered.json });
+      if (!answered.again) {
+        await publish(c.env, tenant.orgId, { type: 'call.updated', data: answered.json });
+      }
       return ok(c, { call: answered.json, dial: dialOf(answered.row) }, 200);
     })
     .openapi(outcomeRoute, async (c) => {

@@ -1,6 +1,7 @@
 import { createRoute, OpenAPIHono, z } from '@hono/zod-openapi';
 import { type TimelineEventRow, timelineEvent, withTenant } from '@knoqra/db';
 import { and, desc, eq, inArray, type SQL, sql } from 'drizzle-orm';
+import type { AgentIdentity } from '../auth/agent-token';
 import {
   CONTACT_ID_PATTERN,
   ContactIdParam,
@@ -59,6 +60,10 @@ const NoteBody = z
   .object({ body: safeText({ min: 1, max: MAX_NOTE_LENGTH }) })
   .openapi('CreateNote');
 
+/** An AI agent reads message text only with the messages scope, in a contact's timeline too. */
+const mayReadMessages = (agent: AgentIdentity | undefined) =>
+  !agent || agent.scopes.includes('conversations:read');
+
 export function toTimelineJson(row: TimelineEventRow): TimelineEventJson {
   return {
     id: row.id,
@@ -116,7 +121,7 @@ const occurredKey = sql<string>`to_char(${timelineEvent.occurredAt} at time zone
 
 export const contactTimeline = new OpenAPIHono<AppEnv>()
   .openapi(timelineRoute, async (c) => {
-    const { db, tenant } = c.var;
+    const { db, tenant, agent } = c.var;
     const { id } = c.req.valid('param');
     if (!CONTACT_ID_PATTERN.test(id)) {
       return rejectMalformedContactId(c, db, tenant, 'contact.timeline.read');
@@ -152,7 +157,11 @@ export const contactTimeline = new OpenAPIHono<AppEnv>()
       rows.length > query.limit && last
         ? encodeTimelineCursor({ occurredAt: last.key, id: last.row.id })
         : null;
-    return ok(c, { items: page.map((r) => toTimelineJson(r.row)), nextCursor }, 200);
+    const withMessages = mayReadMessages(agent);
+    const items = page.map(({ row }) =>
+      toTimelineJson(row.kind === 'message' && !withMessages ? { ...row, body: null } : row),
+    );
+    return ok(c, { items, nextCursor }, 200);
   })
   .openapi(noteRoute, async (c) => {
     const { db, tenant } = c.var;

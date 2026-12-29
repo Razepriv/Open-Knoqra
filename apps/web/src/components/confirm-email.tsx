@@ -7,10 +7,9 @@ import { meQueryKey } from '../lib/api';
 import { authClient } from '../lib/auth';
 import { type AuthErrorLike, confirmErrorMessage, copy } from '../lib/auth-errors';
 import { showConfirmPromptAgain } from '../lib/confirm-prompt';
+import { authLink } from '../lib/ui-classes';
 import { AuthLayout } from './auth-layout';
 import { FormAlert } from './form-alert';
-
-const linkClass = 'font-medium text-[color:var(--text)] underline underline-offset-4';
 
 type Step = 'ready' | 'pending' | 'confirmed' | 'unusable';
 
@@ -65,7 +64,7 @@ export function ConfirmEmail({ token }: { token: string | undefined }) {
       eyebrow="Confirm email"
       title="Confirm your email address"
       footer={
-        <Link to="/" className={linkClass}>
+        <Link to="/" className={authLink}>
           Go to your desk
         </Link>
       }

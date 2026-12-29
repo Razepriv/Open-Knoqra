@@ -39,11 +39,12 @@ describe('inline script hashes', () => {
     expect(inlineScripts(html)).toEqual(['one()', 'two()']);
   });
 
-  it("finds both of index.html's inline scripts (saved theme, first-paint outline)", () => {
+  it("finds each of index.html's inline scripts (saved theme, stale build, first-paint outline)", () => {
     const scripts = inlineScripts(indexHtml);
-    expect(scripts).toHaveLength(2);
+    expect(scripts).toHaveLength(3);
     expect(scripts[0]).toContain("localStorage.getItem('knoqra.theme')");
-    expect(scripts[1]).toContain("getElementById('kq-outline')");
+    expect(scripts[1]).toContain('location.reload()');
+    expect(scripts[2]).toContain("outline.setAttribute('data-skeleton', page)");
     expect(scriptHashes([indexHtml, indexHtml])).toEqual(scripts.map(sha).sort());
   });
 

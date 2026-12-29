@@ -13,14 +13,19 @@ import { beforeAll, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
 import { sweepStaleCalls } from '../src/events/stale-calls';
 import { includedUsageOf } from '../src/lib/included-usage';
-import { ledgerMessageCost, type MessageCostHook } from '../src/messaging/cost';
+import {
+  closeMessageHolds,
+  ledgerMessageCost,
+  type MessageCostHook,
+  messageReserveKey,
+} from '../src/messaging/cost';
 import { sweepOrgDispatch } from '../src/messaging/dispatch-sweep';
 import { NOT_SENT_FAILURE, sweepOrgMessageHolds } from '../src/messaging/hold-sweep';
 import { dispatchMessage, sendMessage } from '../src/messaging/send';
 import { applyReceipt, ensureConversation, insertMessage } from '../src/messaging/store';
 import { handleProviderEvents } from '../src/queue/consumer';
 import { ingestWebhook } from '../src/routes/webhooks';
-import { walletSummary } from '../src/services/ledger';
+import { reserve, walletSummary } from '../src/services/ledger';
 import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
 import { eventually } from './messaging-helpers';
 
@@ -311,6 +316,50 @@ describe('reserve on send', () => {
     expect(reserves).toHaveLength(0);
     // Sets up a whole org inside the test body: give it the hook budget, not the default.
   }, 60_000);
+
+  it('refuses a number the edition sells no text to, before any hold, row or provider call', async () => {
+    const abroad = await thread(org);
+    const home = await thread(org);
+    const { provider, calls } = countingProvider();
+    // An edition that sells no text to one of the two numbers (Cloud: anything outside US/CA).
+    const refusing: Env = {
+      ...env,
+      EXTENSIONS: [
+        {
+          name: 'test',
+          messagePricing: {
+            price: () => null,
+            refuses: (_env, input) => input.channel === 'sms' && input.toE164 === abroad.phone,
+          },
+        },
+      ],
+    };
+    const send = (t: Thread) =>
+      withAppDb((db) =>
+        sendMessage({ db, env: refusing, tenant: tenantOf(org), provider }, t.conversationId, {
+          clientMessageId: crypto.randomUUID(),
+          body: 'Your table is ready',
+        }),
+      );
+    expect(await send(abroad)).toEqual({
+      kind: 'error',
+      status: 422,
+      code: 'not_textable',
+      message: "KNOQRA can't text numbers in this country.",
+    });
+    expect(calls).toHaveLength(0);
+    expect(await rowsByConversation(org, abroad.conversationId)).toHaveLength(0);
+    expect(await deniedReasons(org)).toContain('destination_refused');
+
+    // Every other number is sold as before, at the flat rate.
+    const sent = await send(home);
+    expect(sent.kind).toBe('created');
+    expect(calls).toHaveLength(1);
+    const id = sent.kind === 'created' ? sent.message.id : '';
+    expect(await entriesFor(org, id)).toMatchObject([
+      { kind: 'reserve', heldDeltaMicros: SMS_RATE },
+    ]);
+  });
 
   it('refuses a send past the stop cap with the cap copy', async () => {
     const capped = await setupOrg('msg-cost-cap');
@@ -801,4 +850,79 @@ describe('holds with no closing receipt', () => {
       vi.useRealTimers();
     }
   }, 90_000);
+});
+
+describe('capture amount', () => {
+  it('charges what the hold reserved, not the flat rate looked up again', async () => {
+    const messageId = newId('mg');
+    const held = 12_345;
+    await withAppDb((db) =>
+      withTenant(db, org.orgId, (tx) =>
+        reserve(tx, {
+          orgId: org.orgId,
+          amountMicros: held,
+          idempotencyKey: messageReserveKey(messageId),
+          refType: 'message',
+          refId: messageId,
+          actorUserId: org.userId,
+        }),
+      ),
+    );
+    const close = () =>
+      withAppDb((db) =>
+        withTenant(db, org.orgId, (tx) =>
+          closeMessageHolds(
+            tx,
+            { orgId: org.orgId, messageId, capture: 'whatsapp' },
+            includedUsageOf(env),
+          ),
+        ),
+      );
+    await close();
+    await close();
+    const captures = (await entriesFor(org, messageId)).filter((e) => e.kind === 'capture');
+    expect(captures).toHaveLength(1);
+    expect(captures[0]).toMatchObject({ balanceDeltaMicros: -held, heldDeltaMicros: -held });
+    expect(held).not.toBe(MESSAGE_RATE_MICROS.whatsapp);
+  });
+  it("holds an edition's price for the message's category and destination, else the flat rate", async () => {
+    const org = await setupOrg('msg-category-price');
+    const priced: Env = {
+      ...env,
+      EXTENSIONS: [
+        {
+          name: 'test',
+          messagePricing: {
+            price: (_env, input) =>
+              input.channel === 'whatsapp' && input.category === 'utility' ? 15_000 : null,
+          },
+        },
+      ],
+    };
+    const hold = (category: 'utility' | 'marketing' | null) =>
+      withAppDb((db) =>
+        withTenant(db, org.orgId, async (tx) => {
+          const messageId = newId('mg');
+          const held = await ledgerMessageCost(priced).beforeSend(tx, {
+            orgId: org.orgId,
+            actorUserId: org.userId,
+            channel: 'whatsapp',
+            messageId,
+            provider: 'fake',
+            toE164: '+12025550100',
+            category,
+          });
+          expect(held.ok).toBe(true);
+          return messageId;
+        }),
+      );
+    const utility = await hold('utility');
+    const marketing = await hold('marketing');
+    const unknown = await hold(null);
+    const heldBy = async (id: string) =>
+      (await entriesFor(org, id)).find((e) => e.kind === 'reserve')?.heldDeltaMicros;
+    expect(await heldBy(utility)).toBe(15_000);
+    expect(await heldBy(marketing)).toBe(MESSAGE_RATE_MICROS.whatsapp);
+    expect(await heldBy(unknown)).toBe(MESSAGE_RATE_MICROS.whatsapp);
+  });
 });

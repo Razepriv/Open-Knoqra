@@ -3,25 +3,45 @@ import {
   auditEvent,
   call,
   callEvent,
+  callRoute,
   ledgerEntry,
+  member,
+  providerCredential,
   providerEventRaw,
   providerNumberRoute,
   timelineEvent,
   voicemail,
   withTenant,
 } from '@knoqra/db';
-import { FakeProvider, TelnyxWebhookAdapter } from '@knoqra/providers';
+import {
+  encodeForm,
+  FakeProvider,
+  PlivoWebhookAdapter,
+  signPlivoV3,
+  TelnyxWebhookAdapter,
+} from '@knoqra/providers';
 import { and, eq, inArray } from 'drizzle-orm';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../src/env';
 import { runCallMeter } from '../src/events/call-meter';
 import { logger } from '../src/lib/logger';
+import { lastFour, providerKeyAad, sealSecret } from '../src/lib/secret-envelope';
 import { handleProviderEvents } from '../src/queue/consumer';
 import { handleDeadLetters, isDeadLetterQueue } from '../src/queue/dead-letter';
 import type { CallMeterMessage } from '../src/queue/messages';
 import { ingestWebhook } from '../src/routes/webhooks';
 import { ensureWallet, settleReservation } from '../src/services/ledger';
-import { api, get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
+import {
+  api,
+  cancelThroughRoutes,
+  get,
+  post,
+  signUp,
+  signUpTeammate,
+  uniqueEmail,
+  withAdminDb,
+  withAppDb,
+} from './helpers';
 
 /*
  * The pipeline end to end, without the Workers queue: `ingestWebhook` runs with a recording queue
@@ -424,6 +444,208 @@ describe('out-of-order delivery', () => {
   });
 });
 
+/** Test-only, non-secret Plivo credentials. */
+const PLIVO_AUTH_ID = 'MATESTONLYAUTHID00000';
+const PLIVO_AUTH_TOKEN = 'test-only-plivo-auth-token-00000000';
+
+/** A Plivo connection for `orgId`, sealed with the test master key, as the connect route saves one. */
+async function savePlivoConnection(orgId: string): Promise<void> {
+  const masterKeyBase64 = env.CREDENTIALS_MASTER_KEY;
+  if (!masterKeyBase64) throw new Error('CREDENTIALS_MASTER_KEY test binding is missing');
+  const sealed = await sealSecret(PLIVO_AUTH_TOKEN, {
+    masterKeyBase64,
+    aad: providerKeyAad(orgId, 'plivo'),
+  });
+  await withAppDb((db) =>
+    withTenant(db, orgId, (tx) =>
+      tx.insert(providerCredential).values({
+        organizationId: orgId,
+        provider: 'plivo',
+        apiKeyCiphertext: sealed.ciphertext,
+        apiKeyIv: sealed.iv,
+        dekWrapped: sealed.dekWrapped,
+        dekIv: sealed.dekIv,
+        keyFingerprint: sealed.keyFingerprint,
+        apiKeyLast4: lastFour(PLIVO_AUTH_TOKEN),
+        accountId: PLIVO_AUTH_ID,
+        connectionId: '12345678901234567',
+        callerIdE164: '+12025550100',
+      }),
+    ),
+  );
+}
+
+/** A Plivo call the API authorized (as POST /calls leaves it): queued, unbound, with its route. */
+async function authorizedPlivoCall(u: User): Promise<{ id: string; clientState: string }> {
+  const id = `cl_${crypto.randomUUID().replaceAll('-', '')}`;
+  const clientState = crypto.randomUUID().replaceAll('-', '');
+  await withAdminDb(async (db) => {
+    await db.insert(call).values({
+      id,
+      organizationId: u.orgId,
+      userId: u.userId,
+      direction: 'outbound',
+      state: 'queued',
+      fromE164: '+12025550100',
+      toE164: '+12025550123',
+      provider: 'plivo',
+      clientState,
+    });
+    await db
+      .insert(callRoute)
+      .values({ clientState, organizationId: u.orgId, callId: id, provider: 'plivo' });
+  });
+  return { id, clientState };
+}
+
+/** Plivo's answer request for a call the browser placed, signed with the workspace's auth token. */
+async function ingestPlivoStart(orgId: string, callUuid: string, clientState: string) {
+  const url = `https://api.knoqra.test/webhooks/plivo/${orgId}/answer`;
+  const body = encodeForm({
+    CallUUID: callUuid,
+    CallStatus: 'in-progress',
+    Direction: 'inbound',
+    Event: 'StartApp',
+    From: 'sip:knoqratest@phone.plivo.com',
+    To: '+12025550123',
+    'X-PH-ClientState': clientState,
+  });
+  const nonce = crypto.randomUUID();
+  const signature = await signPlivoV3({ url, nonce, authToken: PLIVO_AUTH_TOKEN, body });
+  if (signature === null) throw new Error('unsignable Plivo request');
+  const spy = newSpy();
+  const result = await ingestWebhook(
+    spy.env,
+    new PlivoWebhookAdapter({ authToken: PLIVO_AUTH_TOKEN, url }),
+    new Headers({ 'x-plivo-signature-v3': signature, 'x-plivo-signature-v3-nonce': nonce }),
+    body,
+    { organizationId: orgId },
+  );
+  expect(result).toEqual({ status: 200, duplicate: false });
+  return spy.sent.map((m) => m.rawEventId);
+}
+
+/** A stand-in for Plivo's hang-up endpoint: records each call it ends; anything else fails. */
+function plivoHangups() {
+  const hungUp: string[] = [];
+  const impl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const path = `/v1/Account/${PLIVO_AUTH_ID}/Call/`;
+    if (url.origin !== 'https://api.plivo.com' || !url.pathname.startsWith(path)) {
+      return new Response('{}', { status: 500 });
+    }
+    if (init?.method !== 'DELETE') return new Response('{}', { status: 500 });
+    hungUp.push(decodeURIComponent(url.pathname.slice(path.length, -1)));
+    return new Response(null, { status: 204 });
+  }) as typeof fetch;
+  return { impl, hungUp };
+}
+
+/*
+ * The call's queued start event binds its provider leg between the cancel's read of the call and
+ * its locked read (cancelThroughRoutes runs it there). The cancel then ends that leg and cancels
+ * the call; a call that connected or ended meanwhile is still refused. Telnyx's own case, where the
+ * call guard binds the leg, is in call-guard.test.ts.
+ */
+describe('cancel while the start event binds the leg', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  /** Logged once when the cancel's locked read finds a leg bound since its first read. */
+  const RETRY = 'calls.cancel.leg_bound_meanwhile';
+  const retriesOf = (info: { mock: { calls: unknown[][] } }) =>
+    info.mock.calls.filter(([message]) => message === RETRY);
+
+  it('fake: cancels a call its initiated event bound after the cancel read it', async () => {
+    const u = await newUser('pipe-cancel-bound');
+    const created = await dialContact(u);
+    const providerCallId = nextId('fake_call');
+    const ids = await ingestAll([
+      fakeBody({
+        type: 'call.initiated',
+        providerCallId,
+        occurredAt: at(0),
+        payload: outboundPayload(created),
+      }),
+    ]);
+    const info = vi.spyOn(logger, 'info');
+    let meanwhile: Awaited<ReturnType<typeof callRow>>;
+    const r = await cancelThroughRoutes(u.cookie, created.call.id, {
+      afterLegCheck: async () => {
+        await consume(ids);
+        meanwhile = await callRow(created.call.id);
+      },
+    });
+    expect(meanwhile).toMatchObject({ state: 'initiating', providerCallId });
+    expect(r.status).toBe(200);
+    // The leg was ended by the retry, not by a first read that already saw it.
+    expect(retriesOf(info)).toEqual([[RETRY, { orgId: u.orgId, callId: created.call.id }]]);
+    expect(await callRow(created.call.id)).toMatchObject({
+      state: 'canceled',
+      providerCallId,
+      costMicros: 0,
+    });
+    const settlements = await settlementsOf(u.orgId, created.call.id);
+    expect(settlements.map((s) => s.kind)).toEqual(['release']);
+    expect(await lockHolder(u.userId)).toBeNull();
+  });
+
+  it('fake: still refuses a call that ended after the cancel read it', async () => {
+    const u = await newUser('pipe-cancel-ended');
+    const created = await dialContact(u);
+    const providerCallId = nextId('fake_call');
+    const ids = await ingestAll([
+      fakeBody({
+        type: 'call.initiated',
+        providerCallId,
+        occurredAt: at(0),
+        payload: outboundPayload(created),
+      }),
+      fakeBody({
+        type: 'call.completed',
+        providerCallId,
+        occurredAt: at(5),
+        payload: outboundPayload(created, { hangup_cause: 'busy' }),
+      }),
+    ]);
+    const r = await cancelThroughRoutes(u.cookie, created.call.id, {
+      afterLegCheck: async () => {
+        await consume(ids);
+      },
+    });
+    expect(r.status).toBe(409);
+    expect(await callRow(created.call.id)).toMatchObject({ state: 'busy', providerCallId });
+    const settlements = await settlementsOf(u.orgId, created.call.id);
+    expect(settlements.map((s) => s.kind)).toEqual(['release']);
+  });
+
+  it('Plivo: ends a leg the answer request bound after the cancel read the call, then cancels it', async () => {
+    const u = await newUser('pipe-cancel-plivo');
+    await savePlivoConnection(u.orgId);
+    const placed = await authorizedPlivoCall(u);
+    const callUuid = crypto.randomUUID();
+    const ids = await ingestPlivoStart(u.orgId, callUuid, placed.clientState);
+    const plivo = plivoHangups();
+    const info = vi.spyOn(logger, 'info');
+    let meanwhile: Awaited<ReturnType<typeof callRow>>;
+    const r = await cancelThroughRoutes(u.cookie, placed.id, {
+      fetch: plivo.impl,
+      afterLegCheck: async () => {
+        await consume(ids);
+        meanwhile = await callRow(placed.id);
+      },
+    });
+    expect(meanwhile).toMatchObject({ state: 'initiating', providerCallId: callUuid });
+    expect(r.status).toBe(200);
+    expect(retriesOf(info)).toEqual([[RETRY, { orgId: u.orgId, callId: placed.id }]]);
+    expect(plivo.hungUp).toEqual([callUuid]);
+    expect(await callRow(placed.id)).toMatchObject({
+      state: 'canceled',
+      providerCallId: callUuid,
+      costMicros: 0,
+    });
+  });
+});
+
 describe('routing', () => {
   it('parks an unknown client_state: acked, no retry, raw row parked', async () => {
     const ids = await ingestAll([
@@ -642,6 +864,36 @@ describe('inbound', () => {
     });
     expect((await callTimeline(created.id)).map((t) => t.title)).toEqual(['Voicemail · 0:22']);
     expect(await settlementsOf(u.orgId, created.id)).toHaveLength(0);
+  });
+
+  it('with several members and no extension, rings the oldest owner only', async () => {
+    const u = await newUser('pipe-ring-owner');
+    const admin = await signUpTeammate(u.orgId);
+    const laterOwner = await signUpTeammate(u.orgId);
+    await withAdminDb(async (db) => {
+      await db
+        .update(member)
+        .set({ role: 'admin', createdAt: new Date(0) })
+        .where(and(eq(member.organizationId, u.orgId), eq(member.userId, admin.userId)));
+      await db
+        .update(member)
+        .set({ role: 'owner' })
+        .where(and(eq(member.organizationId, u.orgId), eq(member.userId, laterOwner.userId)));
+    });
+    const providerCallId = nextId('fake_in');
+    await consume(await ingestAll([inboundBody(u, providerCallId, 'call.initiated', 0)]));
+
+    const created = await inboundCall(providerCallId);
+    expect(created?.userId).toBe(u.userId);
+    const active = async (cookie: string) =>
+      (
+        (await (await get('/api/v1/calls/active', cookie)).json()) as {
+          data: { id: string } | null;
+        }
+      ).data;
+    expect((await active(u.cookie))?.id).toBe(created?.id);
+    expect(await active(admin.cookie)).toBeNull();
+    expect(await active(laterOwner.cookie)).toBeNull();
   });
 
   it('an inbound call that ends unanswered without voicemail is a "Missed call"', async () => {

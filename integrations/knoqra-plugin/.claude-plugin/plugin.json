@@ -1,0 +1,20 @@
+{
+  "name": "knoqra",
+  "displayName": "KNOQRA",
+  "version": "1.0.0",
+  "description": "Turn a list of people into a ranked call list in KNOQRA, with notes and follow-ups. You place every call.",
+  "author": {
+    "name": "KNOQRA",
+    "email": "hello@knoqra.app",
+    "url": "https://knoqra.app"
+  },
+  "homepage": "https://knoqra.app/ai-agents/",
+  "repository": "https://github.com/Razepriv/knoqra-plugin",
+  "license": "AGPL-3.0-only",
+  "keywords": ["phone", "calls", "contacts", "crm", "call list", "follow-ups"],
+  "icon": "./assets/logo.png",
+  "documentationUrl": "https://knoqra.app/ai-agents/",
+  "supportUrl": "https://knoqra.app/contact/",
+  "privacyPolicyUrl": "https://knoqra.app/privacy/",
+  "termsOfServiceUrl": "https://knoqra.app/terms/"
+}

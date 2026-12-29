@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { expect, test } from '@playwright/test';
+import { TWO_FACTOR_PENDING_KEY } from '../src/lib/two-factor';
 import { codeFor, newAccount, newSignedInContext, PASSWORD, signIn, signUp } from './helpers';
 
 test('name and time zone persist after a reload', async ({ page }) => {
@@ -7,13 +8,15 @@ test('name and time zone persist after a reload', async ({ page }) => {
   await page.goto('/settings');
   await expect(page.getByRole('heading', { name: 'Settings', level: 1 })).toBeVisible();
 
-  await page.getByLabel('Name').fill('Ana Maria Silva');
+  await page.getByRole('region', { name: 'Profile' }).getByLabel('Name').fill('Ana Maria Silva');
   await page.getByLabel('Time zone').selectOption('Europe/Lisbon');
   await page.getByRole('button', { name: 'Save profile' }).click();
   await expect(page.getByText('Profile saved')).toBeVisible();
 
   await page.reload();
-  await expect(page.getByLabel('Name')).toHaveValue('Ana Maria Silva');
+  await expect(page.getByRole('region', { name: 'Profile' }).getByLabel('Name')).toHaveValue(
+    'Ana Maria Silva',
+  );
   await expect(page.getByLabel('Time zone')).toHaveValue('Europe/Lisbon');
 });
 
@@ -22,10 +25,17 @@ test('notification and theme preferences persist after a reload', async ({ page 
   await page.goto('/settings');
   const desktop = page.getByLabel('Desktop notifications');
   await expect(desktop).toBeChecked(); // both notification kinds default to on
-  await desktop.uncheck();
+  // The box follows the saved preference, which updates a moment after the press: wait for it.
+  await desktop.click();
+  await expect(desktop).not.toBeChecked();
   await expect(page.getByText('Preferences saved')).toBeVisible();
+  // The theme shows at once and saves in the background: wait for the save before reloading.
+  const themeSaved = page.waitForResponse(
+    (r) => r.url().endsWith('/api/v1/me/prefs') && r.request().method() === 'PATCH',
+  );
   await page.getByRole('button', { name: 'Dark', exact: true }).click();
   await expect(page.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await themeSaved;
 
   await page.reload();
   await expect(page.getByLabel('Desktop notifications')).not.toBeChecked();
@@ -88,6 +98,9 @@ test('two-factor: enable with a TOTP code, sign in with a code, then with a back
   page,
   context,
 }) => {
+  // A sign-up, two-factor set up, two more sign-ins and turning it off: more than 30 s of work on
+  // a busy machine.
+  test.setTimeout(90_000);
   const account = newAccount();
   await signUp(page, account);
   await page.goto('/settings');
@@ -188,11 +201,22 @@ test('the challenge page keeps a safe next target through sign-in', async ({ pag
   await page.goto('/sign-in?next=/settings');
   await page.getByRole('textbox', { name: 'Email', exact: true }).fill(account.email);
   await page.getByLabel('Password').fill(PASSWORD);
-  await page.getByRole('button', { name: 'Sign in' }).click();
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
   await expect(page).toHaveURL(/\/two-factor/);
+  // A reload keeps the step: this browser noted the sign-in waiting for its code.
+  await page.reload();
+  await expect(page).toHaveURL(/\/two-factor\?next=%2Fsettings$/);
+  await expect(page).toHaveTitle('Two-factor check · KNOQRA');
   await page.getByLabel('Authentication code').fill(codeFor(secret));
   await page.getByRole('button', { name: 'Verify' }).click();
   await expect(page).toHaveURL(/\/settings$/);
+  // The finished step dropped this browser's note, so after a sign-out its address goes to sign in.
+  expect(
+    await page.evaluate((key) => localStorage.getItem(key), TWO_FACTOR_PENDING_KEY),
+  ).toBeNull();
+  // Signed in: the step is over, so opening its address goes on to the Desk.
+  await page.goto('/two-factor');
+  await expect(page).toHaveURL(/\/$/);
 });
 
 test('forgot password shows the same neutral confirmation for any address', async ({ page }) => {

@@ -1,4 +1,5 @@
-import { NAV_ITEMS, SETTINGS_ITEM } from './nav-items';
+import { extensionNavItems } from '../extensions';
+import { NAV_ITEMS, SETTINGS_ITEM, WIDE_NAV_ITEMS } from './nav-items';
 
 export const TASK_TITLE_MAX = 200;
 
@@ -13,14 +14,21 @@ export interface PaletteActions {
   createTask: string | null;
 }
 
-/** Tasks is not in the rail; the palette lists it after Contacts. */
+/** Tasks is not in the rail; the palette lists it, then the power dialer, after Contacts. */
 function destinations(): PaletteDestination[] {
-  const items: PaletteDestination[] = [...NAV_ITEMS, SETTINGS_ITEM].map(({ label, to }) => ({
-    label,
-    to,
-  }));
+  const items: PaletteDestination[] = [...NAV_ITEMS, ...extensionNavItems(), SETTINGS_ITEM].map(
+    ({ label, to }) => ({
+      label,
+      to,
+    }),
+  );
   const at = items.findIndex((i) => i.label === 'Contacts') + 1;
-  return [...items.slice(0, at), { label: 'Tasks', to: '/tasks' }, ...items.slice(at)];
+  return [
+    ...items.slice(0, at),
+    { label: 'Tasks', to: '/tasks' },
+    ...WIDE_NAV_ITEMS.map(({ label, to }) => ({ label, to })),
+    ...items.slice(at),
+  ];
 }
 
 export interface ContactSearchState<T> {

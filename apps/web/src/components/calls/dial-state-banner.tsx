@@ -44,8 +44,8 @@ export interface DialStateBannerProps {
   /** The reason chosen for a US call a call guard asks about, or null. */
   attestation: CallAttestation | null;
   onAttestationChange: (attestation: CallAttestation) => void;
-  /** Clears the dialer, for "Choose another number". */
-  onReset: () => void;
+  /** Clears the dialer, for "Choose another number". Without it (a call list) there is no button. */
+  onReset?: (() => void) | undefined;
 }
 
 const card = 'flex flex-col gap-2 rounded-[20px] px-4 py-[14px]';
@@ -166,9 +166,11 @@ export function DialStateBanner({
                 View permissions
               </Link>
             ) : null}
-            <button type="button" onClick={onReset} className={textPill}>
-              Choose another number
-            </button>
+            {onReset ? (
+              <button type="button" onClick={onReset} className={textPill}>
+                Choose another number
+              </button>
+            ) : null}
           </div>
         </div>
       ) : null}
@@ -245,7 +247,13 @@ function SpendNote({ outcome, reason }: CallPreflight['spend']) {
 }
 
 /** Not now: outside calling hours, or the number's daily limit. Says when, in our own words. */
-function GuardRefusal({ guard, onReset }: { guard: CallGuard; onReset: () => void }) {
+function GuardRefusal({
+  guard,
+  onReset,
+}: {
+  guard: CallGuard;
+  onReset?: (() => void) | undefined;
+}) {
   const copy = guardCopy(guard);
   return (
     <div
@@ -257,9 +265,11 @@ function GuardRefusal({ guard, onReset }: { guard: CallGuard; onReset: () => voi
         {copy.title}
       </span>
       <span className={body}>{copy.body} Nothing was dialed or charged.</span>
-      <button type="button" onClick={onReset} className={`${textPill} self-start`}>
-        Choose another number
-      </button>
+      {onReset ? (
+        <button type="button" onClick={onReset} className={`${textPill} self-start`}>
+          Choose another number
+        </button>
+      ) : null}
     </div>
   );
 }

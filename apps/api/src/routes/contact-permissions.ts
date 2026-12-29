@@ -16,6 +16,9 @@ import {
   withTenant,
 } from '@knoqra/db';
 import { inArray, type SQL, sql } from 'drizzle-orm';
+import type { Env } from '../env';
+import type { ConsentChange } from '../extensions';
+import { runBackgroundTask } from '../lib/auth-context';
 import {
   auditContactAlone,
   CONTACT_ID_PATTERN,
@@ -29,6 +32,7 @@ import {
 } from '../lib/contact-access';
 import type { AppEnv, Tenant } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { logger } from '../lib/logger';
 import { latestPermissionEvents } from '../lib/permissions';
 import { safeText } from '../lib/schemas';
 
@@ -343,6 +347,21 @@ export async function recordKeptConsent(
   }
 }
 
+/** Tells the extensions a contact's consent changed; each one's error is logged, never thrown. */
+export async function announceConsentChange(env: Env, change: ConsentChange): Promise<void> {
+  for (const extension of env.EXTENSIONS ?? []) {
+    if (!extension.consentChanged) continue;
+    try {
+      await extension.consentChanged(env, change);
+    } catch (error) {
+      logger.warn('contact.consent_hook_failed', {
+        extension: extension.name,
+        error: error instanceof Error ? error.message : 'unknown',
+      });
+    }
+  }
+}
+
 export const contactPermissions = new OpenAPIHono<AppEnv>()
   .openapi(getRoute, async (c) => {
     const { db, tenant } = c.var;
@@ -422,6 +441,15 @@ export const contactPermissions = new OpenAPIHono<AppEnv>()
       });
       return fail(c, 422, 'consent_reason_required', REASON_REQUIRED_MESSAGE);
     }
+    runBackgroundTask(
+      announceConsentChange(c.env, {
+        orgId: tenant.orgId,
+        contactId: id,
+        channels: [channel],
+        status,
+      }),
+      (p) => c.executionCtx.waitUntil(p),
+    );
     return ok(c, toChannelJson(channel, result.event, result.event.status), 200);
   })
   .openapi(dncRoute, async (c) => {
@@ -462,5 +490,14 @@ export const contactPermissions = new OpenAPIHono<AppEnv>()
     if (result.refused) {
       return refuseAccess(c, db, tenant, 'contact.permission.do_not_contact', id, result.refused);
     }
+    runBackgroundTask(
+      announceConsentChange(c.env, {
+        orgId: tenant.orgId,
+        contactId: id,
+        channels: CHANNELS,
+        status: 'do_not_contact',
+      }),
+      (p) => c.executionCtx.waitUntil(p),
+    );
     return ok(c, toPermissionsJson(result.events), 200);
   });

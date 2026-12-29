@@ -39,9 +39,15 @@ vi.mock('../../lib/voice-connection', () => ({
   useVoiceStatus: () => ({ data: voiceStatus.data, isPending: false }),
 }));
 
+const contacts = vi.hoisted(() => ({
+  items: [] as { id: string; displayName: string; phoneE164: string }[],
+}));
+
 vi.mock('../../lib/contacts', async (importActual) => ({
   ...(await importActual<typeof import('../../lib/contacts')>()),
-  useContacts: () => ({ data: undefined }),
+  useContacts: () => ({
+    data: contacts.items.length === 0 ? undefined : { pages: [{ items: contacts.items }] },
+  }),
 }));
 
 vi.mock('../../lib/calls', async (importActual) => ({
@@ -70,6 +76,7 @@ beforeAll(async () => {
 afterEach(() => {
   cleanup();
   voiceStatus.data = { provider: 'telnyx', paused: false };
+  contacts.items = [];
 });
 
 const callButton = () => screen.getByRole<HTMLButtonElement>('button', { name: 'Call' });
@@ -96,5 +103,27 @@ describe('Dialer while calling is paused', () => {
     voiceStatus.data = { provider: 'none', paused: true };
     render(<Dialer initialTo="+12025550123" />);
     expect(callButton().disabled).toBe(true);
+  });
+});
+
+describe('Dialer contact suggestions', () => {
+  it('leaves out short codes and sender IDs, which cannot be called', () => {
+    contacts.items = [
+      { id: 'ct_person', displayName: 'Amazon Rep', phoneE164: '+12025550123' },
+      { id: 'ct_code', displayName: 'Amazon', phoneE164: '22395' },
+      { id: 'ct_sender', displayName: 'Amazon Pay', phoneE164: 'AMAZON' },
+    ];
+    render(<Dialer initialTo="Amazon" />);
+    const list = screen.getByRole('list', { name: 'Matching contacts' });
+    expect(list.querySelectorAll('li')).toHaveLength(1);
+    expect(list.textContent).toContain('Amazon Rep');
+    expect(list.textContent).not.toContain('22395');
+    expect(list.textContent).not.toContain('AMAZON');
+  });
+
+  it('shows no list when every match is a sender', () => {
+    contacts.items = [{ id: 'ct_code', displayName: 'Amazon', phoneE164: '22395' }];
+    render(<Dialer initialTo="Amazon" />);
+    expect(screen.queryByRole('list', { name: 'Matching contacts' })).toBeNull();
   });
 });

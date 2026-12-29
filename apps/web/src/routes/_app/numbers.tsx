@@ -4,11 +4,13 @@ import { CapabilityTiles } from '../../components/numbers/capability-tiles';
 import { NumberList } from '../../components/numbers/number-list';
 import { NumbersPageSkeleton } from '../../components/numbers/numbers-page-skeleton';
 import { SetupChecks } from '../../components/numbers/setup-checks';
+import { WhatsAppLinkCard } from '../../components/numbers/whatsapp-link-card';
 import { BlockError } from '../../components/usage/usage-states';
 import { deskSlot } from '../../extensions';
 import { useMe } from '../../lib/api';
 import { canBuyNumbers } from '../../lib/number-purchase';
 import { useNumbers } from '../../lib/numbers';
+import { isOwnerOrAdmin } from '../../lib/roles';
 import {
   editionProvidesNumbers,
   firstStepToDo,
@@ -20,7 +22,6 @@ import {
 } from '../../lib/setup';
 import { focusRing } from '../../lib/ui-classes';
 
-const MANAGER_ROLES = new Set(['owner', 'admin']);
 const linkClass = `inline-flex h-[34px] items-center rounded-full border border-[color:var(--pillBorder)] bg-[color:var(--pill)] px-3 font-medium text-[13px] [box-shadow:var(--pillShadow)] ${focusRing}`;
 
 export const Route = createFileRoute('/_app/numbers')({
@@ -96,7 +97,7 @@ function NumbersPage() {
   }
   if (!setup.data || !numbers.data || !me.data) return <NumbersPageSkeleton />;
 
-  const canManage = MANAGER_ROLES.has(me.data.organization.role);
+  const canManage = isOwnerOrAdmin(me.data.organization.role);
   const NumbersPanel = deskSlot('NumbersPanel');
   const connected = setup.data.checks.find((check) => check.id === 'credential')?.status === 'pass';
   const providerActions = ownProviderActions(setup.data);
@@ -120,6 +121,7 @@ function NumbersPage() {
         canBuy={canBuyNumbers(me.data.organization.role)}
         providerActions={providerActions}
       />
+      <WhatsAppLinkCard numbers={numbers.data} />
       {NumbersPanel && !panelFirst ? <NumbersPanel canManage={canManage} /> : null}
     </div>
   );

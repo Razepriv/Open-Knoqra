@@ -3,10 +3,12 @@ import { Grid3x3, Mic, MicOff, PhoneOff } from 'lucide-react';
 import { type CSSProperties, useState } from 'react';
 import { deskSlot } from '../../extensions';
 import { type Call, cutOffEndedCopy, formatDuration, outcomeLabel } from '../../lib/calls';
-import { formatPhone, gradientFor } from '../../lib/contacts';
+import { callerLabel, gradientFor } from '../../lib/contacts';
 import { callStateDot, callStateLine, elapsedSeconds, isLiveState } from '../../lib/dial';
-import { focusRing } from '../../lib/ui-classes';
+import { isPreConnect } from '../../lib/hangup';
+import { focusRing, textPill } from '../../lib/ui-classes';
 import { useNow } from '../../lib/use-now';
+import { RecordConsentDialog } from '../contact360/record-consent-dialog';
 import { useCallSession } from './call-session';
 import { CutOffWarning } from './cut-off-notice';
 import { Keypad } from './keypad';
@@ -19,8 +21,18 @@ export function remoteNumber(call: Call): string {
 }
 
 export function callName(call: Call): string {
-  return call.contact?.displayName ?? formatPhone(remoteNumber(call));
+  return call.contact?.displayName ?? callerLabel(remoteNumber(call));
 }
+
+/**
+ * Whether Hang up can end the call from this page: always for a call whose line is here, and for one
+ * running elsewhere only before it is answered (the server cancels it).
+ */
+export function canHangUp(elsewhere: boolean, state: string): boolean {
+  return !elsewhere || isPreConnect(state);
+}
+
+export const ELSEWHERE_COPY = 'This call is on another device or tab. Mute it or hang up there.';
 
 /** A dark panel in both themes: the design's live call surface, tinted with the accent. */
 const liveSurface: CSSProperties = {
@@ -76,6 +88,7 @@ export function LiveCallPanel({ call }: { call: Call }) {
   const name = callName(call);
   const muted = session.mute.muted;
   const LiveCallAudio = deskSlot('LiveCallAudio');
+  const LiveCallControls = deskSlot('LiveCallControls');
 
   const press = (key: string) => {
     setDigits((now) => `${now}${key}`.slice(-24));
@@ -109,14 +122,14 @@ export function LiveCallPanel({ call }: { call: Call }) {
         {name}
       </h2>
       <span className={`${mono} text-[12px] text-[color:var(--muted)] leading-none`}>
-        {formatPhone(remoteNumber(call))}
+        {callerLabel(remoteNumber(call))}
       </span>
       <CallTimer
         call={call}
         stoppedAt={endedHere}
         className="mt-[6px] mb-[2px] font-[family-name:var(--font-mono)] text-[60px] text-[color:var(--accent)] leading-none tracking-[-0.03em] [font-variant-numeric:tabular-nums]"
       />
-      {live && LiveCallAudio ? <LiveCallAudio call={call} /> : null}
+      {live && !session.elsewhere && LiveCallAudio ? <LiveCallAudio call={call} /> : null}
       <p role="status" aria-live="polite" className="font-medium text-[15px] leading-[1.3]">
         {endedHere === null
           ? (cutOffEndedCopy(call) ?? callStateLine(call.state, call.direction))
@@ -125,51 +138,66 @@ export function LiveCallPanel({ call }: { call: Call }) {
       {live ? (
         <>
           <CutOffWarning call={call} />
+          {session.elsewhere ? (
+            <p className="max-w-[34ch] text-[13px] text-[color:var(--muted)] leading-[1.4]">
+              {ELSEWHERE_COPY}
+            </p>
+          ) : null}
           <div className="mt-1 flex justify-center gap-[14px]">
-            <button
-              type="button"
-              aria-label="Mute"
-              aria-pressed={muted}
-              title={muted ? 'Unmute' : 'Mute'}
-              onClick={session.mute.toggle}
-              className={`${roundButton} ${
-                muted
-                  ? 'bg-[color:var(--accent)] text-[color:var(--on-accent)]'
-                  : 'bg-[color:var(--pill)] text-[color:var(--text)]'
-              }`}
-            >
-              {muted ? (
-                <MicOff size={22} strokeWidth={1.75} aria-hidden="true" />
-              ) : (
-                <Mic size={22} strokeWidth={1.75} aria-hidden="true" />
-              )}
-            </button>
-            <button
-              type="button"
-              aria-label="Keypad"
-              aria-expanded={keypadOpen}
-              aria-controls="dtmf-keypad"
-              title="Keypad"
-              onClick={() => setKeypadOpen((open) => !open)}
-              className={`${roundButton} ${
-                keypadOpen
-                  ? 'bg-[color:var(--pressed)] [box-shadow:var(--pressedShadow)]'
-                  : 'bg-[color:var(--pill)]'
-              } text-[color:var(--text)]`}
-            >
-              <Grid3x3 size={22} strokeWidth={1.75} aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              aria-label="Hang up"
-              title="Hang up"
-              onClick={() => void session.hangup()}
-              className={`${roundButton} border-transparent text-[color:var(--on-accent)] [background:var(--grad-red)]`}
-            >
-              <PhoneOff size={22} strokeWidth={1.75} aria-hidden="true" />
-            </button>
+            {session.elsewhere ? null : (
+              <>
+                <button
+                  type="button"
+                  aria-label="Mute"
+                  aria-pressed={muted}
+                  title={muted ? 'Unmute' : 'Mute'}
+                  onClick={session.mute.toggle}
+                  className={`${roundButton} ${
+                    muted
+                      ? 'bg-[color:var(--accent)] text-[color:var(--on-accent)]'
+                      : 'bg-[color:var(--pill)] text-[color:var(--text)]'
+                  }`}
+                >
+                  {muted ? (
+                    <MicOff size={22} strokeWidth={1.75} aria-hidden="true" />
+                  ) : (
+                    <Mic size={22} strokeWidth={1.75} aria-hidden="true" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label="Keypad"
+                  aria-expanded={keypadOpen}
+                  aria-controls="dtmf-keypad"
+                  title="Keypad"
+                  onClick={() => setKeypadOpen((open) => !open)}
+                  className={`${roundButton} ${
+                    keypadOpen
+                      ? 'bg-[color:var(--pressed)] [box-shadow:var(--pressedShadow)]'
+                      : 'bg-[color:var(--pill)]'
+                  } text-[color:var(--text)]`}
+                >
+                  <Grid3x3 size={22} strokeWidth={1.75} aria-hidden="true" />
+                </button>
+              </>
+            )}
+            {LiveCallControls ? <LiveCallControls call={call} /> : null}
+            {canHangUp(session.elsewhere, call.state) ? (
+              <button
+                type="button"
+                aria-label="Hang up"
+                title="Hang up"
+                onClick={() => void session.hangup()}
+                className={`${roundButton} border-transparent text-[color:var(--on-accent)] [background:var(--grad-red)]`}
+              >
+                <PhoneOff size={22} strokeWidth={1.75} aria-hidden="true" />
+              </button>
+            ) : null}
           </div>
-          {keypadOpen ? (
+          {call.contact ? (
+            <RecordingConsentEntry contactId={call.contact.id} name={call.contact.displayName} />
+          ) : null}
+          {keypadOpen && !session.elsewhere ? (
             <div id="dtmf-keypad" className="mt-2 flex w-full max-w-[280px] flex-col gap-2">
               <span
                 aria-live="polite"
@@ -185,6 +213,25 @@ export function LiveCallPanel({ call }: { call: Call }) {
         <EndedActions call={call} />
       )}
     </section>
+  );
+}
+
+/** Under a live call: records the contact's consent to be recorded (and any other channel). */
+function RecordingConsentEntry({ contactId, name }: { contactId: string; name: string }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" className={textPill} onClick={() => setOpen(true)}>
+        Record consent
+      </button>
+      <RecordConsentDialog
+        contactId={contactId}
+        contactName={name}
+        open={open}
+        onOpenChange={setOpen}
+        initial={['recording']}
+      />
+    </>
   );
 }
 

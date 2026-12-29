@@ -1,10 +1,14 @@
-import { expect, type Page, test } from '@playwright/test';
+import { expect, type Locator, type Page, test } from '@playwright/test';
 import { addContact, openFromList, timeline } from './contact-helpers';
 import { signUp } from './session';
 
 const OTTO_LABEL = 'Otto, the KNOQRA assistant';
 const ottoWidget = (page: Page) => page.getByRole('region', { name: 'Otto', exact: true });
 const resultCard = (page: Page) => ottoWidget(page).getByRole('article', { name: 'Otto result' });
+const ottoHead = (page: Page) => ottoWidget(page).getByRole('img', { name: OTTO_LABEL });
+/** The circle around the image, which carries Otto's mood. */
+const ottoFrame = (page: Page) => ottoWidget(page).locator('.kq-otto');
+const animationOf = (head: Locator) => head.evaluate((el) => getComputedStyle(el).animationName);
 
 async function contactWithNote(page: Page, name: string, note: string): Promise<void> {
   await page.goto('/contacts');
@@ -45,13 +49,22 @@ test('Otto briefs on a contact from its records and cites where each line came f
   const otto = ottoWidget(page);
   await expect(otto.getByText('OTTO · DRAFTS ONLY · METERED')).toBeVisible();
   await expect(otto.getByText("I'm Otto. What should we do first?")).toBeVisible();
-  await expect(otto.getByRole('img', { name: OTTO_LABEL })).toBeVisible();
+  // Otto is the official mascot art, as on the site, breathing while he waits. No WebGL canvas.
+  const head = ottoHead(page);
+  await expect(head).toBeVisible();
+  await expect(head).toHaveJSProperty('tagName', 'IMG');
+  await expect(head).toHaveAttribute('src', /otto-avatar/);
+  await expect(ottoFrame(page)).toHaveAttribute('data-mood', 'idle');
+  await expect.poll(() => animationOf(head)).toBe('kq-otto-breathe');
+  await expect(otto.locator('canvas')).toHaveCount(0);
 
   await pickContact(page, 'Marta Quinn');
   await otto.getByRole('button', { name: 'Brief me' }).click();
 
   const card = resultCard(page);
   await expect(card.getByText('BRIEF', { exact: true })).toBeVisible();
+  // With a result in hand Otto is happy: one hop, then he goes back to breathing.
+  await expect(ottoFrame(page)).toHaveAttribute('data-mood', 'happy');
   // Screen readers hear the result arrive, and focus is back on the button that asked for it.
   await expect(otto.getByRole('status').filter({ hasText: 'BRIEF ready.' })).toHaveCount(1);
   await expect(otto.getByRole('button', { name: 'Brief me' })).toBeFocused();
@@ -115,8 +128,11 @@ test('What did I miss on a fresh account says you are all caught up', async ({ p
 test('with reduced motion Otto is a still image with the same name', async ({ page }) => {
   await page.emulateMedia({ reducedMotion: 'reduce' });
   await signUp(page);
-  const head = ottoWidget(page).getByRole('img', { name: OTTO_LABEL });
+  const head = ottoHead(page);
   await expect(head).toBeVisible();
   await expect(head).toHaveJSProperty('tagName', 'IMG');
+  await expect(head).toHaveAttribute('src', /otto-avatar/);
+  await expect(ottoFrame(page)).toHaveAttribute('data-motion', 'off');
+  expect(await animationOf(head)).toBe('none');
   await expect(ottoWidget(page).locator('canvas')).toHaveCount(0);
 });

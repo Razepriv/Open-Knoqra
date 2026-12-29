@@ -199,6 +199,122 @@ describe('TelnyxProvider calls', () => {
     await provider(fetchImpl).endCall('v3:abc');
     expect(calls).toHaveLength(1);
   });
+
+  it.each([
+    ['a live call', 200, { is_alive: true }, { state: 'live' }],
+    [
+      'an ended call',
+      200,
+      { is_alive: false, end_time: '2026-12-22T10:00:00Z' },
+      { state: 'ended', endedAt: '2026-12-22T10:00:00Z' },
+    ],
+    ['not alive with no end time', 200, { is_alive: false }, { state: 'unknown' }],
+    ['a call Telnyx no longer knows', 404, {}, { state: 'unknown' }],
+  ])('reads the status of %s', async (_name, status, data, expected) => {
+    const { fetchImpl } = stubFetch([
+      { method: 'GET', url: `${BASE}/calls/v3%3Aabc`, respond: json(status, { data }) },
+    ]);
+    expect(await provider(fetchImpl).callStatus('v3:abc')).toEqual(expected);
+  });
+});
+
+describe('TelnyxProvider inbound ring commands', () => {
+  const TRANSFER = `${BASE}/calls/v3%3Aheld/actions/transfer`;
+  const ok = json(200, { data: { result: 'ok' } });
+
+  it('transfers a held call to a SIP URI, showing the caller and marking the new leg', async () => {
+    const { calls, fetchImpl } = stubFetch([{ method: 'POST', url: TRANSFER, respond: ok }]);
+    await provider(fetchImpl).transferCall('v3:held', {
+      to: 'sip:gencredtest@sip.telnyx.com',
+      from: '+12025550142',
+      timeoutSecs: 30,
+      targetLegClientState: 'knoqra-ring:v3:held',
+      commandId: 'cmd-ring-1',
+    });
+    expect(calls[0]?.body).toEqual({
+      to: 'sip:gencredtest@sip.telnyx.com',
+      from: '+12025550142',
+      timeout_secs: 30,
+      target_leg_client_state: btoa('knoqra-ring:v3:held'),
+      command_id: 'cmd-ring-1',
+    });
+    // Never the original leg's own client state: its events must keep resolving as before.
+    expect(calls[0]?.body).not.toHaveProperty('client_state');
+  });
+
+  it('leaves the caller id to Telnyx without one, and keeps the ring time in range', async () => {
+    const { calls, fetchImpl } = stubFetch(
+      [1, 99_999].map(() => ({ method: 'POST', url: TRANSFER, respond: ok })),
+    );
+    for (const timeoutSecs of [1, 99_999]) {
+      await provider(fetchImpl).transferCall('v3:held', {
+        to: 'sip:gencredtest@sip.telnyx.com',
+        from: null,
+        timeoutSecs,
+        targetLegClientState: 'knoqra-ring:v3:held',
+        commandId: 'cmd-ring-2',
+      });
+    }
+    expect(calls.every((c) => !Object.hasOwn(c.body as object, 'from'))).toBe(true);
+    expect(calls.map((c) => (c.body as { timeout_secs: number }).timeout_secs)).toEqual([5, 600]);
+  });
+
+  it('rejects a held call with its cause and command id', async () => {
+    const { calls, fetchImpl } = stubFetch([
+      { method: 'POST', url: `${BASE}/calls/v3%3Aheld/actions/reject`, respond: ok },
+    ]);
+    await provider(fetchImpl).rejectCall('v3:held', 'USER_BUSY', 'cmd-reject-1');
+    expect(calls[0]?.body).toEqual({ cause: 'USER_BUSY', command_id: 'cmd-reject-1' });
+  });
+
+  it('reads a browser login SIP user name, and nothing else of the credential', async () => {
+    const { fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url: `${BASE}/telephony_credentials/cred-1`,
+        respond: json(200, {
+          data: { id: 'cred-1', sip_username: 'gencredabc', sip_password: 'not-for-us' },
+        }),
+      },
+    ]);
+    await expect(provider(fetchImpl).telephonyCredentialSipUsername('cred-1')).resolves.toBe(
+      'gencredabc',
+    );
+  });
+
+  it('answers null for a credential the account does not have, or another one', async () => {
+    const { fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url: `${BASE}/telephony_credentials/cred-gone`,
+        respond: json(404, { errors: [{ code: '10005' }] }),
+      },
+      {
+        method: 'GET',
+        url: `${BASE}/telephony_credentials/cred-2`,
+        respond: json(200, { data: { id: 'cred-other', sip_username: 'gencredother' } }),
+      },
+    ]);
+    await expect(
+      provider(fetchImpl).telephonyCredentialSipUsername('cred-gone'),
+    ).resolves.toBeNull();
+    await expect(provider(fetchImpl).telephonyCredentialSipUsername('cred-2')).resolves.toBeNull();
+  });
+
+  it('throws any other failure, so the caller can retry it', async () => {
+    const { fetchImpl } = stubFetch([
+      {
+        method: 'GET',
+        url: `${BASE}/telephony_credentials/cred-1`,
+        respond: json(503, { errors: [{ code: '10011' }] }),
+      },
+    ]);
+    const error = await provider(fetchImpl)
+      .telephonyCredentialSipUsername('cred-1')
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelnyxApiError);
+    expect((error as TelnyxApiError).status).toBe(503);
+  });
 });
 
 const fixture = (name: string): unknown =>
@@ -1083,6 +1199,27 @@ describe('TelnyxProvider number purchase', () => {
     }
   });
 
+  it("reads an order's status, and takes only a plain failure for one", async () => {
+    const order = (id: string, status: string) => json(200, { data: { id, status } });
+    for (const [respond, expected] of [
+      [order('ord-1', 'success'), 'completed'],
+      [order('ord-1', 'failure'), 'failed'],
+      [order('ord-1', 'pending'), 'pending'],
+      [order('ord-1', 'something-new'), 'pending'],
+      [order('ord-2', 'failure'), 'pending'],
+      [json(404, { errors: [{ code: '10005' }] }), 'pending'],
+    ] as const) {
+      const { fetchImpl } = stubFetch([
+        { method: 'GET', url: `${BASE}/number_orders/ord-1`, respond },
+      ]);
+      expect(await provider(fetchImpl).orderStatus('ord-1')).toBe(expected);
+    }
+    const { fetchImpl } = stubFetch([
+      { method: 'GET', url: `${BASE}/number_orders/ord-1`, respond: json(503, {}) },
+    ]);
+    await expect(provider(fetchImpl).orderStatus('ord-1')).rejects.toMatchObject({ status: 503 });
+  });
+
   it('turns a 401 into a TelnyxApiError that leaks neither key nor body', async () => {
     const { fetchImpl } = stubFetch([
       {
@@ -1164,6 +1301,46 @@ describe('releasing a number', () => {
     await expect(provider(fetchImpl).releaseNumber('../balance')).rejects.toBeInstanceOf(
       TelnyxApiError,
     );
+    expect(calls).toHaveLength(0);
+  });
+});
+
+describe('deleting a browser login', () => {
+  const id = '0ccc7b54-4df3-4bca-a65a-3da1ecc777f0';
+  const url = `${BASE}/telephony_credentials/${id}`;
+
+  it('deletes the login', async () => {
+    const { calls, fetchImpl } = stubFetch([
+      { method: 'DELETE', url, respond: json(200, { data: { id } }) },
+    ]);
+    await expect(provider(fetchImpl).deleteTelephonyCredential(id)).resolves.toBe('deleted');
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.headers.get('authorization')).toBe(`Bearer ${API_KEY}`);
+  });
+
+  it('reads a 404 as a login Telnyx no longer has, not as an error', async () => {
+    const { fetchImpl } = stubFetch([
+      { method: 'DELETE', url, respond: json(404, { errors: [{ code: '10005' }] }) },
+    ]);
+    await expect(provider(fetchImpl).deleteTelephonyCredential(id)).resolves.toBe('not_found');
+  });
+
+  it('throws the status and code of any other refusal', async () => {
+    const { fetchImpl } = stubFetch([
+      { method: 'DELETE', url, respond: json(500, { errors: [{ code: '10016' }] }) },
+    ]);
+    const error = await provider(fetchImpl)
+      .deleteTelephonyCredential(id)
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(TelnyxApiError);
+    expect(error).toMatchObject({ status: 500, code: '10016' });
+  });
+
+  it('refuses an id that is not a Telnyx id without calling Telnyx', async () => {
+    const { calls, fetchImpl } = stubFetch([]);
+    await expect(
+      provider(fetchImpl).deleteTelephonyCredential('../phone_numbers/1'),
+    ).rejects.toBeInstanceOf(TelnyxApiError);
     expect(calls).toHaveLength(0);
   });
 });

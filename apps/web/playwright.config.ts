@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs';
+import { availableParallelism } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { defineConfig, devices } from '@playwright/test';
 import { API_ORIGIN, API_PORT, WEB_ORIGIN, WEB_PORT } from './e2e/ports';
+import { PROMPT_ANSWERED_STORAGE } from './e2e/storage';
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 // Never adopt a server that is already running: a stale API or Vite would test the wrong code.
@@ -28,21 +30,41 @@ const includePixel = process.env.KNOQRA_PIXEL === '1';
 const slowSuites = ['**/crawl.spec.ts', '**/a11y.spec.ts'];
 const skipSlowSuites = !!process.env.CI && process.env.KNOQRA_FULL_E2E !== '1';
 
+// KNOQRA_E2E_BUILD=1 serves the production build (dist/) with `vite preview`, which proxies /api
+// like the dev server does. CI sets it after building the Desk: it tests what ships, and a page
+// load is a few bundled files where the dev server sends about 200 modules (4 MB of unminified
+// JS) per navigation, which on a two-core runner put most of a test's 30 s into page loads.
+const serveBuild = process.env.KNOQRA_E2E_BUILD === '1';
+if (serveBuild && !existsSync(fileURLToPath(new URL('./dist/index.html', import.meta.url)))) {
+  throw new Error(
+    'KNOQRA_E2E_BUILD=1 serves dist/, which is missing: run `pnpm --filter @knoqra/web build` first.',
+  );
+}
+
+// One local `wrangler dev` and one Postgres serve every worker. At the default (half the CPU
+// threads) the API answered slower than the 5 s expect timeout and sign-ups timed out, so a
+// workstation runs 4. A CI runner has fewer cores than that (two on a private repository's
+// standard runner): there 4 workers, each with its own Chromium, starved the API, Vite and each
+// other, and steps ran four to six times slower than on a workstation, so CI runs one worker per
+// core, up to 4.
+const workers = process.env.CI ? Math.min(4, Math.max(1, availableParallelism())) : 4;
+
 export default defineConfig({
   testDir: './e2e',
   testMatch: '**/*.spec.ts', // *.test.ts here are vitest unit tests
   globalSetup: './e2e/global-setup.ts',
   forbidOnly: !!process.env.CI,
-  // One local `wrangler dev` and one Postgres serve every worker. At the default (half the CPU
-  // threads) the API answered slower than the 5 s expect timeout and sign-ups timed out.
-  workers: 4,
+  workers,
   retries: process.env.CI ? 1 : 0,
-  // A shared CI runner answers slower than a dev machine; 5 s expects timed out under load there.
-  expect: { timeout: process.env.CI ? 10_000 : 5_000 },
+  // A shared CI runner, or a dev machine busy with other work, answers slower than an idle one:
+  // 5 s expects timed out under load in both, so both wait up to 10 s.
+  expect: { timeout: 10_000 },
   reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'list',
   use: {
     baseURL: WEB_ORIGIN,
     trace: 'retain-on-failure',
+    // The call-notification prompt card is answered already (see e2e/storage.ts).
+    storageState: PROMPT_ANSWERED_STORAGE,
   },
   projects: [
     {
@@ -104,10 +126,12 @@ export default defineConfig({
       timeout: 120_000,
     },
     {
-      command: `pnpm exec vite --port ${WEB_PORT} --strictPort`,
+      command: `pnpm exec vite${serveBuild ? ' preview' : ''} --port ${WEB_PORT} --strictPort`,
       url: WEB_ORIGIN,
       reuseExistingServer: false,
-      timeout: 60_000,
+      // Vite starts while `wrangler dev` does. On a machine busy with other work it took 30 s on
+      // its own (config load, then the dependency hash), and twice missed a 60 s budget.
+      timeout: 120_000,
     },
   ],
 });

@@ -1,5 +1,7 @@
 import {
   auditEvent,
+  call,
+  callEvent,
   contact,
   ledgerEntry,
   member,
@@ -7,11 +9,19 @@ import {
   phoneNumber,
   providerCredential,
   session,
+  task,
   user,
   wallet,
 } from '@knoqra/db';
 import { and, eq, sql } from 'drizzle-orm';
 import { describe, expect, it } from 'vitest';
+import {
+  DeletionPlanChanged,
+  type Disposition,
+  deleteAccount,
+  deletionPlan,
+  lockAndConfirm,
+} from '../src/account/delete-account';
 import {
   api,
   get,
@@ -216,6 +226,51 @@ describe('DELETE /api/v1/me', () => {
     expect((await get('/api/v1/me', ownerCookie)).status).toBe(200);
   });
 
+  it('hands a leaving member’s tasks to the oldest remaining owner instead of deleting them', async () => {
+    const ownerCookie = await signUp(uniqueEmail('del-task-host'), 'Task Host');
+    const host = await whoAmI(ownerCookie);
+    const mate = await signUpTeammate(host.orgId);
+    const created = await post('/api/v1/tasks', mate.cookie, { title: 'Send the proposal' });
+    expect(created.status).toBe(201);
+    const taskId = ((await created.json()) as { data: { id: string } }).data.id;
+
+    expect((await deleteMe(mate.cookie, PASSWORD)).status).toBe(200);
+
+    const rows = await withAdminDb((db) => db.select().from(task).where(eq(task.id, taskId)));
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.ownerUserId).toBe(host.userId);
+  });
+
+  it('deletes nothing when a co-owner left after the plan was made (two owners deleting at once)', async () => {
+    const ownerCookie = await signUp(uniqueEmail('del-coowner-a'), 'Co-owner A');
+    const a = await whoAmI(ownerCookie);
+    const b = await signUpTeammate(a.orgId);
+    await withAdminDb((db) =>
+      db
+        .update(member)
+        .set({ role: 'owner' })
+        .where(and(eq(member.organizationId, a.orgId), eq(member.userId, b.userId))),
+    );
+    // A's plan sees B as the other owner, so A would leave the shared workspace.
+    const stale = await withAdminDb((db) => deletionPlan(db, a.userId));
+    expect(stale.leave).toContain(a.orgId);
+    // B's own deletion lands first and takes B's membership with it.
+    await withAdminDb((db) =>
+      db.delete(member).where(and(eq(member.organizationId, a.orgId), eq(member.userId, b.userId))),
+    );
+
+    await expect(
+      withAdminDb((db) => deleteAccount(db, [], a.userId, stale, new Map())),
+    ).rejects.toBeInstanceOf(DeletionPlanChanged);
+    expect(await userExists(a.userId)).toBe(true);
+    const members = await withAdminDb((db) =>
+      db.select().from(member).where(eq(member.organizationId, a.orgId)),
+    );
+    expect(members.map((m) => m.userId)).toEqual([a.userId]);
+    // A fresh plan now sees A as the only member, and the deletion closes the workspace.
+    expect((await withAdminDb((db) => deletionPlan(db, a.userId))).close).toContain(a.orgId);
+  });
+
   it('keeps Better Auth delete-user switched off, so there is one deletion path', async () => {
     const cookie = await signUp(uniqueEmail('del-ba'), 'Better Auth');
     const r = await api('/api/auth/delete-user', {
@@ -237,5 +292,125 @@ describe('DELETE /api/v1/me', () => {
       const [org] = await db.select().from(organization).where(eq(organization.id, orgId));
       expect(org?.name).not.toBe('Closed workspace');
     });
+  });
+});
+
+/** The Postgres error code under a failed query, or the error itself. */
+function pgCode(error: unknown): string {
+  const wrapped = error as { code?: string; cause?: { code?: string } };
+  return wrapped.cause?.code ?? wrapped.code ?? String(error);
+}
+
+/**
+ * Holds the lock an account deletion takes on `orgId` for `userId`, and meanwhile writes a task in
+ * the workspace from another connection: 'written', or the Postgres code that stopped it.
+ */
+function writeWhileDeletionHolds(
+  orgId: string,
+  userId: string,
+  expected: Disposition,
+  ownerUserId: string,
+): Promise<string> {
+  return withAppDb((db) =>
+    db.transaction(async (tx) => {
+      await lockAndConfirm(tx, orgId, userId, expected);
+      return withAdminDb((other) =>
+        other.transaction(async (t) => {
+          await t.execute(sql`set local lock_timeout = '300ms'`);
+          await t.insert(task).values({
+            organizationId: orgId,
+            ownerUserId,
+            title: 'Written during an account deletion',
+          });
+        }),
+      ).then(
+        () => 'written',
+        (error: unknown) => pgCode(error),
+      );
+    }),
+  );
+}
+
+describe('the lock an account deletion takes on each workspace', () => {
+  it('keeps new rows out of a workspace it closes, which renames its slug, a key column', async () => {
+    // Without it a row written during the close takes KEY SHARE on the workspace, and the close's
+    // slug update then waits on it: with the row's own wait on a contact the close deleted, a
+    // deadlock (40P01) that could fail DELETE /me after the subscription was cancelled.
+    const solo = await whoAmI(await signUp(uniqueEmail('del-lock-close'), 'Solo'));
+    expect((await withAppDb((db) => deletionPlan(db, solo.userId))).close).toEqual([solo.orgId]);
+    expect(await writeWhileDeletionHolds(solo.orgId, solo.userId, 'close', solo.userId)).toBe(
+      '55P03',
+    );
+  });
+
+  it('lets rows into a workspace it only leaves', async () => {
+    const host = await whoAmI(await signUp(uniqueEmail('del-lock-leave'), 'Host'));
+    const mate = await signUpTeammate(host.orgId);
+    expect((await withAppDb((db) => deletionPlan(db, mate.userId))).leave).toContain(host.orgId);
+    expect(await writeWhileDeletionHolds(host.orgId, mate.userId, 'leave', host.userId)).toBe(
+      'written',
+    );
+  });
+});
+
+/** Waits until a backend of this database is blocked on a lock while closing a workspace. */
+async function closeBlockedOnALock(): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    const rows = await withAdminDb((db) =>
+      db.execute<{ waiting: number }>(sql`
+        select count(*)::int as waiting from pg_stat_activity
+        where datname = current_database() and wait_event_type = 'Lock'
+          and query ilike '%knoqra_close_workspace%'`),
+    );
+    if ((rows.rows[0]?.waiting ?? 0) > 0) return;
+    await new Promise((r) => setTimeout(r, 50));
+  }
+  throw new Error('the deletion never waited on the call row');
+}
+
+describe('DELETE /api/v1/me while a call webhook writes to the workspace', () => {
+  it('runs the deletion again when Postgres aborts it to break a deadlock', async () => {
+    const cookie = await signUp(uniqueEmail('del-deadlock'), 'Solo');
+    const solo = await whoAmI(cookie);
+    const callId = crypto.randomUUID();
+    await withAdminDb((db) =>
+      db.insert(call).values({
+        id: callId,
+        organizationId: solo.orgId,
+        userId: solo.userId,
+        direction: 'outbound',
+        state: 'connected',
+        fromE164: '+12025550100',
+        toE164: '+12025550199',
+        provider: 'fake',
+        clientState: crypto.randomUUID().replaceAll('-', ''),
+      }),
+    );
+    let deletion: Promise<Response> | undefined;
+    // A webhook for the call in the closing workspace: it locks the call row first (lockCall), and
+    // takes nothing on the workspace until it writes the call's event.
+    await withAdminDb((db) =>
+      db.transaction(async (t) => {
+        // This side never runs the deadlock check first, so Postgres aborts the deletion, which
+        // waited first: the case that answered 500 after the subscription was already cancelled.
+        await t.execute(sql`set local deadlock_timeout = '10s'`);
+        await t.execute(sql`select id from call where id = ${callId} for update`);
+        deletion = deleteMe(cookie, PASSWORD);
+        // The deletion holds the workspace FOR UPDATE and waits on the call row...
+        await closeBlockedOnALock();
+        // ...and the event's foreign key needs the workspace: a deadlock.
+        await t.insert(callEvent).values({
+          organizationId: solo.orgId,
+          callId,
+          rawEventId: `raw_${crypto.randomUUID()}`,
+          signal: 'hangup',
+          stateBefore: 'connected',
+          stateAfter: 'completed',
+        });
+      }),
+    );
+    const r = await (deletion as Promise<Response>);
+    expect(r.status).toBe(200);
+    expect(await userExists(solo.userId)).toBe(false);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   expandRoutes,
   matchesKnownRoute,
+  parseExtensionPagePatterns,
   parseRoutePatterns,
   type RoutePattern,
   readRoutePatterns,
@@ -77,6 +78,36 @@ export interface FileRouteTypes {
 
   it('throws when the interface is missing', () => {
     expect(() => parseRoutePatterns('export const x = 1;')).toThrow(/FileRoutesById/);
+  });
+});
+
+describe('parseExtensionPagePatterns', () => {
+  it('reads the pages under the shell and beside the sign-in page', () => {
+    const entry = [
+      'export const deskExtension = {',
+      "  name: 'example',",
+      '  publicPages: [',
+      "    { path: 'welcome', component: Welcome },",
+      '  ],',
+      '  pages: [',
+      '    {',
+      "      path: 'reports',",
+      "      title: 'Reports',",
+      '    },',
+      "    { path: 'admin/things/$id', component: Thing },",
+      '  ],',
+      "  other: [{ path: 'not-a-page' }],",
+      '};',
+    ].join('\n');
+    expect(parseExtensionPagePatterns(entry)).toEqual([
+      { pattern: '/welcome', auth: 'public' },
+      { pattern: '/reports', auth: 'app' },
+      { pattern: '/admin/things/$id', auth: 'app' },
+    ]);
+  });
+
+  it('finds nothing in an entry without pages', () => {
+    expect(parseExtensionPagePatterns("export const deskExtension = { name: 'x' };")).toEqual([]);
   });
 });
 

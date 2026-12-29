@@ -7,7 +7,15 @@ import { fileURLToPath } from 'node:url';
 import { parse } from 'yaml';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
-const SKIP_DIRS = new Set(['node_modules', '.git', '.turbo', '.wrangler', 'dist', '.superpowers']);
+const SKIP_DIRS = new Set([
+  'node_modules',
+  '.pnpm-store',
+  '.git',
+  '.turbo',
+  '.wrangler',
+  'dist',
+  '.superpowers',
+]);
 const errors = [];
 
 const out = (line) => process.stdout.write(`${line}\n`);

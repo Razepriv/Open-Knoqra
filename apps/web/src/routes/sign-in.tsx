@@ -1,6 +1,7 @@
 import { Button } from '@knoqra/ui';
 import { useQueryClient } from '@tanstack/react-query';
 import { createFileRoute, Link, redirect, useNavigate, useRouter } from '@tanstack/react-router';
+import { KeyRound } from 'lucide-react';
 import { type FormEvent, useEffect, useState } from 'react';
 import { AuthLayout } from '../components/auth-layout';
 import { Field } from '../components/field';
@@ -9,10 +10,19 @@ import { AuthSkeleton } from '../components/skeletons/auth-skeleton';
 import { useToast } from '../components/use-toast';
 import { safeNext } from '../lib/api';
 import { authClient, currentSession } from '../lib/auth';
-import { type AuthErrorLike, copy, looksLikeEmail, signInErrorMessage } from '../lib/auth-errors';
-import { needsTwoFactor } from '../lib/two-factor';
+import {
+  type AuthErrorLike,
+  copy,
+  looksLikeEmail,
+  passkeySignInErrorMessage,
+  signInErrorMessage,
+} from '../lib/auth-errors';
+import { passkeysSupported, signInWithPasskey } from '../lib/passkeys';
+import { clearTwoFactorPending, markTwoFactorPending, needsTwoFactor } from '../lib/two-factor';
+import { authLink, tapTarget } from '../lib/ui-classes';
 
 export const Route = createFileRoute('/sign-in')({
+  staticData: { title: 'Sign in' },
   // Only a same-origin path survives, so `?next=` cannot be used as an open redirect.
   validateSearch: (
     search: Record<string, unknown>,
@@ -94,14 +104,43 @@ function SignIn() {
     try {
       if (needsTwoFactor(data)) {
         // Password accepted, second factor pending: no session exists until it is verified.
+        markTwoFactorPending();
         await navigate({ to: '/two-factor', search: next ? { next } : {} });
         return;
       }
-      queryClient.clear(); // a new sign-in must not see the previous user's cached data
-      if (next) router.history.push(next);
-      else await navigate({ to: '/' });
+      await enter();
     } catch {
       setPending(false); // Signed in but could not leave the page: let them retry.
+      setFormError(copy.signInFailed);
+    }
+  }
+
+  /** Signed in: drop the previous user's cached data and go where the person was headed. */
+  async function enter() {
+    clearTwoFactorPending(); // an earlier sign-in's code step is over
+    queryClient.clear(); // a new sign-in must not see the previous user's cached data
+    if (next) router.history.push(next);
+    else await navigate({ to: '/' });
+  }
+
+  /**
+   * A passkey replaces both the password and the two-factor code: the device checks the person
+   * (Face ID, a fingerprint or its PIN), so there is no code step after it.
+   */
+  async function onPasskey() {
+    setFieldErrors({});
+    setFormError(null);
+    setPending(true);
+    const { error } = await signInWithPasskey();
+    if (error) {
+      setPending(false);
+      setFormError(passkeySignInErrorMessage(error));
+      return;
+    }
+    try {
+      await enter();
+    } catch {
+      setPending(false);
       setFormError(copy.signInFailed);
     }
   }
@@ -115,10 +154,7 @@ function SignIn() {
       footer={
         <>
           New to KNOQRA?{' '}
-          <Link
-            to="/sign-up"
-            className="font-medium text-[color:var(--text)] underline underline-offset-4"
-          >
+          <Link to="/sign-up" className={authLink}>
             Create an account
           </Link>
         </>
@@ -135,20 +171,23 @@ function SignIn() {
           placeholder="you@company.com"
           error={fieldErrors.email}
         />
-        <Field
-          id="password"
-          name="password"
-          type="password"
-          label="Password"
-          autoComplete="current-password"
-          error={fieldErrors.password}
-        />
-        <Link
-          to="/forgot-password"
-          className="-mt-2 self-start text-[14px] text-[color:var(--muted)] underline underline-offset-4"
-        >
-          Forgot password?
-        </Link>
+        {/* The link sits 12px under the password field, closer than the form's 20px gap. */}
+        <div className="flex flex-col gap-3">
+          <Field
+            id="password"
+            name="password"
+            type="password"
+            label="Password"
+            autoComplete="current-password"
+            error={fieldErrors.password}
+          />
+          <Link
+            to="/forgot-password"
+            className={`self-start text-[14px] text-[color:var(--muted)] underline underline-offset-4 ${tapTarget}`}
+          >
+            Forgot password?
+          </Link>
+        </div>
         <FormAlert message={formError} />
         <Button
           type="submit"
@@ -160,6 +199,27 @@ function SignIn() {
           Sign in
         </Button>
       </form>
+      {passkeysSupported() ? (
+        <div className="mt-5 flex flex-col gap-5">
+          <div
+            aria-hidden="true"
+            className="flex items-center gap-3 text-[13px] text-[color:var(--muted)]"
+          >
+            <span className="h-px flex-1 bg-[color:var(--panelBorder)]" />
+            or
+            <span className="h-px flex-1 bg-[color:var(--panelBorder)]" />
+          </div>
+          <Button
+            variant="ghost"
+            disabled={pending}
+            className="h-12 w-full text-[15px]"
+            onClick={() => void onPasskey()}
+          >
+            <KeyRound size={17} strokeWidth={1.75} aria-hidden="true" />
+            Sign in with a passkey
+          </Button>
+        </div>
+      ) : null}
       {toast}
     </AuthLayout>
   );

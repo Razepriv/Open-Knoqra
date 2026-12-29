@@ -30,6 +30,8 @@ describe('CRON_JOBS', () => {
       { name: 'media-draft-sweep', cron: '*/30 * * * *', maxIntervalMinutes: 90 },
       { name: 'message-hold-sweep', cron: '*/30 * * * *', maxIntervalMinutes: 90 },
       { name: 'raw-event-purge', cron: '15 3 * * *', maxIntervalMinutes: 1500 },
+      { name: 'provider-event-recovery', cron: '*/5 * * * *', maxIntervalMinutes: 15 },
+      { name: 'inbound-media-retry', cron: '*/5 * * * *', maxIntervalMinutes: 15 },
     ]);
   });
 

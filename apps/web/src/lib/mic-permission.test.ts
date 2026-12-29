@@ -21,6 +21,25 @@ describe('createMicPermissionStore', () => {
     expect(store.getState()).toBe('unsupported');
   });
 
+  it('is checking until the first microphone query answers', async () => {
+    const status = new FakeStatus('granted');
+    let answer: (value: FakeStatus) => void = () => undefined;
+    const query = vi.fn(
+      () =>
+        new Promise<FakeStatus>((resolve) => {
+          answer = resolve;
+        }),
+    );
+    const store = createMicPermissionStore({ permissions: { query } });
+    expect(store.getState()).toBe('checking');
+    store.subscribe(() => undefined);
+    await flush();
+    expect(store.getState()).toBe('checking');
+    answer(status);
+    await flush();
+    expect(store.getState()).toBe('granted');
+  });
+
   it('is unsupported when the microphone query is rejected', async () => {
     const query = vi.fn().mockRejectedValue(new TypeError('unknown permission'));
     const store = createMicPermissionStore({ permissions: { query } });
@@ -50,6 +69,7 @@ describe('createMicPermissionStore', () => {
     });
     const unsubscribe = store.subscribe(() => undefined);
     await flush();
+    expect(store.getState()).toBe('prompt');
     unsubscribe();
     status.set('granted');
     expect(store.getState()).toBe('prompt');

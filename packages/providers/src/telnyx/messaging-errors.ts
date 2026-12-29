@@ -101,3 +101,35 @@ export class TelnyxMessagingError extends Error {
     this.failure = failure ?? classifyTelnyxError(status, safeCode);
   }
 }
+
+/** A provider's own words longer than this are cut. */
+const DETAIL_MAX = 200;
+const URL_LIKE = /\b(?:https?:\/\/|www\.)\S+/gi;
+// biome-ignore lint/suspicious/noControlCharactersInRegex: stripping control characters is the point
+const CONTROL_RUN = /[\u0000-\u001F\u007F]+/g;
+
+/**
+ * The reason WhatsApp gave for refusing a template, made safe to show the workspace that sent it:
+ * links taken out, cut to 200 characters, and dropped entirely when it names the provider itself
+ * (customer copy never names KNOQRA's carrier). Null when nothing useful is left.
+ */
+export function templateRefusalDetail(detail: unknown): string | null {
+  if (typeof detail !== 'string') return null;
+  const text = detail.replace(CONTROL_RUN, ' ').replace(URL_LIKE, '').trim();
+  if (text === '' || /telnyx/i.test(text)) return null;
+  return text.length > DETAIL_MAX ? `${text.slice(0, DETAIL_MAX - 1).trimEnd()}…` : text;
+}
+
+/**
+ * A template write (create, edit, delete) the provider refused or never answered. `detail` is
+ * WhatsApp's reason, made safe by templateRefusalDetail, or null.
+ */
+export class TelnyxTemplateError extends TelnyxMessagingError {
+  readonly detail: string | null;
+
+  constructor(status: number, code: string, detail: string | null = null) {
+    super(status, code);
+    this.name = 'TelnyxTemplateError';
+    this.detail = detail;
+  }
+}

@@ -126,17 +126,24 @@ export interface UnauthorizedRouter {
  * Builds the global 401 handler for the QueryClient caches. A 401 means the session ended, so it
  * clears cached data and goes to `/sign-in?next=<page>`. Network failures and 5xx are left alone:
  * those keep the user on the page, where the outage state offers a retry.
+ *
+ * With `stillSignedIn`, it first asks whether the session really ended. Turning two-factor on
+ * replaces the session cookie, and a request already sent with the old one comes back 401 while
+ * the account is still signed in: then the queries are fetched again and the user stays. Only a
+ * session that is gone (or a check that cannot answer) signs the user out.
  */
 export function createUnauthorizedHandler(
   router: UnauthorizedRouter,
-  queryClient: { clear: () => void },
+  queryClient: { clear: () => void; invalidateQueries?: () => unknown },
+  stillSignedIn?: () => Promise<boolean>,
 ): (error: unknown) => void {
   let redirecting = false;
-  return (error) => {
-    if (!isUnauthorized(error) || redirecting) return;
+  const signOut = () => {
     const { pathname, searchStr } = router.state.location;
-    if (pathname === SIGN_IN_PATH) return;
-    redirecting = true;
+    if (pathname === SIGN_IN_PATH) {
+      redirecting = false;
+      return;
+    }
     queryClient.clear();
     const done = () => {
       redirecting = false;
@@ -147,5 +154,25 @@ export function createUnauthorizedHandler(
         search: { ...signInSearch(pathname, searchStr), expired: true },
       }),
     ).then(done, done);
+  };
+  return (error) => {
+    if (!isUnauthorized(error) || redirecting) return;
+    if (router.state.location.pathname === SIGN_IN_PATH) return;
+    redirecting = true;
+    if (!stillSignedIn) {
+      signOut();
+      return;
+    }
+    stillSignedIn().then(
+      (signedIn) => {
+        if (!signedIn) {
+          signOut();
+          return;
+        }
+        redirecting = false;
+        void queryClient.invalidateQueries?.();
+      },
+      () => signOut(),
+    );
   };
 }

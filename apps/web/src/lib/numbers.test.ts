@@ -35,11 +35,31 @@ describe('capabilityTiles', () => {
     expect(tiles[1]?.reason).toBe('Assign a number for messages first.');
   });
 
-  it('uses the 10DLC detail while it is pending', () => {
+  it('says other countries send and US phones wait for US registration, by its status', () => {
+    const reason = (status: 'pending' | 'fail' | 'pass') =>
+      capabilityTiles([{ id: 'ten_dlc', status, detail: 'x' }], [base])[1];
+    expect(reason('pending')).toMatchObject({
+      ready: true,
+      reason:
+        'Texts to Canada and other countries send. Texts to US phones need US registration: pending.',
+    });
+    expect(reason('fail')?.reason).toContain('US registration: not started.');
+    expect(reason('pass')?.reason).toBe('Texts to Canada, the US and other countries send.');
+  });
+
+  it('marks SMS not ready when the server holds back every text, without other-country words', () => {
     const tiles = capabilityTiles(
-      [{ id: 'ten_dlc', status: 'pending', detail: 'Registration is pending.' }],
+      [{ id: 'ten_dlc', status: 'pending', detail: 'x' }],
       [base],
+      true,
     );
-    expect(tiles[1]).toMatchObject({ ready: false, reason: 'Registration is pending.' });
+    expect(tiles[1]).toMatchObject({
+      id: 'sms',
+      ready: false,
+      reason: "Texts people send you arrive here. Sending texts isn't available yet.",
+    });
+    expect(tiles[1]?.reason).not.toMatch(/Canada|other countries/);
+    // Voice is untouched.
+    expect(tiles[0]?.id).toBe('voice');
   });
 });

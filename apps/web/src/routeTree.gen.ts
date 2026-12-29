@@ -19,12 +19,15 @@ import { Route as SignUpRouteImport } from './routes/sign-up'
 import { Route as TwoFactorRouteImport } from './routes/two-factor'
 import { Route as AppIndexRouteImport } from './routes/_app/index'
 import { Route as AppCallsRouteImport } from './routes/_app/calls'
+import { Route as AppDialerRouteImport } from './routes/_app/dialer'
 import { Route as AppInboxRouteImport } from './routes/_app/inbox'
 import { Route as AppNumbersRouteImport } from './routes/_app/numbers'
 import { Route as AppSettingsRouteImport } from './routes/_app/settings'
 import { Route as AppSetupRouteImport } from './routes/_app/setup'
 import { Route as AppTasksRouteImport } from './routes/_app/tasks'
 import { Route as AppUsageRouteImport } from './routes/_app/usage'
+import { Route as OauthConnectRouteImport } from './routes/oauth.connect'
+import { Route as OauthConsentRouteImport } from './routes/oauth.consent'
 import { Route as AppContactsIndexRouteImport } from './routes/_app/contacts.index'
 import { Route as AppContactsContactIdRouteImport } from './routes/_app/contacts.$contactId'
 import { Route as AppContactsImportRouteImport } from './routes/_app/contacts.import'
@@ -78,6 +81,11 @@ const AppCallsRoute = AppCallsRouteImport.update({
   path: '/calls',
   getParentRoute: () => AppRoute,
 } as any)
+const AppDialerRoute = AppDialerRouteImport.update({
+  id: '/dialer',
+  path: '/dialer',
+  getParentRoute: () => AppRoute,
+} as any)
 const AppInboxRoute = AppInboxRouteImport.update({
   id: '/inbox',
   path: '/inbox',
@@ -108,6 +116,16 @@ const AppUsageRoute = AppUsageRouteImport.update({
   path: '/usage',
   getParentRoute: () => AppRoute,
 } as any)
+const OauthConnectRoute = OauthConnectRouteImport.update({
+  id: '/oauth/connect',
+  path: '/oauth/connect',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const OauthConsentRoute = OauthConsentRouteImport.update({
+  id: '/oauth/consent',
+  path: '/oauth/consent',
+  getParentRoute: () => rootRouteImport,
+} as any)
 const AppContactsIndexRoute = AppContactsIndexRouteImport.update({
   id: '/contacts/',
   path: '/contacts/',
@@ -134,12 +152,15 @@ export interface FileRoutesByFullPath {
   '/sign-up': typeof SignUpRoute
   '/two-factor': typeof TwoFactorRoute
   '/calls': typeof AppCallsRoute
+  '/dialer': typeof AppDialerRoute
   '/inbox': typeof AppInboxRoute
   '/numbers': typeof AppNumbersRoute
   '/settings': typeof AppSettingsRoute
   '/setup': typeof AppSetupRoute
   '/tasks': typeof AppTasksRoute
   '/usage': typeof AppUsageRoute
+  '/oauth/connect': typeof OauthConnectRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/contacts/$contactId': typeof AppContactsContactIdRoute
   '/contacts/import': typeof AppContactsImportRoute
   '/contacts/': typeof AppContactsIndexRoute
@@ -153,12 +174,15 @@ export interface FileRoutesByTo {
   '/sign-up': typeof SignUpRoute
   '/two-factor': typeof TwoFactorRoute
   '/calls': typeof AppCallsRoute
+  '/dialer': typeof AppDialerRoute
   '/inbox': typeof AppInboxRoute
   '/numbers': typeof AppNumbersRoute
   '/settings': typeof AppSettingsRoute
   '/setup': typeof AppSetupRoute
   '/tasks': typeof AppTasksRoute
   '/usage': typeof AppUsageRoute
+  '/oauth/connect': typeof OauthConnectRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/': typeof AppIndexRoute
   '/contacts/$contactId': typeof AppContactsContactIdRoute
   '/contacts/import': typeof AppContactsImportRoute
@@ -175,12 +199,15 @@ export interface FileRoutesById {
   '/sign-up': typeof SignUpRoute
   '/two-factor': typeof TwoFactorRoute
   '/_app/calls': typeof AppCallsRoute
+  '/_app/dialer': typeof AppDialerRoute
   '/_app/inbox': typeof AppInboxRoute
   '/_app/numbers': typeof AppNumbersRoute
   '/_app/settings': typeof AppSettingsRoute
   '/_app/setup': typeof AppSetupRoute
   '/_app/tasks': typeof AppTasksRoute
   '/_app/usage': typeof AppUsageRoute
+  '/oauth/connect': typeof OauthConnectRoute
+  '/oauth/consent': typeof OauthConsentRoute
   '/_app/': typeof AppIndexRoute
   '/_app/contacts/$contactId': typeof AppContactsContactIdRoute
   '/_app/contacts/import': typeof AppContactsImportRoute
@@ -198,12 +225,15 @@ export interface FileRouteTypes {
     | '/sign-up'
     | '/two-factor'
     | '/calls'
+    | '/dialer'
     | '/inbox'
     | '/numbers'
     | '/settings'
     | '/setup'
     | '/tasks'
     | '/usage'
+    | '/oauth/connect'
+    | '/oauth/consent'
     | '/contacts/$contactId'
     | '/contacts/import'
     | '/contacts/'
@@ -217,12 +247,15 @@ export interface FileRouteTypes {
     | '/sign-up'
     | '/two-factor'
     | '/calls'
+    | '/dialer'
     | '/inbox'
     | '/numbers'
     | '/settings'
     | '/setup'
     | '/tasks'
     | '/usage'
+    | '/oauth/connect'
+    | '/oauth/consent'
     | '/'
     | '/contacts/$contactId'
     | '/contacts/import'
@@ -238,12 +271,15 @@ export interface FileRouteTypes {
     | '/sign-up'
     | '/two-factor'
     | '/_app/calls'
+    | '/_app/dialer'
     | '/_app/inbox'
     | '/_app/numbers'
     | '/_app/settings'
     | '/_app/setup'
     | '/_app/tasks'
     | '/_app/usage'
+    | '/oauth/connect'
+    | '/oauth/consent'
     | '/_app/'
     | '/_app/contacts/$contactId'
     | '/_app/contacts/import'
@@ -259,6 +295,8 @@ export interface RootRouteChildren {
   SignInRoute: typeof SignInRoute
   SignUpRoute: typeof SignUpRoute
   TwoFactorRoute: typeof TwoFactorRoute
+  OauthConnectRoute: typeof OauthConnectRoute
+  OauthConsentRoute: typeof OauthConsentRoute
 }
 
 declare module '@tanstack/react-router' {
@@ -333,6 +371,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppCallsRouteImport
       parentRoute: typeof AppRoute
     }
+    '/_app/dialer': {
+      id: '/_app/dialer'
+      path: '/dialer'
+      fullPath: '/dialer'
+      preLoaderRoute: typeof AppDialerRouteImport
+      parentRoute: typeof AppRoute
+    }
     '/_app/inbox': {
       id: '/_app/inbox'
       path: '/inbox'
@@ -375,6 +420,20 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AppUsageRouteImport
       parentRoute: typeof AppRoute
     }
+    '/oauth/connect': {
+      id: '/oauth/connect'
+      path: '/oauth/connect'
+      fullPath: '/oauth/connect'
+      preLoaderRoute: typeof OauthConnectRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/oauth/consent': {
+      id: '/oauth/consent'
+      path: '/oauth/consent'
+      fullPath: '/oauth/consent'
+      preLoaderRoute: typeof OauthConsentRouteImport
+      parentRoute: typeof rootRouteImport
+    }
     '/_app/contacts/': {
       id: '/_app/contacts/'
       path: '/contacts'
@@ -401,6 +460,7 @@ declare module '@tanstack/react-router' {
 
 interface AppRouteChildren {
   AppCallsRoute: typeof AppCallsRoute
+  AppDialerRoute: typeof AppDialerRoute
   AppInboxRoute: typeof AppInboxRoute
   AppNumbersRoute: typeof AppNumbersRoute
   AppSettingsRoute: typeof AppSettingsRoute
@@ -415,6 +475,7 @@ interface AppRouteChildren {
 
 const AppRouteChildren: AppRouteChildren = {
   AppCallsRoute: AppCallsRoute,
+  AppDialerRoute: AppDialerRoute,
   AppInboxRoute: AppInboxRoute,
   AppNumbersRoute: AppNumbersRoute,
   AppSettingsRoute: AppSettingsRoute,
@@ -438,6 +499,8 @@ const rootRouteChildren: RootRouteChildren = {
   SignInRoute: SignInRoute,
   SignUpRoute: SignUpRoute,
   TwoFactorRoute: TwoFactorRoute,
+  OauthConnectRoute: OauthConnectRoute,
+  OauthConsentRoute: OauthConsentRoute,
 }
 export const routeTree = rootRouteImport
   ._addFileChildren(rootRouteChildren)

@@ -180,7 +180,7 @@ export interface paths {
         post?: never;
         /**
          * Delete the signed-in user's account
-         * @description Confirmed with the password. A workspace the user is the only member of is closed: its data is deleted and the payment and ledger records the law requires are kept, anonymised. In a workspace with another owner the data stays and the user leaves. Every session ends.
+         * @description Confirmed with the password and, with two-factor on while the server asks for it (ACCOUNT_DELETE_TWO_FACTOR), a code from the authenticator app or a backup code. A client that can ask for the code sends the header `x-knoqra-delete-code: 1`; it changes only the wording of the answer when the code is missing. A workspace the user is the only member of is closed: its data is deleted and the payment and ledger records the law requires are kept, anonymised. In a workspace with another owner the data stays and the user leaves. Every session ends.
          */
         delete: {
             parameters: {
@@ -207,7 +207,7 @@ export interface paths {
                         };
                     };
                 };
-                /** @description Wrong password */
+                /** @description Wrong password (invalid_password), or two-factor is on and the code is missing or not right (invalid_two_factor_code) */
                 400: {
                     headers: {
                         [name: string]: unknown;
@@ -225,8 +225,17 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description The user is the only owner of a workspace other people use */
+                /** @description The user is the only owner of a workspace other people use, or a workspace changed during the deletion */
                 409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many tries, or too many wrong two-factor codes in a row */
+                429: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -302,6 +311,97 @@ export interface paths {
                 };
             };
         };
+        trace?: never;
+    };
+    "/api/v1/me/two-factor/step-up": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Confirm a two-factor change with the password and a current code
+         * @description With two-factor on, turning it off, making new backup codes and adding a passkey need a code typed for that one change while the server asks for it (TWO_FACTOR_STEP_UP): Better Auth then answers 403 `TWO_FACTOR_CODE_REQUIRED`. This checks the password and a code from the authenticator app or a backup code, as at sign-in (the same lock after too many wrong codes), and returns a short-lived token for that change, this session and this client only. The authenticator code used to sign in, or at an earlier step-up, is refused while it is still valid.
+         */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["TwoFactorStepUp"];
+                };
+            };
+            responses: {
+                /** @description The change may go ahead once, with the token */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["TwoFactorStepUpOpened"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description Wrong password (invalid_password), or the code is missing, not right or was just used (invalid_two_factor_code) */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description This session was signed in without two-factor; sign in again with a code (reauth_required). Or, for adding a passkey, the sign-in is too old to finish one; sign in again (session_not_fresh) */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Two-factor sign-in is off for this account (invalid_state) */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many tries, or too many wrong two-factor codes in a row */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
         trace?: never;
     };
     "/api/v1/license": {
@@ -844,6 +944,15 @@ export interface paths {
                 };
                 /** @description No valid session */
                 401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description A connected app cannot change the number of a contact with a consent record */
+                403: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -1661,7 +1770,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description Self merge, or a contact that is merged or archived */
+                /** @description Self merge, a contact that is merged or archived, or a phone contact merged into a short code or sender ID */
                 422: {
                     headers: {
                         [name: string]: unknown;
@@ -2848,6 +2957,684 @@ export interface paths {
                 };
                 /** @description Keys cannot be stored on this server */
                 503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/queue": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Who to call next, ranked, with the reason for each */
+        get: {
+            parameters: {
+                query?: {
+                    limit?: number;
+                    includeClosed?: "true" | "false";
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The ranked call queue */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["CallQueue"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Your recent power dialer sessions */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Sessions, newest first */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSessionList"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Prepare a power dialer session from contacts or from the call queue */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CreateDialSession"];
+                };
+            };
+            responses: {
+                /** @description The session */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSession"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description Invalid body, or no contact can be called */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** One session with its contacts in call order */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The session */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSession"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions/{id}/items": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Add contacts to the end of a session */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["AddDialSessionItems"];
+                };
+            };
+            responses: {
+                /** @description The session */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSession"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions/{id}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Cancel a session */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The session */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSession"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions/{id}/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Start running a session (Desk only) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The session */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSession"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions/{id}/next": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Take the next contact to call, or the one still in progress (Desk only) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The contact to call, or null when the list is finished */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialNext"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/dial-sessions/{id}/items/{itemId}/complete": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Mark the contact in progress as called or skipped (Desk only) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                    itemId: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["CompleteDialItem"];
+                };
+            };
+            responses: {
+                /** @description The session */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["DialSession"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session or token */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not allowed */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such session */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The session is not in a state that allows this */
+                409: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -4162,6 +4949,534 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/messaging/templates/whatsapp/check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Check a WhatsApp template against Meta's rules before submitting it (owners and admins) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["WhatsAppTemplateCheckRequest"];
+                };
+            };
+            responses: {
+                /** @description The check */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["WhatsAppTemplateCheck"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description Invalid body */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Only owners and admins can write WhatsApp templates */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/messaging/templates/whatsapp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Submit a new WhatsApp template to Meta for review (owners and admins) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["WhatsAppTemplateDraft"];
+                };
+            };
+            responses: {
+                /** @description Submitted */
+                201: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["MessageTemplate"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description The template breaks one of Meta's rules */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Only owners and admins can write WhatsApp templates */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such template in the active organization */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No live WhatsApp number, the name is taken, or the template is in review */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description WhatsApp refused the template */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Today's template changes are used up, or Meta's limit on changes */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description WhatsApp could not be reached */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/messaging/templates/whatsapp/starters": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** The starter WhatsApp templates offered once WhatsApp is connected */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The offer */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["WhatsAppStarterOffer"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        /** Add the starter WhatsApp templates an owner or admin picked */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["WhatsAppStartersRequest"];
+                };
+            };
+            responses: {
+                /** @description What happened to each starter */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["WhatsAppStartersResult"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description A business name or website that cannot be used */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Only owners and admins can write WhatsApp templates */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No WhatsApp number connected */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/messaging/templates/{id}/whatsapp": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /** Change a WhatsApp template; Meta reviews it again (owners and admins) */
+        put: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["WhatsAppTemplateDraft"];
+                };
+            };
+            responses: {
+                /** @description Changed */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["MessageTemplate"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description The template breaks one of Meta's rules */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Only owners and admins can write WhatsApp templates */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such template in the active organization */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No live WhatsApp number, the name is taken, or the template is in review */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description WhatsApp refused the template */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Today's template changes are used up, or Meta's limit on changes */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description WhatsApp could not be reached */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        post?: never;
+        /** Delete a WhatsApp template at Meta and archive it (owners and admins) */
+        delete: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Deleted */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["MessageTemplate"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description The template breaks one of Meta's rules */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Only owners and admins can write WhatsApp templates */
+                403: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such template in the active organization */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No live WhatsApp number, the name is taken, or the template is in review */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description WhatsApp refused the template */
+                422: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Today's template changes are used up, or Meta's limit on changes */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description WhatsApp could not be reached */
+                502: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations": {
         parameters: {
             query?: never;
@@ -4609,6 +5924,97 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/search/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Messages of the active organization whose text holds the words searched for, newest first
+         * @description A case-insensitive substring of the message text (SMS and WhatsApp, both ways), at least 3 characters. Internal notes are not searched. Each hit names its conversation and contact.
+         */
+        get: {
+            parameters: {
+                query: {
+                    q: string;
+                    limit?: number;
+                    cursor?: string;
+                };
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description Matching messages */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["MessageSearchPage"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description Fewer than 3 characters, an unsafe character or an invalid cursor */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Too many searches */
+                429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The search took too long */
+                503: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}/messages": {
         parameters: {
             query?: never;
@@ -4694,7 +6100,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description No active organization */
+                /** @description No active organization, or the template's price is not the one shown (price_changed) */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -4714,6 +6120,105 @@ export interface paths {
                 };
                 /** @description Too many requests */
                 429: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/conversations/{id}/messages/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** The template message a send would make now, and its price (nothing is sent or held) */
+        post: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path: {
+                    id: string;
+                };
+                cookie?: never;
+            };
+            requestBody: {
+                content: {
+                    "application/json": components["schemas"]["PreviewTemplateMessage"];
+                };
+            };
+            responses: {
+                /** @description The message as it would be sent */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["TemplatePreview"];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description Body failed validation */
+                400: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description Not used: a preview holds nothing */
+                402: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No such conversation or template in the active organization */
+                404: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description The send would be refused: blocked, paused, or a value is missing or wrong */
+                422: {
                     headers: {
                         [name: string]: unknown;
                     };
@@ -7517,6 +9022,66 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/calls/ringing": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The workspace's inbound calls that still ring and nobody else answered
+         * @description Every member's phone line rings for the workspace's inbound calls, but the call's record names one member until someone answers it. A line that rings looks up the record here before it answers through `POST /calls/{id}/answer`, and picks the one whose caller rings on it: two calls can ring at once. Only calls from the last two minutes count, newest first, at most 10.
+         */
+        get: {
+            parameters: {
+                query?: never;
+                header?: never;
+                path?: never;
+                cookie?: never;
+            };
+            requestBody?: never;
+            responses: {
+                /** @description The ringing calls, newest first (empty when none rings) */
+                200: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": {
+                            data: components["schemas"]["Call"][];
+                            error: null;
+                        };
+                    };
+                };
+                /** @description No valid session */
+                401: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+                /** @description No active organization */
+                409: {
+                    headers: {
+                        [name: string]: unknown;
+                    };
+                    content: {
+                        "application/json": components["schemas"]["Error"];
+                    };
+                };
+            };
+        };
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/calls/{id}": {
         parameters: {
             query?: never;
@@ -7674,7 +9239,7 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description Answered call */
+                /** @description Answered call. Answering again before it connects (the same user) returns it unchanged */
                 200: {
                     headers: {
                         [name: string]: unknown;
@@ -7713,7 +9278,7 @@ export interface paths {
                         "application/json": components["schemas"]["Error"];
                     };
                 };
-                /** @description Not a ringing inbound call, another call is active, or no active organization */
+                /** @description Not a ringing inbound call, answered by someone else, another call is active, or no active organization */
                 409: {
                     headers: {
                         [name: string]: unknown;
@@ -8322,7 +9887,7 @@ export interface components {
             data: null;
             error: {
                 /** @enum {string} */
-                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                 message: string;
             };
         };
@@ -8353,12 +9918,29 @@ export interface components {
         UpdateProfile: {
             name: string;
         };
+        TwoFactorStepUpOpened: {
+            /** @description Send it as the `x-knoqra-step-up` header with the change it opens. It works once, for that change on this session, within `expiresInSeconds`. */
+            token: string;
+            expiresInSeconds: number;
+        };
+        TwoFactorStepUp: {
+            /**
+             * @description The one change the token opens: `disable` (turn two-factor off), `generate-backup-codes` (new backup codes), `add-passkey` (`POST /api/auth/passkey/confirm-password`, the first step of adding a passkey) or `admin-reset` (KNOQRA Cloud: a platform admin resetting another account).
+             * @enum {string}
+             */
+            action: "disable" | "generate-backup-codes" | "add-passkey" | "admin-reset";
+            password: string;
+            /** @description A code from the authenticator app (six digits) or a backup code, checked as at sign-in. A backup code is used up. Left out only by someone who signed in with their last backup code in the last 15 minutes and now asks for new backup codes. */
+            code?: string;
+        };
         AccountDeleted: {
             /** @enum {boolean} */
             deleted: true;
         };
         DeleteAccount: {
             password: string;
+            /** @description With two-factor on, while the server asks for it (ACCOUNT_DELETE_TWO_FACTOR): a code from the authenticator app (six digits) or a backup code, checked as at sign-in. A backup code is used up. Ignored otherwise. */
+            code?: string;
         };
         LicenseStatus: {
             /** @enum {string} */
@@ -8399,7 +9981,7 @@ export interface components {
                 contactId: string | null;
                 error: {
                     /** @enum {string} */
-                    code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                    code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                     message: string;
                 } | null;
             }[];
@@ -8422,7 +10004,10 @@ export interface components {
             organizationId: string;
             displayName: string;
             company: string | null;
-            /** @example +12025550123 */
+            /**
+             * @description The phone number in E.164. For texts from a short code or sender ID (receive only), the sender as received, such as 22395 or GOOGLE, with no leading +.
+             * @example +12025550123
+             */
             phoneE164: string;
             timezone: string | null;
             source: string;
@@ -8654,6 +10239,100 @@ export interface components {
             /** Format: uri */
             url: string;
         };
+        CallQueue: {
+            items: components["schemas"]["QueueItem"][];
+            left: {
+                noConsent: number;
+                wrongNumber: number;
+                coolingDown: number;
+                closedHours: number;
+            };
+        };
+        QueueItem: {
+            contactId: string;
+            displayName: string;
+            company: string | null;
+            phoneE164: string;
+            timezone: string | null;
+            tags: string[];
+            score: number;
+            /** @enum {string} */
+            priority: "now" | "today" | "later";
+            /** @description Why, strongest first. */
+            reasons: string[];
+            callableNow: boolean;
+            /** Format: date-time */
+            opensAt: string | null;
+            needsReview: boolean;
+            dueTask: {
+                id: string;
+                title: string;
+                /** Format: date-time */
+                dueAt: string | null;
+            } | null;
+        };
+        DialSession: {
+            id: string;
+            name: string;
+            /** @enum {string} */
+            status: "ready" | "running" | "done" | "cancelled";
+            /** @enum {string} */
+            source: "desk" | "agent";
+            /** Format: date-time */
+            createdAt: string;
+            /** Format: date-time */
+            startedAt: string | null;
+            /** Format: date-time */
+            finishedAt: string | null;
+            counts: {
+                total: number;
+                pending: number;
+                calling: number;
+                done: number;
+                skipped: number;
+            };
+            items?: components["schemas"]["DialSessionItem"][];
+        };
+        DialSessionItem: {
+            id: string;
+            position: number;
+            /** @enum {string} */
+            status: "pending" | "calling" | "done" | "skipped";
+            callId: string | null;
+            note: string | null;
+            contact: components["schemas"]["DialContact"];
+        };
+        DialContact: {
+            id: string;
+            displayName: string;
+            company: string | null;
+            phoneE164: string;
+            timezone: string | null;
+            tags: string[];
+        };
+        CreateDialSession: {
+            name?: string;
+            contactIds?: string[];
+            fromQueue?: {
+                limit: number;
+            };
+        };
+        DialSessionList: {
+            items: components["schemas"]["DialSession"][];
+        };
+        AddDialSessionItems: {
+            contactIds: string[];
+        };
+        DialNext: {
+            item: components["schemas"]["DialSessionItem"] & (Record<string, never> | null);
+            session: components["schemas"]["DialSession"];
+        };
+        CompleteDialItem: {
+            /** @enum {string} */
+            status: "done" | "skipped";
+            callId?: string;
+            note?: string;
+        };
         TodaySummary: {
             timeZone: string;
             today: string;
@@ -8735,6 +10414,9 @@ export interface components {
             registrationStatus: "not_started" | "pending" | "approved" | "rejected";
             sandbox: boolean;
             liveEnabled: boolean;
+            holdsEverySend: boolean;
+            /** @enum {string|null} */
+            holdReason: "registration_pending" | "registration_rejected" | "live_disabled" | null;
         };
         SandboxSenders: {
             items: components["schemas"]["MessagingSender"][];
@@ -8840,7 +10522,83 @@ export interface components {
             /** Format: date-time */
             whatsappSyncedAt: string | null;
             needsFields: boolean;
+            sendFields: components["schemas"]["MessageTemplateSendField"][];
+            unsupportedFields: boolean;
+            parts: components["schemas"]["TemplateParts"];
+            draft: {
+                name: string;
+                /** @enum {string} */
+                category: "utility" | "marketing";
+                language: string;
+                header: {
+                    text: string;
+                    example?: string | null;
+                } | null;
+                body: string;
+                /** @default {} */
+                examples: {
+                    [key: string]: string;
+                };
+                footer: string | null;
+                buttons: ({
+                    /** @enum {string} */
+                    type: "url";
+                    text: string;
+                    url: string;
+                    example?: string | null;
+                } | {
+                    /** @enum {string} */
+                    type: "phone";
+                    text: string;
+                    phone: string;
+                } | {
+                    /** @enum {string} */
+                    type: "quick_reply";
+                    text: string;
+                })[];
+            } | null;
+            canEdit: boolean;
+            onWhatsApp: boolean;
         };
+        MessageTemplateSendField: {
+            key: string;
+            /** @enum {string} */
+            part: "header" | "body" | "button";
+            label: string;
+            example: string | null;
+            maxLength: number;
+            linkPrefix: string | null;
+        };
+        TemplateParts: {
+            header: {
+                /** @enum {string} */
+                kind: "text";
+                text: string;
+            } | {
+                /** @enum {string} */
+                kind: "image" | "video" | "document" | "location";
+            } | null;
+            footer: string | null;
+            buttons: ({
+                /** @enum {string} */
+                type: "url";
+                text: string;
+                url: string;
+            } | {
+                /** @enum {string} */
+                type: "phone";
+                text: string;
+                phone: string;
+            } | {
+                /** @enum {string} */
+                type: "quick_reply";
+                text: string;
+            } | {
+                /** @enum {string} */
+                type: "other";
+                text: string;
+            })[];
+        } | null;
         CreateMessageTemplate: {
             name: string;
             /** @enum {string} */
@@ -8854,6 +10612,93 @@ export interface components {
             result: "synced" | "recent" | "no_account" | "provider_error";
             items: components["schemas"]["MessageTemplate"][];
         };
+        WhatsAppTemplateCheck: {
+            problems: {
+                field: string;
+                message: string;
+            }[];
+            warnings: {
+                field: string;
+                message: string;
+            }[];
+            metaName: string;
+            body: string;
+            parts: components["schemas"]["TemplateParts"];
+            editsLeft: number | null;
+            writesLeft: number;
+        };
+        WhatsAppTemplateCheckRequest: {
+            draft: components["schemas"]["WhatsAppTemplateDraft"];
+            templateId?: string;
+        };
+        WhatsAppTemplateDraft: {
+            name: string;
+            /** @enum {string} */
+            category: "utility" | "marketing";
+            language: string;
+            header: {
+                text: string;
+                example?: string | null;
+            } | null;
+            body: string;
+            /** @default {} */
+            examples: {
+                [key: string]: string;
+            };
+            footer: string | null;
+            buttons: ({
+                /** @enum {string} */
+                type: "url";
+                text: string;
+                url: string;
+                example?: string | null;
+            } | {
+                /** @enum {string} */
+                type: "phone";
+                text: string;
+                phone: string;
+            } | {
+                /** @enum {string} */
+                type: "quick_reply";
+                text: string;
+            })[];
+        };
+        WhatsAppStarterOffer: {
+            canAdd: boolean;
+            connected: boolean;
+            live: boolean;
+            business: string;
+            starters: {
+                /** @enum {string} */
+                key: "missed_call" | "follow_up" | "hello" | "continue_chat";
+                name: string;
+                /** @enum {string} */
+                category: "utility" | "marketing";
+                before: string;
+                after: string;
+                note: string;
+                /** @enum {string|null} */
+                needs: "live" | "website" | null;
+                reachesUs: boolean;
+                present: boolean;
+            }[];
+        };
+        WhatsAppStartersResult: {
+            results: {
+                /** @enum {string} */
+                key: "missed_call" | "follow_up" | "hello" | "continue_chat";
+                name: string;
+                /** @enum {string} */
+                outcome: "added" | "skipped" | "failed";
+                message: string | null;
+                template?: components["schemas"]["MessageTemplate"];
+            }[];
+        };
+        WhatsAppStartersRequest: {
+            keys: ("missed_call" | "follow_up" | "hello" | "continue_chat")[];
+            business: string;
+            website?: string | null;
+        };
         ConversationPage: {
             items: components["schemas"]["Conversation"][];
             nextCursor: string | null;
@@ -8865,6 +10710,7 @@ export interface components {
             contact: {
                 id: string;
                 displayName: string;
+                /** @description The phone number in E.164. For texts from a short code or sender ID (receive only), the sender as received, such as 22395 or GOOGLE, with no leading +. */
                 phone: string;
                 company: string | null;
             };
@@ -8883,7 +10729,7 @@ export interface components {
             /** @enum {string} */
             mode: "free" | "template_only" | "paused" | "blocked";
             /** @enum {string} */
-            reason: "ok" | "consent_required" | "revoked" | "opted_out" | "do_not_contact" | "no_sender" | "registration_pending" | "registration_rejected" | "live_disabled" | "window_closed";
+            reason: "ok" | "consent_required" | "revoked" | "opted_out" | "do_not_contact" | "no_sender" | "registration_pending" | "registration_rejected" | "live_disabled" | "window_closed" | "sender_id";
             /** Format: date-time */
             windowExpiresAt: string | null;
         };
@@ -8947,6 +10793,7 @@ export interface components {
             reactions: components["schemas"]["MessageReaction"][];
             replyTo: components["schemas"]["MessageReplyPreview"];
             replyable: boolean;
+            templateParts: components["schemas"]["TemplateParts"];
         };
         MessageAttachment: {
             id: string;
@@ -8989,13 +10836,54 @@ export interface components {
         CreateConversationNote: {
             body: string;
         };
+        MessageSearchPage: {
+            items: components["schemas"]["MessageSearchHit"][];
+            nextCursor: string | null;
+        };
+        MessageSearchHit: {
+            messageId: string;
+            conversationId: string;
+            /** @enum {string} */
+            channel: "sms" | "whatsapp";
+            /** @enum {string} */
+            direction: "inbound" | "outbound";
+            /** Format: date-time */
+            occurredAt: string;
+            snippet: string;
+            match: {
+                start: number;
+                length: number;
+            } | null;
+            contact: {
+                id: string;
+                displayName: string;
+                phone: string;
+                company: string | null;
+            };
+        };
         SendMessage: {
             /** Format: uuid */
             clientMessageId: string;
             body?: string;
             templateId?: string;
+            templateFields?: {
+                [key: string]: string;
+            };
+            expectedPriceMicros?: number;
             attachmentId?: string;
             replyToMessageId?: string;
+        };
+        TemplatePreview: {
+            body: string;
+            parts: components["schemas"]["TemplateParts"];
+            priceMicros: number;
+            mayBeIncluded: boolean;
+        };
+        PreviewTemplateMessage: {
+            templateId: string;
+            templateFields?: {
+                [key: string]: string;
+            };
         };
         SetReaction: {
             /** @description One emoji; empty removes yours. */
@@ -9386,7 +11274,7 @@ export interface components {
                 country: string;
                 countryName: string;
                 /** @enum {string} */
-                numberType: "landline" | "mobile" | "mobile_or_landline" | "toll_free" | "special";
+                numberType: "landline" | "mobile" | "mobile_or_landline" | "toll_free" | "special" | "high_cost";
                 priceMicrosPerMinute: number;
             } | null;
             guard: components["schemas"]["CallGuard"] | null;
@@ -9418,14 +11306,20 @@ export interface components {
             userId: string;
             /** @enum {string} */
             direction: "outbound" | "inbound";
-            /** @enum {string} */
+            /**
+             * @description The call state. The final states are completed, failed, busy, no_answer and canceled. An inbound call that ended with no answeredAt is a missed call, whichever final state it ended in (an unanswered inbound call usually ends canceled or no_answer, at the time the caller hung up): show it as Missed.
+             * @enum {string}
+             */
             state: "queued" | "initiating" | "ringing" | "connected" | "ending" | "completed" | "failed" | "busy" | "no_answer" | "canceled";
             contact: components["schemas"]["CallContact"];
             fromE164: string;
             toE164: string;
             /** Format: date-time */
             createdAt: string;
-            /** Format: date-time */
+            /**
+             * Format: date-time
+             * @description When the call was answered, or null when it never was. A final inbound call with no answer is a missed call.
+             */
             answeredAt: string | null;
             /** Format: date-time */
             endedAt: string | null;
@@ -9459,7 +11353,7 @@ export interface components {
             } | null;
             error: {
                 /** @enum {string} */
-                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                 message: string;
             };
         };
@@ -9469,6 +11363,7 @@ export interface components {
             reviewConfirmed?: boolean;
             /** @enum {string} */
             attestation?: "recipient_requested" | "business_line";
+            dialItemId?: string;
             idempotencyKey: string;
         };
         CallPage: {
@@ -9495,6 +11390,8 @@ export interface components {
             fromE164: string;
             durationSeconds: number;
             transcript: string | null;
+            /** @description A short-lived signed link that plays the message (relative to the API’s origin, no session needed, about 15 minutes; list again for a fresh one), or null when no audio was kept. */
+            audioUrl: string | null;
             /** Format: date-time */
             listenedAt: string | null;
             /** Format: date-time */

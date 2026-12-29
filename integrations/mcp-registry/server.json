@@ -1,0 +1,18 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "app.knoqra/knoqra",
+  "title": "KNOQRA",
+  "description": "Contacts, tasks and ranked call lists in your KNOQRA business phone. You place each call.",
+  "version": "1.0.0",
+  "websiteUrl": "https://knoqra.app/ai-agents/",
+  "repository": {
+    "url": "https://github.com/Razepriv/Open-Knoqra",
+    "source": "github"
+  },
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://app.knoqra.app/api/mcp"
+    }
+  ]
+}

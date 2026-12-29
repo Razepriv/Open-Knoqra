@@ -70,7 +70,7 @@ function SearchError({ error }: { error: unknown }) {
     );
   }
   if (error instanceof ApiError && error.code === 'forbidden') {
-    return <FormAlert message="Only the workspace owner can buy numbers." />;
+    return <FormAlert message={error.message || 'Only the workspace owner can buy numbers.'} />;
   }
   if (error instanceof ApiError && error.code === 'provider_unavailable') {
     return <FormAlert message="Your phone provider did not answer. Try again in a minute." />;
@@ -130,12 +130,13 @@ export function NumberSearch({ onBought, idPrefix = 'buy', fallbackFocusId }: Nu
       features: { ...current.features, [key]: !current.features[key] },
     }));
 
-  /** After the dialog closes: a new search starts in the area code, else back to the Buy button. */
+  /**
+   * After the dialog closes: a new search starts in the area code, else back to the Buy button.
+   * The dialog may ask more than once as it closes (its close handler and its unmount), so this
+   * only reads the "search again" choice; picking the next number clears it.
+   */
   const returnFocus = (trigger: HTMLElement | null) => {
-    if (searchAgain.current) {
-      searchAgain.current = false;
-      return areaCodeRef.current?.querySelector('input');
-    }
+    if (searchAgain.current) return areaCodeRef.current?.querySelector('input');
     if (trigger?.isConnected) return trigger;
     return fallbackFocusId ? document.getElementById(fallbackFocusId) : null;
   };
@@ -231,7 +232,10 @@ export function NumberSearch({ onBought, idPrefix = 'buy', fallbackFocusId }: Nu
                   <Button
                     variant="primary"
                     aria-label={`Buy ${formatPhone(item.e164)}`}
-                    onClick={(event) => setPicked({ number: item, trigger: event.currentTarget })}
+                    onClick={(event) => {
+                      searchAgain.current = false;
+                      setPicked({ number: item, trigger: event.currentTarget });
+                    }}
                   >
                     Buy
                   </Button>

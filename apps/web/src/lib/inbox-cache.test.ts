@@ -13,6 +13,7 @@ import {
 import { FALLBACK_POLL_MS, pollWhileOffline } from './realtime-status';
 
 const base = (patch: Partial<Message> = {}): Message => ({
+  templateParts: null,
   id: 'mg_1',
   conversationId: 'cv_1',
   channel: 'whatsapp',

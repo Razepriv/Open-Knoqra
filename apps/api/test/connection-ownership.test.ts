@@ -14,6 +14,7 @@ import {
   seedSyncedNumber,
   signUp,
   uniqueEmail,
+  usNumber,
   withAdminDb,
 } from './helpers';
 
@@ -34,7 +35,6 @@ const SHARED_CONNECTION_ID = '1234567890';
 
 const randomDigits = (n: number) =>
   Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => String(b % 10)).join('');
-const usNumber = () => `+1202555${randomDigits(4)}`;
 const callControlId = () => `v3:${crypto.randomUUID()}`;
 /** A test-only Telnyx API key, unique per test. Never a real key. */
 const testKey = () => `KEY0TESTONLY${randomDigits(16)}`;

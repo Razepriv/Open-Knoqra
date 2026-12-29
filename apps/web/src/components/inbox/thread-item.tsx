@@ -149,7 +149,62 @@ function UnsentActions({ message }: { message: Message }) {
   );
 }
 
-/** A message's files, quote and text inside its bubble. */
+/** A key for a template button from what it is (Meta does not allow two identical buttons). */
+const buttonKey = (button: { type: string; text: string; url?: string; phone?: string }) =>
+  `${button.type}:${button.text}:${button.url ?? button.phone ?? ''}`;
+
+const HEADER_KIND: Record<string, string> = {
+  image: 'Image',
+  video: 'Video',
+  document: 'Document',
+  location: 'Location',
+};
+
+/** What each kind of template button did for the recipient, in a few words. */
+function buttonLine(button: NonNullable<Message['templateParts']>['buttons'][number]): string {
+  if (button.type === 'url') return `${button.text}: ${button.url}`;
+  if (button.type === 'phone') return `${button.text}: calls ${button.phone}`;
+  return button.text;
+}
+
+/** A sent WhatsApp template's header above its text: its words, or the kind of file it carried. */
+function TemplateHeader({ parts }: { parts: Message['templateParts'] }) {
+  const header = parts?.header ?? null;
+  if (!header) return null;
+  return header.kind === 'text' ? (
+    <p className="break-words font-semibold text-[14px] leading-[1.4]">{header.text}</p>
+  ) : (
+    <p className="text-[12.5px] text-[color:var(--muted)]">{HEADER_KIND[header.kind]}</p>
+  );
+}
+
+/** A sent WhatsApp template's footer and buttons below its text, as the recipient got them. */
+function TemplateFooter({ parts }: { parts: Message['templateParts'] }) {
+  if (!parts || (parts.footer === null && parts.buttons.length === 0)) return null;
+  return (
+    <>
+      {parts.footer ? (
+        <p className="break-words text-[12.5px] text-[color:var(--muted)] leading-[1.4]">
+          {parts.footer}
+        </p>
+      ) : null}
+      {parts.buttons.length > 0 ? (
+        <ul
+          aria-label="Template buttons"
+          className="flex flex-col gap-[2px] border-[color:var(--line)] border-t pt-[6px] text-[12.5px] leading-[1.4]"
+        >
+          {parts.buttons.map((button) => (
+            <li key={buttonKey(button)} className="break-all">
+              {buttonLine(button)}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </>
+  );
+}
+
+/** A message's files, quote and text inside its bubble (a template's header, footer and buttons too). */
 function BubbleContent({ message }: { message: Message }) {
   return (
     <>
@@ -157,15 +212,28 @@ function BubbleContent({ message }: { message: Message }) {
       {message.attachments.map((attachment) => (
         <AttachmentView key={attachment.id} attachment={attachment} />
       ))}
+      <TemplateHeader parts={message.templateParts} />
       {message.body ? (
         <p className="whitespace-pre-wrap break-words text-[14px] leading-[1.5]">{message.body}</p>
       ) : null}
+      <TemplateFooter parts={message.templateParts} />
     </>
   );
 }
 
 /** One message or internal note in the thread. */
-export function ThreadItemView({ item }: { item: ThreadItem }) {
+/** The ring around a message a search opened the thread at. */
+const FOUND_RING = 'rounded-[22px] outline-2 outline-[color:var(--line)] outline-offset-4';
+
+export function ThreadItemView({
+  item,
+  found = false,
+}: {
+  item: ThreadItem;
+  /** The message a search of message text opened the thread at. */
+  found?: boolean;
+}) {
+  const foundProps = found ? { 'data-found': 'true', 'aria-label': 'Found message' } : null;
   if (item.kind === 'note') {
     const { note } = item;
     return (
@@ -188,7 +256,10 @@ export function ThreadItemView({ item }: { item: ThreadItem }) {
     message.attachments.length === 1 && message.attachments[0]?.kind === 'sticker' && !message.body;
   if (message.direction === 'inbound') {
     return (
-      <li className="group flex justify-start gap-2">
+      <li
+        {...foundProps}
+        className={`group flex justify-start gap-2 ${foundProps ? FOUND_RING : ''}`}
+      >
         <div className="flex max-w-[70%] flex-col gap-[6px]">
           <div
             className={
@@ -209,7 +280,7 @@ export function ThreadItemView({ item }: { item: ThreadItem }) {
   const failed = message.status === 'failed';
   const unsent = failed && isOptimistic(message);
   return (
-    <li className="flex justify-end">
+    <li {...foundProps} className={`flex justify-end ${foundProps ? FOUND_RING : ''}`}>
       <div className="flex max-w-[70%] flex-col gap-[6px]">
         <div
           className="flex flex-col gap-[6px] rounded-[20px] border px-[14px] py-[11px] text-[color:var(--on-accent)] [box-shadow:var(--shadow-tile)]"

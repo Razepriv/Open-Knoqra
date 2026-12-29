@@ -4,6 +4,7 @@ import { overallStatus, runHealthChecks } from '../health/run';
 import { CHECK_STATUSES, OVERALL_STATUSES, SYSTEM_STATUS_ROLES } from '../health/types';
 import type { AppEnv } from '../lib/context';
 import { errorResponse, fail, ok, okEnvelope } from '../lib/envelope';
+import { rolesOf } from '../lib/roles';
 
 const CheckResult = z
   .object({
@@ -48,7 +49,7 @@ const route = createRoute({
 
 /** Mounted behind requestDb, requestAuth and tenant() in app.ts. */
 export const healthDeep = new OpenAPIHono<AppEnv>().openapi(route, async (c) => {
-  if (!SYSTEM_STATUS_ROLES.includes(c.var.tenant.role)) {
+  if (!rolesOf(c.var.tenant.role).some((r) => SYSTEM_STATUS_ROLES.includes(r))) {
     return fail(c, 403, 'forbidden', 'Only workspace owners and admins can see system status.');
   }
   const now = new Date();

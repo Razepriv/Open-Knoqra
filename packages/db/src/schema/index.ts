@@ -4,6 +4,7 @@ export * from './auth';
 export * from './contact';
 export * from './credential';
 export * from './cron-run';
+export * from './dial-session';
 export * from './dismissal';
 export * from './ledger';
 export * from './license';

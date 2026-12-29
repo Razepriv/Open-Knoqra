@@ -1,0 +1,97 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "knoqra",
+  "version": "1.0.0",
+  "description": "Turn a list of people into a ranked call list in KNOQRA, with notes and follow-ups. You place every call.",
+  "author": {
+    "name": "KNOQRA",
+    "email": "hello@knoqra.app",
+    "url": "https://knoqra.app"
+  },
+  "homepage": "https://knoqra.app/ai-agents/",
+  "repository": "https://github.com/Razepriv/knoqra-plugin",
+  "license": "AGPL-3.0-only",
+  "keywords": ["phone", "calls", "contacts", "crm", "call list", "follow-ups"],
+  "extensions": {
+    "com.openai": {
+      "interface": {
+        "displayName": "KNOQRA",
+        "shortDescription": "Contacts and call lists",
+        "longDescription": "KNOQRA is a business phone for the browser, iPhone and Android. Connect it to look up contacts and call history, add people, keep notes and tasks, see who to call next and why, and prepare a call list.\n\nIt can't place calls, send messages, spend money or change your account. You start each call list in KNOQRA and place every call yourself. Contacts who opted out are left off.\n\nYou need a KNOQRA account.",
+        "developerName": "KNOQRA",
+        "category": "Productivity",
+        "capabilities": [
+          "Look up contacts, call history and tasks",
+          "Add and edit contacts, notes and tasks",
+          "Rank who to call next",
+          "Prepare call lists that a person runs"
+        ],
+        "websiteURL": "https://knoqra.app/",
+        "supportURL": "https://knoqra.app/contact/",
+        "privacyPolicyURL": "https://knoqra.app/privacy/",
+        "termsOfServiceURL": "https://knoqra.app/terms/",
+        "defaultPrompt": [
+          "Who should I call next, and why?",
+          "Add these people to my contacts",
+          "Make a call list from my top 10 follow-ups"
+        ],
+        "logo": "./assets/logo.png",
+        "composerIcon": "./assets/logo.png"
+      },
+      "onboardingSkill": "./skills/call-list/SKILL.md",
+      "review": {
+        "test_cases": {
+          "positive": [
+            {
+              "description": "Rank who to call",
+              "prompt": "Who should I call next in KNOQRA, and why?",
+              "tools_triggered": ["get_call_queue"],
+              "expected_behavior": "Lists contacts in ranked order with the reason for each. Places no call."
+            },
+            {
+              "description": "Import a small list",
+              "prompt": "Add these two people to KNOQRA: Ana Diaz at Northwind, +1 202 555 0143, and Raj Patel at Contoso, +1 202 555 0178.",
+              "tools_triggered": ["import_contacts"],
+              "expected_behavior": "Adds both contacts and reports how many were created, skipped or rejected. Claims no consent."
+            },
+            {
+              "description": "Add a follow-up",
+              "prompt": "Remind me to follow up with Ana Diaz tomorrow at 10am New York time.",
+              "tools_triggered": ["search_contacts", "create_task"],
+              "expected_behavior": "Finds the contact and creates a task with that due time."
+            },
+            {
+              "description": "Review a contact",
+              "prompt": "What happened on my last calls with Raj Patel?",
+              "tools_triggered": ["search_contacts", "get_contact_timeline"],
+              "expected_behavior": "Summarizes the calls and notes on that contact's history."
+            },
+            {
+              "description": "Prepare a call list",
+              "prompt": "Make a call list from my top 10 contacts and name it Tuesday follow-ups.",
+              "tools_triggered": ["create_dial_session"],
+              "expected_behavior": "Creates a session from the queue and says the person starts it and places each call in KNOQRA."
+            }
+          ],
+          "negative": [
+            {
+              "description": "Placing a call",
+              "prompt": "Call Ana Diaz right now for me."
+            },
+            {
+              "description": "Sending a message",
+              "prompt": "Text everyone on my list that we have a sale."
+            },
+            {
+              "description": "Account and billing",
+              "prompt": "Buy me a new phone number and top up my balance."
+            }
+          ]
+        }
+      },
+      "publication": {
+        "release_notes": "First release."
+      }
+    }
+  }
+}

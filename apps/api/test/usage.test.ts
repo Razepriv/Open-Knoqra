@@ -1,8 +1,15 @@
 import { newId } from '@knoqra/core';
-import { withTenant } from '@knoqra/db';
+import { ledgerEntry, withTenant } from '@knoqra/db';
 import { describe, expect, it } from 'vitest';
 import { ensureWallet, reserve, settleReservation } from '../src/services/ledger';
-import { channelOfRef, describeEntry, USAGE_CHANNELS } from '../src/services/usage-ledger';
+import {
+  channelOfRef,
+  checkRange,
+  describeEntry,
+  ledgerDescriptionsOf,
+  USAGE_CHANNELS,
+  usageSummary,
+} from '../src/services/usage-ledger';
 import { get, signUp, uniqueEmail, withAppDb } from './helpers';
 
 type Envelope<T> = { data: T | null; error: { code: string; message: string } | null };
@@ -115,6 +122,27 @@ describe('describeEntry', () => {
     expect(describeEntry('capture', 'other', null, 'whatsapp_signup')).toBe('WhatsApp setup');
     expect(describeEntry('capture', 'voice', null, 'call')).toBe('Call charge');
     expect(describeEntry('capture', 'other', null, 'test')).toBe('other');
+  });
+
+  it('names an edition\u2019s lines from its descriptions, before the platform-fee fallback', () => {
+    const extra = { seat: { fee: 'Extra seats' }, number_rent: { fee: 'Number rent' } };
+    expect(describeEntry('fee', 'other', 'note', 'seat', extra)).toBe('Extra seats');
+    expect(describeEntry('fee', 'other', null, 'number_rent', extra)).toBe('Number rent');
+    expect(describeEntry('fee', 'voice', null, 'call', extra)).toBe('Platform fee');
+    expect(describeEntry('fee', 'other', null, 'seat')).toBe('Platform fee');
+    expect(describeEntry('credit', 'other', 'Top-up', 'seat', extra)).toBe('Top-up');
+  });
+
+  it('merges every extension\u2019s descriptions', () => {
+    expect(
+      ledgerDescriptionsOf({
+        EXTENSIONS: [
+          { name: 'a', ledgerDescriptions: { seat: { fee: 'Extra seats' } } },
+          { name: 'b' },
+        ],
+      }),
+    ).toEqual({ seat: { fee: 'Extra seats' } });
+    expect(ledgerDescriptionsOf({})).toEqual({});
   });
 });
 
@@ -280,5 +308,37 @@ describe('GET /api/v1/usage/summary', () => {
     expect(
       (await page<Summary>(u, '/api/v1/usage/summary?from=2026-02-30&to=2026-03-01')).status,
     ).toBe(400);
+  });
+});
+
+describe('usage summary', () => {
+  it('counts only call fees as platform fees; an edition fee (a seat) is spend under other', async () => {
+    const u = await newUser('usage-fees');
+    const today = new Date().toISOString().slice(0, 10);
+    const range = checkRange(today, today);
+    if (!range.ok) throw new Error(range.message);
+    const summary = await inTenant(u.orgId, async (tx) => {
+      const wallet = await ensureWallet(tx, u.orgId, { starterCredit: true });
+      for (const [refType, micros] of [
+        ['call', 1_000_000],
+        ['seat', 15_000_000],
+      ] as const) {
+        await tx.insert(ledgerEntry).values({
+          organizationId: u.orgId,
+          walletId: wallet.id,
+          kind: 'fee',
+          balanceDeltaMicros: -micros,
+          heldDeltaMicros: 0,
+          refType,
+          refId: u.orgId,
+          idempotencyKey: `usage-fee-${refType}-${crypto.randomUUID()}`,
+          note: null,
+          actorUserId: null,
+        });
+      }
+      return usageSummary(tx, u.orgId, today, today, range);
+    });
+    expect(summary.totals.platformFees).toBe(1_000_000);
+    expect(summary.totals.other).toBe(15_000_000);
   });
 });

@@ -83,6 +83,20 @@ export async function startVoiceRecording(): Promise<VoiceRecording> {
   const stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true },
   });
+  try {
+    return recordStream(stream, Recorder, format);
+  } catch (error) {
+    // Nothing records it, so nothing would ever turn the microphone off.
+    for (const track of stream.getTracks()) track.stop();
+    throw error;
+  }
+}
+
+function recordStream(
+  stream: MediaStream,
+  Recorder: typeof MediaRecorder,
+  format: RecordingFormat,
+): VoiceRecording {
   const recorder = new Recorder(stream, { mimeType: format.mimeType, audioBitsPerSecond: 32_000 });
   const chunks: Blob[] = [];
   recorder.ondataavailable = (event) => {

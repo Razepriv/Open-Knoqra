@@ -114,3 +114,8 @@ describe('systemStatusQueryKey', () => {
     expect(systemStatusQueryKey).toEqual(['system-status']);
   });
 });
+
+it('shows system status to a member whose roles include admin', () => {
+  expect(canViewSystemStatus('member, admin')).toBe(true);
+  expect(canViewSystemStatus('member')).toBe(false);
+});

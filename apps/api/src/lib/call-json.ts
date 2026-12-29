@@ -21,12 +21,25 @@ export const CallSchema = z
     /** The workspace member the call belongs to (who dialed it, or who it rings). */
     userId: z.string(),
     direction: z.enum(['outbound', 'inbound']),
-    state: z.enum(CALL_STATES),
+    state: z.enum(CALL_STATES).openapi({
+      description:
+        'The call state. The final states are completed, failed, busy, no_answer and canceled. ' +
+        'An inbound call that ended with no answeredAt is a missed call, whichever final state it ' +
+        'ended in (an unanswered inbound call usually ends canceled or no_answer, at the time the ' +
+        'caller hung up): show it as Missed.',
+    }),
     contact: CallContactSchema.nullable(),
     fromE164: z.string(),
     toE164: z.string(),
     createdAt: z.iso.datetime(),
-    answeredAt: z.iso.datetime().nullable(),
+    answeredAt: z.iso
+      .datetime()
+      .nullable()
+      .openapi({
+        description:
+          'When the call was answered, or null when it never was. A final inbound call with no ' +
+          'answer is a missed call.',
+      }),
     endedAt: z.iso.datetime().nullable(),
     billableSeconds: z.number().int().nullable(),
     costMicros: z.number().int().nullable(),

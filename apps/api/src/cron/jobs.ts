@@ -1,12 +1,17 @@
 import { createDb, type Database, withTenant } from '@knoqra/db';
 import { connectionString, type Env } from '../env';
-import { purgeUnattributedRawEvents } from '../events/raw-event';
+import {
+  markEnqueueFailed,
+  purgeUnattributedRawEvents,
+  reopenLostEvents,
+} from '../events/raw-event';
 import { runStaleCallSweep } from '../events/stale-calls';
 import { logger } from '../lib/logger';
 import { publish } from '../lib/realtime';
 import { sweepOrgDispatch } from '../messaging/dispatch-sweep';
 import { sweepOrgDrafts } from '../messaging/drafts';
 import { sweepOrgMessageHolds } from '../messaging/hold-sweep';
+import { retryOrgMedia } from '../messaging/media-retry';
 import { hasTelnyxCredential } from '../messaging/senders';
 import { advanceSmsRegistration } from '../messaging/sms-registration';
 import { whatsappTemplateSyncOrg } from '../messaging/whatsapp-templates';
@@ -267,6 +272,60 @@ export const rawEventPurgeJob: CronJob = {
 };
 
 /**
+ * Queues again the provider events the queue gave up on or never got (events/raw-event.ts), so a
+ * message, a STOP or a hangup is late after an outage, never lost. `opts` exists for tests.
+ */
+export async function runProviderEventRecovery(env: Env, opts?: { now?: Date }): Promise<void> {
+  const handle = createDb(connectionString(env));
+  try {
+    const ids = await reopenLostEvents(handle.db, opts?.now);
+    let failure: unknown = null;
+    for (const rawEventId of ids) {
+      try {
+        if (failure !== null) throw failure;
+        await env.PROVIDER_EVENTS.send({ rawEventId });
+      } catch (error) {
+        // The queue is down: mark this one and the rest, for the next run.
+        failure = error;
+        await markEnqueueFailed(handle.db, rawEventId);
+      }
+    }
+    // A count only: never ids or bodies.
+    if (ids.length > 0) logger.warn('raw_events.recovered', { count: ids.length });
+    if (failure !== null) throw failure;
+  } finally {
+    await handle.close();
+  }
+}
+
+export const providerEventRecoveryJob: CronJob = {
+  name: 'provider-event-recovery',
+  cron: '*/5 * * * *',
+  maxIntervalMinutes: 15,
+  run: (env) => runProviderEventRecovery(env),
+};
+
+/** Downloads again the files contacts sent that could not be fetched (messaging/media-retry.ts). */
+export async function runInboundMediaRetry(env: Env): Promise<void> {
+  if (!env.MEDIA) return;
+  const handle = createDb(connectionString(env));
+  try {
+    await forEachOrganization(handle.db, async (orgId) => {
+      await retryOrgMedia(handle.db, env, orgId);
+    });
+  } finally {
+    await handle.close();
+  }
+}
+
+export const inboundMediaRetryJob: CronJob = {
+  name: 'inbound-media-retry',
+  cron: '*/5 * * * *',
+  maxIntervalMinutes: 15,
+  run: (env) => runInboundMediaRetry(env),
+};
+
+/**
  * Scheduled jobs. Several may share a cron expression: each runs (and is recorded) in turn. A
  * stream that adds an expression adds it to `triggers.crons` in wrangler.jsonc (every env block).
  */
@@ -280,4 +339,6 @@ export const CRON_JOBS: readonly CronJob[] = [
   mediaDraftSweepJob,
   messageHoldSweepJob,
   rawEventPurgeJob,
+  providerEventRecoveryJob,
+  inboundMediaRetryJob,
 ];

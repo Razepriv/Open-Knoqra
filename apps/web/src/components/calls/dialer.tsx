@@ -1,23 +1,18 @@
-import { EMERGENCY_CALL_MESSAGE, isEmergencyNumber } from '@knoqra/core';
+import { EMERGENCY_CALL_MESSAGE, isEmergencyNumber, isSenderId } from '@knoqra/core';
 import { Avatar, Panel } from '@knoqra/ui';
 import { Delete, Phone, X } from 'lucide-react';
 import { type FormEvent, type KeyboardEvent, useEffect, useRef, useState } from 'react';
-import {
-  type CallAttestation,
-  callErrorMessage,
-  usePreflight,
-  VOICE_PAUSED_COPY,
-} from '../../lib/calls';
+import { VOICE_PAUSED_COPY } from '../../lib/calls';
 import { formatPhone, gradientFor, useContacts } from '../../lib/contacts';
 import { dialTarget, isLiveState } from '../../lib/dial';
 import { focusRing, iconPill } from '../../lib/ui-classes';
 import { useDebouncedValue } from '../../lib/use-debounced-value';
 import { VoiceError } from '../../lib/voice';
-import { useVoiceStatus } from '../../lib/voice-connection';
 import { SetupStepLink } from '../setup/setup-step-link';
 import { sessionErrorCopy, useCallSession } from './call-session';
-import { type DialCheck, DialStateBanner } from './dial-state-banner';
+import { DialStateBanner } from './dial-state-banner';
 import { Keypad } from './keypad';
+import { useDialCheck } from './use-dial-check';
 
 export interface DialerProps {
   /** From `/calls?contactId=`: dial this contact. */
@@ -52,59 +47,23 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   const target = dialTarget(text);
   // 911, 112 and other emergency codes are never dialed; say where to call instead.
   const emergency = !contactId && isEmergencyNumber(text);
-  const checkKey = `${contactId ?? ''}|${target ?? ''}`;
-  const [confirmedFor, setConfirmedFor] = useState<string | null>(null);
-  const confirmed = confirmedFor === checkKey;
-  const [attestationFor, setAttestationFor] = useState<{
-    key: string;
-    value: CallAttestation;
-  } | null>(null);
-  const attestation = attestationFor?.key === checkKey ? attestationFor.value : null;
-
-  const preflight = usePreflight(contactId ? { contactId } : target ? { to: target } : {});
-  const hasInput = Boolean(contactId || target);
-  const data = preflight.data;
-  const matches =
-    hasInput &&
-    data !== undefined &&
-    !preflight.isPlaceholderData &&
-    (contactId ? data.contact?.id === contactId : data.to === target);
+  const {
+    paused,
+    preflightTo,
+    allowed,
+    review,
+    clear,
+    banner: checkBanner,
+  } = useDialCheck({ contactId, to: target ?? undefined });
+  const { check } = checkBanner;
 
   // A contact from the URL: show its number once the server has told us what it is.
-  const preflightTo = matches ? data.to : null;
   useEffect(() => {
     if (contactId && preflightTo) setText((now) => (now === '' ? formatPhone(preflightTo) : now));
   }, [contactId, preflightTo]);
 
-  const voiceStatus = useVoiceStatus();
-  const paused = voiceStatus.data?.paused === true;
-  const check = dialCheck({
-    paused,
-    notSetUp: voiceStatus.data?.provider === 'none',
-    statusPending: voiceStatus.isPending,
-    hasInput,
-    preflight,
-    matches,
-  });
-
   const inCall = session.current !== null && isLiveState(session.current.state);
-  const decision = check.kind === 'ready' ? check.preflight.decision : null;
-  // An API deployed before this Desk sends no `guard`: treat it as none.
-  const guard = check.kind === 'ready' ? (check.preflight.guard ?? null) : null;
-  // A call guard refuses for now (calling hours, the daily cap) or asks for a reason; a chosen
-  // reason is also the "I'm authorized" confirmation.
-  const guardAllows =
-    guard === null || (guard.code === 'us_call_confirmation_required' && attestation !== null);
-  const canCall =
-    !emergency &&
-    check.kind === 'ready' &&
-    decision !== null &&
-    decision.outcome !== 'blocked' &&
-    (decision.outcome !== 'needs_review' || confirmed || attestation !== null) &&
-    guardAllows &&
-    check.preflight.spend.outcome !== 'stop' &&
-    !session.dialing &&
-    !inCall;
+  const canCall = !emergency && allowed && !session.dialing && !inCall;
 
   const edit = (next: string) => {
     setText(next);
@@ -112,8 +71,7 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   };
   const reset = () => {
     edit('');
-    setConfirmedFor(null);
-    setAttestationFor(null);
+    clear();
     field.current?.focus();
   };
   const choose = (id: string, phoneE164: string) => {
@@ -125,12 +83,8 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (!canCall) return;
-    const reviewConfirmed = confirmed || attestation !== null;
-    const reason = attestation === null ? {} : { attestation };
     void session.dial(
-      contactId
-        ? { contactId, reviewConfirmed, ...reason }
-        : { to: target ?? undefined, reviewConfirmed, ...reason },
+      contactId ? { contactId, ...review } : { to: target ?? undefined, ...review },
     );
   };
 
@@ -149,7 +103,7 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
       : null;
 
   return (
-    <Panel className="flex min-h-0 flex-col p-[18px]">
+    <Panel className="flex min-h-0 min-w-0 flex-col p-[18px]">
       <section aria-label="Dialer" className="flex min-h-0 flex-col gap-[14px]">
         {/* The page heading: the visible headings below name the panels. */}
         <h1 className="sr-only">Calls</h1>
@@ -213,14 +167,7 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
             <Phone size={18} strokeWidth={1.75} aria-hidden="true" />
             Call
           </button>
-          <DialStateBanner
-            check={check}
-            confirmed={confirmed}
-            onConfirmedChange={(on) => setConfirmedFor(on ? checkKey : null)}
-            attestation={attestation}
-            onAttestationChange={(value) => setAttestationFor({ key: checkKey, value })}
-            onReset={reset}
-          />
+          <DialStateBanner {...checkBanner} onReset={reset} />
           {inCall ? (
             <p className="text-center text-[13px] text-[color:var(--muted)]">
               A call is in progress. End it to place another.
@@ -261,44 +208,6 @@ export function Dialer({ initialContactId, initialTo }: DialerProps) {
       </section>
     </Panel>
   );
-}
-
-/**
- * Where the pre-call check stands. Status `none` means no provider can place calls, so the dialer
- * asks to set calling up instead, or, when the status says `paused`, says calling is paused. While
- * the status loads, the check skeleton shows. A status that fails to load does not block: the
- * server refuses the call itself.
- */
-function dialCheck({
-  paused,
-  notSetUp,
-  statusPending,
-  hasInput,
-  preflight,
-  matches,
-}: {
-  paused: boolean;
-  notSetUp: boolean;
-  statusPending: boolean;
-  hasInput: boolean;
-  preflight: ReturnType<typeof usePreflight>;
-  matches: boolean;
-}): DialCheck {
-  if (paused) return { kind: 'paused' };
-  if (notSetUp) return { kind: 'setup' };
-  // Until the status is known, the shaped skeleton holds the place: no hint that then jumps.
-  if (statusPending) return { kind: 'checking' };
-  if (!hasInput) return { kind: 'empty' };
-  if (preflight.isError && !preflight.data) {
-    return {
-      kind: 'error',
-      message: callErrorMessage(preflight.error),
-      retry: () => void preflight.refetch(),
-    };
-  }
-  return matches && preflight.data
-    ? { kind: 'ready', preflight: preflight.data }
-    : { kind: 'checking' };
 }
 
 function TargetLine({
@@ -348,7 +257,10 @@ function Suggestions({
 }) {
   const q = useDebouncedValue(query, 200);
   const contacts = useContacts({ q });
-  const items = (contacts.data?.pages.flatMap((p) => p.items) ?? []).slice(0, SUGGESTION_LIMIT);
+  // A short code or sender ID only texts in: it has no number to call.
+  const items = (contacts.data?.pages.flatMap((p) => p.items) ?? [])
+    .filter((contact) => !isSenderId(contact.phoneE164))
+    .slice(0, SUGGESTION_LIMIT);
   if (items.length === 0) return null;
   return (
     <ul aria-label="Matching contacts" className="flex flex-col gap-[6px]">

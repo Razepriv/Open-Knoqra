@@ -23,10 +23,11 @@ export function createWorker(
     fetch: (request, env, ctx) => app.fetch(request, withExtensions(env, extensions), ctx),
     // One Worker consumes both the provider-events queue (provider events and delayed mid-call
     // meter steps) and its dead-letter queue.
-    queue: (batch: MessageBatch<QueueMessage>, env: Env) =>
+    // The provider events' side effects after commit run in the invocation's waitUntil.
+    queue: (batch: MessageBatch<QueueMessage>, env: Env, ctx: ExecutionContext) =>
       isDeadLetterQueue(batch.queue)
         ? handleDeadLetters(batch, withExtensions(env, extensions))
-        : handleProviderEvents(batch, withExtensions(env, extensions)),
+        : handleProviderEvents(batch, withExtensions(env, extensions), {}, ctx),
     // Cron Triggers (wrangler.jsonc `triggers.crons`): each expression runs its job in cron/jobs.ts
     // (stale-call sweep, balance poll, ledger reconcile), recorded in cron_run for the deep health check.
     scheduled: (controller, env, ctx) =>

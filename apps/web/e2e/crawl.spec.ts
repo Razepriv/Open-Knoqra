@@ -27,12 +27,14 @@ import {
 import {
   expandRoutes,
   type RouteTarget,
+  readExtensionPagePatterns,
   readRoutePatterns,
   type SeedIds,
 } from './completeness/routes';
 import { createThrowaway, seedWorkspace } from './completeness/seed';
 import { WEB_ORIGIN } from './ports';
-import { signUp, uniqueEmail } from './session';
+import { noteSignInWaitingForCode, signUp, uniqueEmail } from './session';
+import { PROMPT_ANSWERED_STORAGE } from './storage';
 
 /**
  * The dead-control crawler. For every route target, at desktop and phone widths, it activates
@@ -64,6 +66,8 @@ const CRAWL_TIMEOUT_MS = 20 * 60_000;
 const MUST_EXPLAIN = new Set(['/two-factor', '/reset-password']);
 
 const patterns = readRoutePatterns();
+/** Every page a link may lead to: the file routes, and the extension's pages where it has some. */
+const knownPatterns = [...patterns, ...readExtensionPagePatterns()];
 const pending = readPendingRoutes();
 const targets = filterTargets(
   expandRoutes(patterns, PLACEHOLDER_SEED, PLACEHOLDER_THROWAWAY),
@@ -89,7 +93,10 @@ interface CrawlAccount {
 const test = base.extend<object, { account: CrawlAccount }>({
   account: [
     async ({ browser }, use) => {
-      const context = await browser.newContext({ baseURL: WEB_ORIGIN });
+      const context = await browser.newContext({
+        baseURL: WEB_ORIGIN,
+        storageState: PROMPT_ANSWERED_STORAGE,
+      });
       const page = await context.newPage();
       await signUpPatiently(page, 'crawl');
       const seed = await seedWorkspace(page.request);
@@ -131,7 +138,7 @@ async function contactCrawl(
     label,
     throwaway: false,
   };
-  const crawl = newCrawl(page, target, viewport, url, patterns);
+  const crawl = newCrawl(page, target, viewport, url, knownPatterns);
   await gotoTarget(crawl);
   return crawl;
 }
@@ -144,12 +151,14 @@ async function crawlTarget(
   testInfo: TestInfo,
 ) {
   await installProbe(page);
+  // /two-factor sends a visit with no sign-in waiting for its code to sign in: crawl the code step.
+  if (target.pattern === '/two-factor') await noteSignInWaitingForCode(page);
   const url = account
     ? (expandRoutes([{ pattern: target.pattern, auth: target.auth }], account.seed, 'x').find(
         (t) => t.label === target.label,
       )?.url ?? target.url)
     : target.url;
-  const crawl = newCrawl(page, target, viewport, url, patterns);
+  const crawl = newCrawl(page, target, viewport, url, knownPatterns);
   if (account) await page.context().addCookies(account.cookies);
   if (target.throwaway) await crawlThrowaway(crawl);
   else await crawlPage(crawl, MUST_EXPLAIN.has(target.pattern));
@@ -191,9 +200,16 @@ for (const vp of VIEWPORTS) {
       );
       const palette = page.getByRole('dialog', { name: 'Command palette' });
       const bell = page.getByRole('button', { name: /^Notifications/ });
+      // The page's own shortcut: Cmd+K where it sees an Apple platform, else Ctrl+K. The host's
+      // ControlOrMeta would press Cmd+K on a Mac while the emulated browser reports Windows.
+      const shortcut = await page.evaluate(() => {
+        const nav = navigator as Navigator & { userAgentData?: { platform?: string } };
+        const platform = nav.userAgentData?.platform || navigator.platform || '';
+        return /mac|iphone|ipad|ipod/i.test(platform) ? 'Meta+k' : 'Control+k';
+      });
       const open = async () => {
         await bell.focus();
-        await page.keyboard.press('ControlOrMeta+k');
+        await page.keyboard.press(shortcut);
         await expect(palette).toBeVisible();
         await waitForSettled(page);
       };
@@ -328,11 +344,14 @@ test.describe('crawl session', () => {
   });
 
   test('sign out runs once and lands on /sign-in', async ({ page }) => {
+    // signUpPatiently alone may wait 50 s for the desk on a busy machine: budget for it.
+    test.setTimeout(90_000);
     await installProbe(page);
     const watch = watchPage(page, EXPECTED_RESPONSES);
     await signUpPatiently(page, 'crawl-sign-out');
     await waitForSettled(page);
-    await activate(page, { role: 'button', name: 'Account menu', nth: 0 });
+    // The trigger is named from its content: the avatar's name, then "Account menu".
+    await activate(page, { role: 'button', name: 'Ana Silva Account menu', nth: 0 });
     const effects = await activate(
       page,
       { role: 'menuitem', name: 'Sign out', nth: 0 },

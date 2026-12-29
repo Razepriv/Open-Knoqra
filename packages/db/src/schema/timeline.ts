@@ -1,6 +1,6 @@
 import { newId } from '@knoqra/core';
 import { sql } from 'drizzle-orm';
-import { check, foreignKey, index, pgTable, text, timestamp } from 'drizzle-orm/pg-core';
+import { check, foreignKey, index, pgTable, text, timestamp, unique } from 'drizzle-orm/pg-core';
 import { organization } from './auth';
 import { createdAt } from './columns';
 import { contact } from './contact';
@@ -33,6 +33,8 @@ export const timelineEvent = pgTable(
     createdAt: createdAt(),
   },
   (table) => [
+    // Target of tenant-scoped composite foreign keys from edition tables (core 0021).
+    unique('timeline_event_organization_id_id_unique').on(table.organizationId, table.id),
     // Tenant-scoped FK: a row can only reference a contact of its own organization, and FK
     // cascades cannot cross tenants.
     foreignKey({

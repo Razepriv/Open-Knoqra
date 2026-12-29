@@ -32,6 +32,27 @@ describe('AI connections', () => {
     expect(user?.content).toContain('1. [te_1] (note) Asked for pricing');
   });
 
+  it('says the text is a draft to review for drafts only', () => {
+    const system = (purpose: 'draft' | 'brief' | 'digest') =>
+      chatMessages({ ...req, purpose })[0]?.content ?? '';
+    expect(system('draft')).toContain('shown to the user as a draft to review');
+    expect(system('brief')).not.toContain('draft to review');
+    expect(system('digest')).not.toContain('draft to review');
+  });
+
+  it('asks every answer for plain text and the digest for grouped short lines', () => {
+    for (const purpose of ['draft', 'brief', 'digest'] as const) {
+      const system = chatMessages({ ...req, purpose })[0]?.content ?? '';
+      expect(system).toContain('no Markdown');
+      expect(system).toContain('no title line');
+      expect(system).toContain('square brackets');
+    }
+    const digest = chatMessages({ ...req, purpose: 'digest' })[0]?.content ?? '';
+    expect(digest).toContain('at most 6 short lines');
+    expect(digest).toContain('Group repeats into one line with a count');
+    expect(digest).toContain('most important first');
+  });
+
   it('calls a Chat Completions API with the key and keeps only cited refs', async () => {
     const calls: { url: string; init: RequestInit }[] = [];
     const fakeFetch = (async (url: string, init: RequestInit) => {
@@ -54,6 +75,35 @@ describe('AI connections', () => {
       citations: ['te_1'],
       usage: { inputTokens: 40, outputTokens: 9 },
     });
+  });
+
+  it('counts every ref in a grouped citation, however the model lists them', async () => {
+    const sources = [
+      { kind: 'call', ref: 'te_a1', text: 'Missed call' },
+      { kind: 'call', ref: 'te_a2', text: 'Missed call' },
+      { kind: 'call', ref: 'te_a3', text: 'Missed call' },
+      { kind: 'message', ref: 'te_b1', text: 'Message' },
+      { kind: 'note', ref: 'te_c1', text: 'Not cited' },
+    ];
+    const answer = async (content: string) => {
+      const fakeFetch = (async () =>
+        Response.json({ choices: [{ message: { content } }] })) as unknown as typeof fetch;
+      const provider = aiProviderForConnection(
+        { kind: 'api_key', apiKey: 'test-key', baseUrl: 'https://ai.example.test/v1', model: 'm' },
+        { fetch: fakeFetch },
+      );
+      return (await provider.complete({ ...req, purpose: 'digest', sources })).citations;
+    };
+    const cited = ['te_a1', 'te_a2', 'te_a3', 'te_b1'];
+    expect(await answer('- 3 missed calls [te_a1, te_a2, te_a3]\n- A text [te_b1]')).toEqual(cited);
+    expect(await answer('- 3 missed calls [te_a1; te_a2;te_a3]\n- A text [te_b1]')).toEqual(cited);
+    expect(await answer('- 3 missed calls [te_a1], [te_a2] and [te_a3]\n- A text [te_b1]')).toEqual(
+      cited,
+    );
+    // Something in brackets that only mentions a ref is not a citation of it.
+    expect(await answer('See [the note about te_c1] and [te_b1]')).toEqual(['te_b1']);
+    // A bracket left open earlier on the line does not hide the ref after it.
+    expect(await answer('- Asha texted "running late :[" [te_b1]')).toEqual(['te_b1']);
   });
 
   it('throws on an error answer or an empty one', async () => {

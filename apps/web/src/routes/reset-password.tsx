@@ -14,8 +14,10 @@ import {
   validateNewPassword,
 } from '../lib/auth-errors';
 import { resetLinkFrom } from '../lib/reset-link';
+import { authLink } from '../lib/ui-classes';
 
 export const Route = createFileRoute('/reset-password')({
+  staticData: { title: 'Choose a new password' },
   // The emailed link carries the token in the fragment (lib/reset-link.ts). Links emailed before
   // went through Better Auth, which redirects here with `token`, or `error` for a bad token.
   validateSearch: (search: Record<string, unknown>): { token?: string; error?: string } => ({
@@ -25,8 +27,6 @@ export const Route = createFileRoute('/reset-password')({
   pendingComponent: () => <AuthSkeleton route="reset-password" />,
   component: ResetPassword,
 });
-
-const linkClass = 'font-medium text-[color:var(--text)] underline underline-offset-4';
 
 function ResetPassword() {
   const search = Route.useSearch();
@@ -83,7 +83,7 @@ function ResetPassword() {
       eyebrow="Reset password"
       title="Choose a new password"
       footer={
-        <Link to="/sign-in" className={linkClass}>
+        <Link to="/sign-in" className={authLink}>
           Back to sign in
         </Link>
       }
@@ -91,7 +91,7 @@ function ResetPassword() {
       {unusable ? (
         <div className="flex flex-col gap-5">
           <FormAlert message={unusable} />
-          <Link to="/forgot-password" className={linkClass}>
+          <Link to="/forgot-password" className={authLink}>
             Request a new link
           </Link>
         </div>

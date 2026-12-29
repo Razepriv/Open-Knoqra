@@ -17,12 +17,28 @@ export KNOQRA_WEB_PORT=5282 KNOQRA_API_PORT=8882
 ```
 
 Run Playwright from `apps/web`. Use `--workers=1` to `--workers=3` on a shared machine; the default
-is 4. On a slow machine the 5 s expect timeout can trip sign-up; that is load, not a defect (CI
-uses 10 s).
+is 4. Expects wait up to 10 s, locally as in CI. On a machine busy with other work a page can
+still miss that or a test's own budget; that is load, not a defect: check `uptime` and rerun the
+failures with fewer workers before you debug them.
 
-In CI, the per-push run leaves out the two slow suites, the crawler and the axe scan. The
-`E2E (full)` workflow runs everything with `KNOQRA_FULL_E2E=1`, nightly on main and on demand
-from the Actions tab. Run it before a release. Locally both suites always run.
+In CI, every E2E job builds the Desk and tests that build: with `KNOQRA_E2E_BUILD=1` Playwright
+serves `dist/` with `vite preview` instead of starting the dev server, and it runs one worker per
+core (two on a private repository's standard runner). The per-push run leaves out the two slow
+suites, the crawler and the axe scan, and runs the rest in two shards side by side
+(`--shard=1/2` and `--shard=2/2`), each with its own database and servers and a 30-minute limit.
+The `E2E (full)` workflow runs everything with `KNOQRA_FULL_E2E=1`, nightly on main and on demand
+from the Actions tab, in four jobs of up to an hour side by side: every spec but the crawler, the
+crawler in two halves, and `dev`. Run it before a release. Every CI run stops itself
+(`--global-timeout`) several minutes before its job's limit, so a run that goes long still fails
+with its report uploaded. Locally both suites always run, on the dev server unless you build first
+and set `KNOQRA_E2E_BUILD=1`.
+
+The build runs React's production build, which logs none of React's development warnings (list
+keys, invalid nesting, an input switching between controlled and uncontrolled, setState during
+another component's render, unknown DOM props) and skips StrictMode's double effects. The nightly
+`dev` job keeps them under the console guard: it runs `completeness-smoke.spec.ts` and the
+crawler's desktop pass on the dev server. So a per-push run can pass with such a warning; the next
+nightly, or a local run on the dev server, catches it.
 
 | Check | What it guards | Command |
 | --- | --- | --- |
@@ -33,7 +49,7 @@ from the Actions tab. Run it before a release. Locally both suites always run.
 | Crawler | Every visible, enabled control on every route, at 1440x900 and 390x844, does something; links point to known routes and new tabs use `rel=noopener`; focus returns after dialogs and menus; unexplained 4xx/5xx and console errors fail (see the limits below) | `pnpm exec playwright test crawl --workers=3`; narrow with `KNOQRA_CRAWL_ROUTES='/contacts,/contacts/$contactId (full)'` (pattern or label), add `KNOQRA_CRAWL_DEBUG=1` to log settle timeouts and noise |
 | Accessibility | axe finds no serious or critical violation on any route or open state, at 1440 in both themes and at 390 in light; one main and one h1 per page; focus traps and focus return | `pnpm exec playwright test e2e/a11y.spec.ts --workers=3` (about 11 minutes) |
 | States and feedback | Pending, success and failure feedback, toasts as live regions, offline saves, haptics, reduced motion | `pnpm exec playwright test e2e/states.spec.ts` |
-| Skeletons | Each route draws its own layout-shaped outline, nothing shifts when content lands (CLS at most 0.01) | `pnpm exec playwright test e2e/skeletons.spec.ts` |
+| Skeletons | Each route draws its own layout-shaped outline, nothing shifts when content lands (CLS at most 0.01, or a known shift's own bound, see below) | `pnpm exec playwright test e2e/skeletons.spec.ts` |
 | Visual baselines | Screens and loading outlines at five widths in both themes | `pnpm --filter @knoqra/web e2e:visual` |
 | Pixel pass | The app against the Desk v2 design, by eye and by measurement | see below |
 
@@ -72,6 +88,21 @@ each run, so run the spec first and the capture script after, or copy the PNGs o
   control; masks are forgotten on every load and listed in the test annotations.
 - **`e2e/completeness/known-defects.ts`** holds temporary exceptions, each naming its request. It
   must be empty before a milestone closes, and it is empty now.
+
+### Skeletons: known shifts
+
+A few pages still move when their data lands, for a reason in the page rather than in its
+outline. Each one is a `knownShift` entry in `e2e/skeletons.spec.ts`. The entry names the defect
+and holds the page's CLS to the shift that defect causes in the spec's seeded workspace, plus room
+for how much that varies between runs, so a larger new shift still fails. Fix the defect, then
+delete the entry and its row here. `docs/roadmap/issues.yml` tracks the Today defect as "Today
+shifts as the week grid loads" and the Inbox one as "Phone Inbox shifts as the thread list loads".
+
+| Page | Width | Defect | Bound (measured) |
+| --- | --- | --- | --- |
+| Today | 1440, 390 | The week grid's outline draws one person row, and the grid draws one row per person this week. The seeded week has two people, so the widgets below the grid move down one row (46px). | 0.02 (0.0137 to 0.0145) at 1440, 0.03 (0.0261) at 390 |
+| Inbox, with and without an open thread | 390 | On a phone the list stacks above the conversation, and the outline draws more rows than the seeded workspace's one thread, so the list and the conversation pane below it move when the rows arrive. The shift is larger when the rows and the pane land in the same frame. | 0.6 (0.27 to 0.46) |
+| Numbers | 1440, 390 | Only where the Desk carries an edition's own Numbers panels: they read routes the core API under test does not serve (`e2e/completeness/cloud-routes.ts`) and settle on error cards of another height. A gap in the test stack, not a page defect. | 0.15 (0.079 to 0.083) at 1440, 0.25 (0.135 to 0.142) at 390 |
 
 ## The pending-routes allowlist
 
@@ -232,23 +263,29 @@ here as a ruling. Sizes were measured at the design's real scale (see the pixel 
 
 #### CSP and the first paint (R4)
 
-`apps/web/index.html` has two inline scripts: the saved-theme script in `<head>` (it also marks
-the desktop shell) and the outline picker after `#root`. The picker adds `kq-is-auth kq-r-<page>`
-and `data-skeleton` on auth pages. The Desk's Content-Security-Policy (`apps/web/public/_headers`)
-allows scripts by hash, not `'unsafe-inline'`. The hash covers the exact bytes between `<script>`
-and `</script>`, so any edit, including a Biome reformat, changes it.
+`apps/web/index.html` has three inline scripts: the saved-theme script in `<head>` (it also marks
+the desktop shell), the stale build reload right after it, and the outline picker after `#root`.
+The reload runs only while the outline is up: when a module script or preload of the site fails to
+load, as it does for a page from the build before a deploy, it reloads the page once for that
+build. The picker adds `kq-is-auth kq-r-<page>` and `data-skeleton` on auth pages. The Desk's
+Content-Security-Policy (`apps/web/public/_headers`) allows scripts by hash, not
+`'unsafe-inline'`. The hash covers the exact bytes between `<script>` and `</script>`, so any edit,
+including a Biome reformat, changes it.
 
 Nobody keeps the hashes by hand. `pnpm --filter @knoqra/web build` runs
 `apps/web/scripts/security-headers.mjs` after `vite build`: it hashes every inline script in
 `dist/index.html` and writes the hashes into `dist/_headers` in place of the placeholder in
 `script-src`. A changed script never ships with a stale hash, as long as the deploy uses that build
-command. `apps/web/scripts/security-headers.test.ts` checks that both scripts are found and hashed.
+command. `apps/web/scripts/security-headers.test.ts` checks that all three scripts are found and
+hashed.
 
 The full policy is the enforced `Content-Security-Policy`: the browser blocks anything it does not
 allow and reports it in the console. An edition can keep a directive it cannot yet prove safe in a
 `Content-Security-Policy-Report-Only` line of its own; the open-source Desk keeps none.
 `apps/web/e2e/security-headers.spec.ts` serves the production build under the finished headers and
-fails on any violation: the auth pages, eight signed-in pages, a call and a text.
+fails on any violation: the auth pages, eight signed-in pages, a call, a text, and a stale page
+that reloads once. It needs that build. Locally it skips without one; CI's E2E jobs build the Desk
+first, so there a missing or unfinished build fails it instead.
 
 The inline `<style>` in the same file is allowed by `style-src 'unsafe-inline'`, which React's
 `style` attributes need too. `apps/web/src/index-html.test.ts` keeps the outline's `--o-*` colour fallbacks equal to

@@ -64,4 +64,11 @@ describe('web worker', () => {
     expect(isApiPath('/api')).toBe(false);
     expect(isApiPath('/apis/x')).toBe(false);
   });
+
+  it('also forwards the OAuth discovery documents an AI agent reads', () => {
+    expect(isApiPath('/.well-known/oauth-protected-resource/api/mcp')).toBe(true);
+    expect(isApiPath('/.well-known/oauth-authorization-server/api/auth')).toBe(true);
+    expect(isApiPath('/.well-known/security.txt')).toBe(false);
+    expect(isApiPath('/.well-known/')).toBe(false);
+  });
 });

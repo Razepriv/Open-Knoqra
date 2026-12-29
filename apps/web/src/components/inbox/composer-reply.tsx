@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { type KeyboardEvent, useEffect, useRef, useState } from 'react';
 import { ApiError } from '../../lib/api';
+import { clearDraft, patchDraft, readDraft, useDraft } from '../../lib/drafts';
 import {
   type Attachment,
   type ConversationDetail,
@@ -31,6 +32,7 @@ import {
   isSendableTemplate,
   quoteText,
 } from '../../lib/inbox-format';
+import { takeRefusedSends, useRefusedSends } from '../../lib/refused-sends';
 import { focusRing, iconPill, menuItem, menuSurface, textPill } from '../../lib/ui-classes';
 import {
   finishRecording,
@@ -41,12 +43,24 @@ import {
 } from '../../lib/voice/recorder';
 import { useComposerBridge } from './composer-bridge';
 import { TemplateRowsSkeleton } from './inbox-skeletons';
+import {
+  TemplateFieldInputs,
+  TemplateFillForm,
+  TemplateServerPreview,
+  useShownPrice,
+  useTemplateValues,
+} from './template-fields';
 import { TemplatePicker } from './template-picker';
 
 const MAX_BODY = 1600;
 
 /** Server refusals that mean the composer's mode is out of date. */
-const STALE_MODE_CODES = new Set(['send_blocked', 'send_paused', 'template_required']);
+const STALE_MODE_CODES = new Set([
+  'send_blocked',
+  'send_paused',
+  'template_required',
+  'not_textable',
+]);
 
 export interface SendFailure {
   message: string;
@@ -98,41 +112,85 @@ const UPLOAD_REFUSAL: Record<string, string> = {
     'That file is larger than WhatsApp allows (images 5 MB, audio and video 16 MB, documents 100 MB).',
 };
 
-type Draft =
-  | { state: 'uploading'; name: string; kind: string }
-  | { state: 'ready'; attachment: Attachment };
-
 /**
  * Free text inside the window (or any time on SMS), with approved templates one click away. On
  * WhatsApp it also sends files (picker or drop), voice notes and replies. A send shows in the thread
- * at once and the composer clears straight away; delivery is followed in the thread.
+ * at once and the composer clears straight away; delivery is followed in the thread. What is
+ * written and not sent is the conversation's draft (lib/drafts.ts), so it is here again after the
+ * note tab or another conversation.
  */
 export function FreeReply({ conversation, onFailure }: ReplyProps) {
   const send = useSendMessage(conversation.id, conversation.channel);
   const { approved } = useApproved(conversation.channel);
   const bridge = useComposerBridge();
-  const [body, setBody] = useState('');
-  const [draft, setDraft] = useState<Draft | null>(null);
+  const { body, attachment: ready } = useDraft(conversation.id, 'reply');
+  /** The name of the file being uploaded, if one is. */
+  const [uploading, setUploading] = useState<string | null>(null);
   const [recording, setRecording] = useState<VoiceRecording | null>(null);
+  /** The recording that holds the microphone, for a composer that goes away meanwhile. */
+  const micHeld = useRef<VoiceRecording | null>(null);
+  const micAsked = useRef(false);
+  const gone = useRef(false);
+  /** A picked template with blanks, waiting for its values. */
+  const [filling, setFilling] = useState<MessageTemplate | null>(null);
   const picker = useRef<HTMLInputElement>(null);
   const channel = CHANNEL_LABEL[conversation.channel];
   const whatsapp = conversation.channel === 'whatsapp';
-  const ready = draft?.state === 'ready' ? draft.attachment : null;
   const empty = body.trim() === '' && !ready;
 
-  function deliver(input: { body?: string; templateId?: string; attachment?: Attachment }) {
+  // Leaving the thread (or opening the note tab) throws the recording away: the microphone must
+  // never stay on with nothing on screen to say so.
+  useEffect(() => {
+    gone.current = false;
+    return () => {
+      gone.current = true;
+      micHeld.current?.cancel();
+      micHeld.current = null;
+    };
+  }, []);
+
+  function deliver(
+    input: {
+      body?: string;
+      templateId?: string;
+      templateFields?: Record<string, string>;
+      expectedPriceMicros?: number;
+      attachment?: Attachment;
+    },
+    { onSent, keepText = false }: { onSent?: () => void; keepText?: boolean } = {},
+  ) {
     onFailure(null);
     const replyTo = input.templateId ? undefined : (bridge.replyTo ?? undefined);
     send.mutate(
       { clientMessageId: crypto.randomUUID(), ...input, ...(replyTo ? { replyTo } : {}) },
-      { onError: (error) => onFailure(sendFailure(error)) },
+      {
+        onError: (error) => onFailure(sendFailure(error)),
+        ...(onSent ? { onSuccess: onSent } : {}),
+      },
     );
     if (!input.templateId) {
-      setBody('');
-      setDraft(null);
       bridge.setReplyTo(null);
+      if (!keepText) clearDraft(conversation.id, 'reply');
     }
   }
+
+  // A message that was not sent comes back here, before anything typed meanwhile, with its file and
+  // the message it answered unless new ones were picked.
+  const refused = useRefusedSends(conversation.id);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: run once per refusal; it reads the composer as it is then.
+  useEffect(() => {
+    const back = takeRefusedSends(conversation.id);
+    if (back.length === 0) return;
+    const texts = back.flatMap(({ input }) => (input.body ? [input.body] : []));
+    const now = readDraft(conversation.id, 'reply');
+    patchDraft(conversation.id, 'reply', {
+      body: [...texts, ...(now.body.trim() ? [now.body] : [])].join('\n'),
+      attachment: now.attachment ?? back.find(({ input }) => input.attachment)?.input.attachment,
+    });
+    const replyTo = back.find(({ input }) => input.replyTo)?.input.replyTo;
+    if (replyTo && !bridge.replyTo) bridge.setReplyTo(replyTo);
+    onFailure(sendFailure(back[back.length - 1]?.error));
+  }, [refused]);
 
   async function attach(file: File) {
     onFailure(null);
@@ -144,16 +202,18 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
       });
       return;
     }
-    setDraft({ state: 'uploading', name: file.name, kind: kind.value });
+    setUploading(file.name);
+    patchDraft(conversation.id, 'reply', { attachment: undefined });
     try {
       const attachment = await uploadAttachment(conversation.id, { file, name: file.name });
-      setDraft({ state: 'ready', attachment });
+      patchDraft(conversation.id, 'reply', { attachment });
     } catch (error) {
-      setDraft(null);
       onFailure({
         message: error instanceof ApiError ? error.message : 'Could not upload this file.',
         stale: false,
       });
+    } finally {
+      setUploading(null);
     }
   }
 
@@ -168,9 +228,18 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
   }, [dropped]);
 
   async function record() {
+    if (micAsked.current || micHeld.current) return;
+    micAsked.current = true;
     onFailure(null);
     try {
-      setRecording(await startVoiceRecording());
+      const started = await startVoiceRecording();
+      // The browser may ask first: the person can be gone by the time it says yes.
+      if (gone.current) {
+        started.cancel();
+        return;
+      }
+      micHeld.current = started;
+      setRecording(started);
     } catch (error) {
       onFailure({
         message:
@@ -181,12 +250,16 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
               : 'Could not start recording.',
         stale: false,
       });
+    } finally {
+      micAsked.current = false;
     }
   }
 
   async function finishVoice(keep: boolean) {
-    const current = recording;
+    const current = micHeld.current;
     if (!current) return;
+    // From here the recording ends by itself: leaving the thread no longer throws it away.
+    micHeld.current = null;
     if (!keep) {
       current.cancel();
       setRecording(null);
@@ -196,7 +269,7 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
     const durationMs = current.elapsedMs();
     const blob = await current.stop();
     setRecording(null);
-    setDraft({ state: 'uploading', name: 'Voice message', kind: 'voice' });
+    setUploading('Voice message');
     try {
       const file = await finishRecording(blob, current.format);
       const attachment = await uploadAttachment(conversation.id, {
@@ -206,16 +279,49 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
         durationMs,
         waveform: waveformBars(levels),
       });
-      setDraft(null);
-      // A voice note goes as soon as it is recorded, as in WhatsApp.
-      deliver({ attachment });
+      // A voice note goes as soon as it is recorded, as in WhatsApp, beside anything typed since.
+      deliver({ attachment }, { keepText: true });
     } catch (error) {
-      setDraft(null);
       onFailure({
         message: error instanceof Error ? error.message : 'Could not send the voice message.',
         stale: false,
       });
+    } finally {
+      setUploading(null);
     }
+  }
+
+  function pickTemplate(templateId: string) {
+    const template = approved.find((t) => t.id === templateId);
+    if (template && template.sendFields.length > 0) {
+      onFailure(null);
+      setFilling(template);
+    } else {
+      deliver({ templateId });
+    }
+  }
+
+  if (filling) {
+    return (
+      <TemplateFillForm
+        key={filling.id}
+        template={filling}
+        conversationId={conversation.id}
+        contact={conversation.contact}
+        pending={send.isPending}
+        onCancel={() => setFilling(null)}
+        onSend={(templateFields, expectedPriceMicros) =>
+          deliver(
+            {
+              templateId: filling.id,
+              templateFields,
+              ...(expectedPriceMicros !== undefined ? { expectedPriceMicros } : {}),
+            },
+            { onSent: () => setFilling(null) },
+          )
+        }
+      />
+    );
   }
 
   return (
@@ -223,7 +329,7 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (empty || draft?.state === 'uploading') return;
+        if (empty || uploading !== null) return;
         deliver({ ...(body.trim() ? { body } : {}), ...(ready ? { attachment: ready } : {}) });
       }}
       className="flex flex-col gap-2 rounded-[22px] border border-[color:var(--pillBorder)] bg-[color:var(--pill)] py-[10px] pr-3 pl-[14px] [box-shadow:var(--pillShadow)] focus-within:outline-2 focus-within:outline-[color:var(--line)] focus-within:outline-offset-2"
@@ -253,20 +359,20 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
           </button>
         </div>
       ) : null}
-      {draft ? (
+      {uploading !== null || ready ? (
         <div className="flex items-center gap-2 rounded-[14px] bg-[color:var(--cell)] px-3 py-2 text-[12.5px]">
           <FileText size={14} strokeWidth={1.75} aria-hidden="true" />
           <span className="min-w-0 flex-1 truncate">
-            {draft.state === 'uploading'
-              ? `Uploading ${draft.name}…`
-              : `${ATTACHMENT_WORDS[draft.attachment.kind] ?? 'File'}: ${draft.attachment.fileName ?? ''}${
-                  draft.attachment.sizeBytes ? ` · ${formatBytes(draft.attachment.sizeBytes)}` : ''
+            {uploading !== null || !ready
+              ? `Uploading ${uploading}…`
+              : `${ATTACHMENT_WORDS[ready.kind] ?? 'File'}: ${ready.fileName ?? ''}${
+                  ready.sizeBytes ? ` · ${formatBytes(ready.sizeBytes)}` : ''
                 }`}
           </span>
-          {draft.state === 'ready' ? (
+          {uploading === null ? (
             <button
               type="button"
-              onClick={() => setDraft(null)}
+              onClick={() => patchDraft(conversation.id, 'reply', { attachment: undefined })}
               aria-label="Remove file"
               className={`${iconPill} size-6`}
             >
@@ -288,7 +394,7 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
           maxLength={MAX_BODY}
           placeholder={ready ? 'Add a caption' : `Reply on ${channel}`}
           value={body}
-          onChange={(event) => setBody(event.target.value)}
+          onChange={(event) => patchDraft(conversation.id, 'reply', { body: event.target.value })}
           onKeyDown={submitOnModEnter}
           onPaste={(event) => {
             const file = event.clipboardData.files[0];
@@ -318,7 +424,7 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
             <button
               type="button"
               onClick={() => picker.current?.click()}
-              disabled={draft !== null}
+              disabled={uploading !== null || ready !== undefined}
               aria-label="Attach a file"
               className={`${iconPill} size-9 disabled:opacity-50`}
             >
@@ -336,13 +442,9 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
         </span>
         <span className="flex-1" />
         {approved.length > 0 && !recording ? (
-          <TemplateMenu
-            templates={approved}
-            disabled={false}
-            onPick={(templateId) => deliver({ templateId })}
-          />
+          <TemplateMenu templates={approved} disabled={false} onPick={pickTemplate} />
         ) : null}
-        {whatsapp && empty && !draft && !recording ? (
+        {whatsapp && empty && uploading === null && !recording ? (
           <Button
             type="button"
             variant="primary"
@@ -358,7 +460,7 @@ export function FreeReply({ conversation, onFailure }: ReplyProps) {
             type="submit"
             variant="primary"
             className="h-9 px-4"
-            disabled={empty || draft?.state === 'uploading'}
+            disabled={empty || uploading !== null}
           >
             <Send size={14} strokeWidth={2} aria-hidden="true" />
             Send
@@ -473,7 +575,17 @@ export function TemplateReply({ conversation, onFailure, onManageTemplates }: Te
   const { templates, approved } = useApproved(conversation.channel);
   const [picked, setPicked] = useState<string | null>(null);
   const manageButton = useRef<HTMLButtonElement>(null);
-  const selected = approved.find((template) => template.id === picked)?.id ?? null;
+  const selectedTemplate = approved.find((template) => template.id === picked) ?? null;
+  const selected = selectedTemplate?.id ?? null;
+  const fill = useTemplateValues(selectedTemplate);
+  const { price: shownPrice, refreshing } = useShownPrice(
+    conversation.id,
+    selectedTemplate,
+    fill.values,
+  );
+  // continue_chat is only for people who asked to carry on over WhatsApp (Meta's utility rule).
+  const needsAsked = selectedTemplate?.whatsappTemplateName === 'continue_chat';
+  const [asked, setAsked] = useState(false);
 
   if (templates.isPending) {
     return (
@@ -514,11 +626,18 @@ export function TemplateReply({ conversation, onFailure, onManageTemplates }: Te
       noValidate
       onSubmit={(event) => {
         event.preventDefault();
-        if (!selected || send.isPending) return;
+        if (!selected || send.isPending || refreshing || (needsAsked && !asked)) return;
+        const templateFields = fill.check();
+        if (templateFields === null) return;
         onFailure(null);
         send.mutate(
-          { clientMessageId: crypto.randomUUID(), templateId: selected },
-          { onError: (error) => onFailure(sendFailure(error)) },
+          {
+            clientMessageId: crypto.randomUUID(),
+            templateId: selected,
+            ...(templateFields ? { templateFields } : {}),
+            ...(shownPrice !== undefined ? { expectedPriceMicros: shownPrice } : {}),
+          },
+          { onError: (error) => onFailure(sendFailure(error)), onSuccess: () => fill.reset() },
         );
       }}
       className="flex flex-col gap-3"
@@ -527,14 +646,50 @@ export function TemplateReply({ conversation, onFailure, onManageTemplates }: Te
         templates={approved}
         contact={conversation.contact}
         value={selected}
-        onChange={setPicked}
+        values={fill.values}
+        onChange={(id) => {
+          if (id !== picked) {
+            fill.reset();
+            setAsked(false);
+          }
+          setPicked(id);
+        }}
       />
+      {selectedTemplate ? (
+        <TemplateFieldInputs
+          key={selectedTemplate.id}
+          template={selectedTemplate}
+          values={fill.values}
+          errors={fill.errors}
+          onChange={fill.change}
+        />
+      ) : null}
+      {selectedTemplate ? (
+        <TemplateServerPreview
+          key={`preview-${selectedTemplate.id}`}
+          conversationId={conversation.id}
+          template={selectedTemplate}
+          values={fill.values}
+        />
+      ) : null}
+      {needsAsked ? (
+        <label className="flex cursor-pointer items-start gap-3 text-[13px] leading-snug">
+          <input
+            type="checkbox"
+            checked={asked}
+            onChange={(event) => setAsked(event.target.checked)}
+            className="mt-[2px] size-[16px] accent-[color:var(--accent)]"
+          />
+          This person asked to carry on over WhatsApp. Sent to anyone else, Meta can count it
+          against your business.
+        </label>
+      ) : null}
       <div className="flex justify-end">
         <Button
           type="submit"
           variant="primary"
-          disabled={!selected || send.isPending}
-          aria-busy={send.isPending}
+          disabled={!selected || send.isPending || refreshing || (needsAsked && !asked)}
+          aria-busy={send.isPending || refreshing}
         >
           <Send size={14} strokeWidth={2} aria-hidden="true" />
           Send template

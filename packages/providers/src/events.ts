@@ -14,7 +14,15 @@ export type NormalizedCallEvent = {
   to: string;
   occurredAt: string;
   billableSeconds: number | null;
-  voicemail: { durationSeconds: number; transcript: string | null } | null;
+  /**
+   * The message the caller left, or null. `recordingKey`: where its audio was copied (the media
+   * bucket), when the edition that recorded it kept a copy.
+   */
+  voicemail: {
+    durationSeconds: number;
+    transcript: string | null;
+    recordingKey?: string | null;
+  } | null;
   orgHint: string | null;
 };
 

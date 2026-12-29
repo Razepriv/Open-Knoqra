@@ -68,6 +68,14 @@ export function weekRangeLabel(start: DayKey): string {
   return `${first.date} – ${last.date} ${last.month}`;
 }
 
+/** The same week for a phone: "9 – 15 Nov" or "26 Oct – 1 Nov", never with years. */
+export function shortWeekRangeLabel(start: DayKey): string {
+  const end = addDays(start, 6);
+  const first = calendar(start);
+  const from = first.month === calendar(end).month ? `${first.date}` : shortDate(start);
+  return `${from} – ${shortDate(end)}`;
+}
+
 /** The column header of a day: "Mon" and 9. */
 export function dayHeader(day: DayKey): { weekday: string; date: number } {
   const { weekday, date } = calendar(day);

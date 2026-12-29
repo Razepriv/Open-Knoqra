@@ -1,6 +1,8 @@
 import { Panel } from '@knoqra/ui';
+import { useSenders } from '../../lib/inbox';
 import { type CapabilityTile, capabilityTiles, type PhoneNumber } from '../../lib/numbers';
 import type { Setup } from '../../lib/setup';
+import { smsReceiveOnly } from '../../lib/sms-status';
 import { sectionHeading } from '../usage/usage-layout';
 import { TILE_HEIGHT } from './numbers-skeletons';
 
@@ -26,6 +28,8 @@ export function CapabilityTiles({
   setup: Setup;
   numbers: readonly PhoneNumber[];
 }) {
+  const senders = useSenders();
+  const receiveOnly = smsReceiveOnly(senders.data?.items);
   return (
     <section aria-labelledby="capabilities-heading">
       <Panel className="flex flex-col gap-4 p-5 sm:p-6">
@@ -33,7 +37,7 @@ export function CapabilityTiles({
           Capabilities
         </h2>
         <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-          {capabilityTiles(setup.checks, numbers).map((tile) => (
+          {capabilityTiles(setup.checks, numbers, receiveOnly).map((tile) => (
             <Tile key={tile.id} tile={tile} />
           ))}
         </ul>

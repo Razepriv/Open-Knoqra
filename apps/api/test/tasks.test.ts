@@ -78,7 +78,9 @@ const create = async (cookie: string, body: Record<string, unknown>) =>
 const timeline = async (cookie: string, id: string) =>
   data<TimelinePage>(await get(`/api/v1/contacts/${id}/timeline`, cookie));
 const audits = (orgId: string) =>
-  withAppDb((db) => withTenant(db, orgId, (tx) => tx.select().from(auditEvent)));
+  withAppDb((db) =>
+    withTenant(db, orgId, (tx) => tx.select().from(auditEvent).orderBy(auditEvent.createdAt)),
+  );
 const b64url = (s: string) => btoa(s).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 
 beforeAll(async () => {

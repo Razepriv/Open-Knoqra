@@ -93,7 +93,13 @@ export function parseFeed(xml: string, limit = 3): BlogFeed {
   return { home: httpUrl(tag(channel, 'link')), posts: items.slice(0, limit) };
 }
 
+/** The whole feed as last read, per isolate: each caller takes its own number of posts from it. */
 let cache: { url: string; at: number; feed: BlogFeed } | null = null;
+
+const first = (feed: BlogFeed, limit: number): BlogFeed => ({
+  home: feed.home,
+  posts: feed.posts.slice(0, limit),
+});
 
 /** Forgets the cached feed (tests). */
 export function resetFeedCache(): void {
@@ -101,8 +107,9 @@ export function resetFeedCache(): void {
 }
 
 /**
- * The newest posts of the feed at `url`, remembered per isolate for an hour. Never throws: any
- * failure is logged and gives an empty feed.
+ * The newest `limit` posts (default 3) of the feed at `url`, newest first. The whole feed is
+ * remembered per isolate for an hour, so callers asking for different numbers share one read.
+ * Never throws: any failure is logged and gives an empty feed.
  */
 export async function latestPosts(
   url: string | undefined,
@@ -111,7 +118,10 @@ export async function latestPosts(
   const feedUrl = httpUrl(url?.trim() || null);
   if (!feedUrl) return EMPTY;
   const now = options.now ?? Date.now();
-  if (cache && cache.url === feedUrl && now - cache.at < CACHE_TTL_MS) return cache.feed;
+  const limit = options.limit ?? 3;
+  if (cache && cache.url === feedUrl && now - cache.at < CACHE_TTL_MS) {
+    return first(cache.feed, limit);
+  }
   const doFetch = options.fetch ?? fetch;
   try {
     const response = await doFetch(feedUrl, {
@@ -124,9 +134,9 @@ export async function latestPosts(
       return EMPTY;
     }
     const xml = (await response.text()).slice(0, MAX_FEED_BYTES);
-    const feed = parseFeed(xml, options.limit ?? 3);
+    const feed = parseFeed(xml, Number.POSITIVE_INFINITY);
     cache = { url: feedUrl, at: now, feed };
-    return feed;
+    return first(feed, limit);
   } catch (error) {
     logger.warn('email.blog_feed_failed', {
       error: error instanceof Error ? error.name : 'unknown',

@@ -3,9 +3,10 @@ import { describe, expect, it } from 'vitest';
 import {
   BLOCKED_AUTH_PATHS,
   BLOCKED_ORGANIZATION_PATHS,
+  fullOrganizationFor,
   ORGANIZATION_OPTIONS,
 } from '../src/auth/auth';
-import { api, BASE, get, signUp, uniqueEmail } from './helpers';
+import { api, BASE, get, signUp, signUpTeammate, uniqueEmail } from './helpers';
 
 describe('organization endpoint lockdown', () => {
   it('lists the required blocked paths and keeps the Desk paths reachable', () => {
@@ -113,5 +114,49 @@ describe('organization endpoint lockdown', () => {
     const list = await get('/api/auth/organization/list', cookie);
     expect(list.status).toBe(200);
     expect(((await list.json()) as unknown[]).length).toBe(1);
+  });
+
+  it('shows the team list only to owners and admins, as the team route does', async () => {
+    const ownerCookie = await signUp(uniqueEmail('full-org-owner'));
+    const me = (await (await get('/api/v1/me', ownerCookie)).json()) as {
+      data: { organization: { id: string }; user: { id: string } };
+    };
+    const mate = await signUpTeammate(me.data.organization.id);
+
+    type Full = { id: string; members: { userId: string; user?: { email?: string } }[] };
+    const asOwner = await get('/api/auth/organization/get-full-organization', ownerCookie);
+    expect(asOwner.status).toBe(200);
+    const ownerView = (await asOwner.json()) as Full;
+    expect(ownerView.members.map((m) => m.userId).sort()).toEqual(
+      [me.data.user.id, mate.userId].sort(),
+    );
+
+    const asMember = await get('/api/auth/organization/get-full-organization', mate.cookie);
+    expect(asMember.status).toBe(200);
+    const memberView = (await asMember.json()) as Full & { invitations: unknown[] };
+    expect(memberView.id).toBe(me.data.organization.id);
+    expect(memberView.members.map((m) => m.userId)).toEqual([mate.userId]);
+    expect(memberView.invitations).toEqual([]);
+  });
+
+  it('trims the full workspace for members only', () => {
+    const org = {
+      id: 'o1',
+      members: [
+        { userId: 'u1', role: 'owner' },
+        { userId: 'u2', role: 'member' },
+        { userId: 'u3', role: 'admin,member' },
+      ],
+      invitations: [{ id: 'i1' }],
+    };
+    expect(fullOrganizationFor(org, 'u1')).toBeNull();
+    expect(fullOrganizationFor(org, 'u3')).toBeNull();
+    expect(fullOrganizationFor(org, 'u2')).toEqual({
+      id: 'o1',
+      members: [{ userId: 'u2', role: 'member' }],
+      invitations: [],
+    });
+    expect(fullOrganizationFor(org, 'nobody')).toMatchObject({ members: [], invitations: [] });
+    expect(fullOrganizationFor(null, 'u1')).toBeNull();
   });
 });

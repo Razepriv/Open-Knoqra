@@ -91,6 +91,9 @@ describe('buildApiConfig', () => {
     assert.equal('AI_BASE_URL' in mock.vars, false);
     const chatgpt = buildApiConfig(apiBase, fullSettings({ AI_PROVIDER: 'chatgpt' }), 'hd');
     assert.equal(chatgpt.vars.AI_PROVIDER, 'chatgpt');
+    assert.equal('TWO_FACTOR_STEP_UP' in chatgpt.vars, false);
+    const stepUp = buildApiConfig(apiBase, fullSettings({ TWO_FACTOR_STEP_UP: 'on' }), 'hd');
+    assert.equal(stepUp.vars.TWO_FACTOR_STEP_UP, 'on');
     assert.equal('AI_MODEL' in chatgpt.vars, false);
     const bare = buildApiConfig(apiBase, fullSettings({ AI_MODEL: '', AI_BASE_URL: '' }), 'hd');
     assert.equal('AI_MODEL' in bare.vars, false);

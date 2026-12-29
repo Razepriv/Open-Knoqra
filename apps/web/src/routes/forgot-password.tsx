@@ -8,13 +8,13 @@ import { FormAlert } from '../components/form-alert';
 import { AuthSkeleton } from '../components/skeletons/auth-skeleton';
 import { authClient } from '../lib/auth';
 import { copy, looksLikeEmail } from '../lib/auth-errors';
+import { authLink } from '../lib/ui-classes';
 
 export const Route = createFileRoute('/forgot-password')({
+  staticData: { title: 'Reset your password' },
   pendingComponent: () => <AuthSkeleton route="forgot-password" />,
   component: ForgotPassword,
 });
-
-const linkClass = 'font-medium text-[color:var(--text)] underline underline-offset-4';
 
 function ForgotPassword() {
   const [emailError, setEmailError] = useState<string | undefined>();
@@ -58,7 +58,7 @@ function ForgotPassword() {
       footer={
         <>
           Remembered it?{' '}
-          <Link to="/sign-in" className={linkClass}>
+          <Link to="/sign-in" className={authLink}>
             Back to sign in
           </Link>
         </>

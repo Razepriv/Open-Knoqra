@@ -1,8 +1,9 @@
 // Finishes dist/_headers after `vite build` (the package's build script runs it):
 //
 // 1. INLINE_SCRIPT_HASHES in script-src becomes the 'sha256-...' source of each inline script in
-//    the built HTML (index.html's saved-theme script and first-paint outline picker), so the policy
-//    needs no 'unsafe-inline' for scripts. A changed script never ships with a stale hash.
+//    the built HTML (index.html's saved-theme script, stale build reload and first-paint outline
+//    picker), so the policy needs no 'unsafe-inline' for scripts. A changed or added script never
+//    ships with a stale or missing hash.
 // 2. An edition's own sources are added to the full policy (the line that has default-src). KNOQRA
 //    Cloud keeps them in apps/web/pro/security-headers.mjs, which the open-source tree does not
 //    have; there, nothing is added.

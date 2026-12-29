@@ -1,10 +1,17 @@
 import { Avatar, Button, Reveal } from '@knoqra/ui';
-import type { UseQueryResult } from '@tanstack/react-query';
+import { type UseQueryResult, useQueryClient } from '@tanstack/react-query';
 import { useNavigate } from '@tanstack/react-router';
 import { Phone, Voicemail as VoicemailIcon } from 'lucide-react';
-import { callErrorMessage, formatDuration, useMarkListened, type Voicemail } from '../../lib/calls';
-import { formatPhone, gradientFor } from '../../lib/contacts';
+import {
+  callErrorMessage,
+  formatDuration,
+  useMarkListened,
+  type Voicemail,
+  voicemailsKey,
+} from '../../lib/calls';
+import { callerLabel, gradientFor } from '../../lib/contacts';
 import { relativeTime } from '../../lib/format';
+import { usePhoneLine } from '../../lib/setup';
 import { useNow } from '../../lib/use-now';
 import { VoicemailSkeleton } from './call-skeletons';
 
@@ -27,7 +34,10 @@ export interface VoicemailListProps {
   query: UseQueryResult<Voicemail[]>;
 }
 
-/** Voicemails, newest first, with the transcript, Call back, and Mark listened while unread. */
+/**
+ * Voicemails, newest first, with the message's player when its audio was kept (playing it marks it
+ * listened), the transcript, Call back, and Mark listened while unread.
+ */
 export function VoicemailList({ query }: VoicemailListProps) {
   const now = useNow(NOW_TICK_MS);
   const items = query.data ?? [];
@@ -59,9 +69,12 @@ export function VoicemailList({ query }: VoicemailListProps) {
 
 function VoicemailRow({ voicemail, now }: { voicemail: Voicemail; now: Date }) {
   const markListened = useMarkListened();
+  const queryClient = useQueryClient();
   const callBack = useCallBack();
   const unread = voicemail.listenedAt === null;
-  const name = voicemail.contact?.displayName ?? formatPhone(voicemail.fromE164);
+  // Only a workspace with a provider account of its own is told to connect one.
+  const { line } = usePhoneLine();
+  const name = voicemail.contact?.displayName ?? callerLabel(voicemail.fromE164);
   return (
     <li className={`flex flex-col gap-3 p-4 ${rowSurface}`}>
       <div className="flex items-center gap-[10px]">
@@ -82,14 +95,31 @@ function VoicemailRow({ voicemail, now }: { voicemail: Voicemail; now: Date }) {
             <span className="truncate">{`${name} · ${formatDuration(voicemail.durationSeconds)}`}</span>
           </span>
           <span className={`truncate uppercase ${monoLine}`}>
-            {`${formatPhone(voicemail.fromE164)} · ${relativeTime(voicemail.createdAt, now)}`}
+            {`${callerLabel(voicemail.fromE164)} · ${relativeTime(voicemail.createdAt, now)}`}
           </span>
         </div>
       </div>
-      <p className="flex items-center gap-2 text-[12.5px] text-[color:var(--muted)] leading-snug">
-        <VoicemailIcon size={14} strokeWidth={1.75} aria-hidden="true" />
-        Audio playback arrives once your phone provider is connected.
-      </p>
+      {voicemail.audioUrl ? (
+        // The link is short-lived: a failed load reads the list again for a fresh one. The
+        // transcript below stands in for captions when there is one.
+        // biome-ignore lint/a11y/useMediaCaption: a voicemail has no captions to offer.
+        <audio
+          controls
+          preload="none"
+          src={voicemail.audioUrl}
+          aria-label={`Voicemail from ${name}`}
+          className="w-full"
+          onPlay={() => {
+            if (unread && !markListened.isPending) markListened.mutate(voicemail.id);
+          }}
+          onError={() => void queryClient.invalidateQueries({ queryKey: voicemailsKey })}
+        />
+      ) : line === 'own_provider' ? (
+        <p className="flex items-center gap-2 text-[12.5px] text-[color:var(--muted)] leading-snug">
+          <VoicemailIcon size={14} strokeWidth={1.75} aria-hidden="true" />
+          Audio playback arrives once your phone provider is connected.
+        </p>
+      ) : null}
       <div className="flex flex-col gap-[6px] rounded-[14px] bg-[color:var(--cell)] p-3">
         <span className="font-[family-name:var(--font-mono)] font-medium text-[10.5px] text-[color:var(--muted)] uppercase leading-none tracking-[.04em]">
           Transcript may be inaccurate
@@ -104,13 +134,18 @@ function VoicemailRow({ voicemail, now }: { voicemail: Voicemail; now: Date }) {
         </p>
       ) : null}
       <div className="flex flex-wrap gap-2">
-        <Button
-          variant="primary"
-          onClick={() => callBack({ contactId: voicemail.contact?.id, number: voicemail.fromE164 })}
-        >
-          <Phone size={15} strokeWidth={1.75} aria-hidden="true" />
-          Call back
-        </Button>
+        {/* A caller who showed no number can't be called back. */}
+        {voicemail.contact || voicemail.fromE164.trim() !== '' ? (
+          <Button
+            variant="primary"
+            onClick={() =>
+              callBack({ contactId: voicemail.contact?.id, number: voicemail.fromE164 })
+            }
+          >
+            <Phone size={15} strokeWidth={1.75} aria-hidden="true" />
+            Call back
+          </Button>
+        ) : null}
         {unread ? (
           <Button
             variant="ghost"

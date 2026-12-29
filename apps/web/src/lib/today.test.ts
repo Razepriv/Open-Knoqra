@@ -1,6 +1,6 @@
 import type { TodayWidget } from '@knoqra/core';
 import { describe, expect, it } from 'vitest';
-import { moveWidget, restoreWidget, swapWidgets, visibleWidgets } from './today';
+import { moveWidget, restoreWidget, swapWidgets, todayLayout, visibleWidgets } from './today';
 
 const ORDER: readonly TodayWidget[] = ['streak', 'next', 'focus', 'otto'];
 
@@ -61,6 +61,27 @@ describe('visibleWidgets and restoreWidget', () => {
     expect(restored).toEqual({
       widgetOrder: ['streak', 'focus', 'next', 'otto'],
       hiddenWidgets: ['otto'],
+    });
+  });
+});
+
+describe('todayLayout', () => {
+  it('splits the saved order into the widgets on screen and the hidden ones', () => {
+    const layout = todayLayout({
+      dailyGoal: 6,
+      widgetOrder: ['otto', 'next', 'streak', 'focus'],
+      hiddenWidgets: ['next'],
+    });
+    expect(layout.visible).toEqual(['otto', 'streak', 'focus']);
+    expect(layout.stillHidden).toEqual(['next']);
+    expect(layout.fullOrder).toEqual(['otto', 'streak', 'focus', 'next']);
+  });
+
+  it('falls back to the default order before any layout is saved', () => {
+    expect(todayLayout(undefined)).toMatchObject({
+      visible: ['streak', 'next', 'focus', 'otto'],
+      hidden: [],
+      stillHidden: [],
     });
   });
 });

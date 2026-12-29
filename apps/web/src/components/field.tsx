@@ -24,7 +24,7 @@ export function Field({ id, label, hint, error, className, ...input }: FieldProp
         id={id}
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy}
-        className={`h-12 w-full rounded-2xl border bg-[color:var(--cell)] px-4 text-[15px] text-[color:var(--text)] outline-none [box-shadow:var(--cellShadow)] placeholder:text-[color:var(--muted)] focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2 ${
+        className={`h-12 w-full rounded-2xl border bg-[color:var(--cell)] px-4 text-base text-[color:var(--text)] outline-none sm:text-[15px] [box-shadow:var(--cellShadow)] placeholder:text-[color:var(--muted)] focus-visible:outline-2 focus-visible:outline-[color:var(--line)] focus-visible:outline-offset-2 ${
           error ? 'border-[color:var(--danger-text)]' : 'border-[color:var(--panelBorder)]'
         } ${className ?? ''}`}
         {...input}

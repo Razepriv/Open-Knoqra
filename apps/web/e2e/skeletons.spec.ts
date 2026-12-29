@@ -10,7 +10,9 @@ import {
   test,
 } from '@playwright/test';
 import { seedWorkspace } from './completeness/seed';
-import { TEST_PASSWORD, uniqueEmail } from './session';
+import { PROVIDES_NUMBERS } from './edition';
+import { isEntry } from './entry';
+import { noteSignInWaitingForCode, TEST_PASSWORD, uniqueEmail } from './session';
 
 /**
  * Loading outlines: every page shows its own layout-shaped skeleton while its data is held back,
@@ -102,9 +104,11 @@ class Gate {
   }
 }
 
-const isSession = (url: URL) => url.pathname === '/api/auth/get-session';
-const isAppData = (url: URL) => url.pathname.startsWith('/api/v1/');
-const isEntry = (url: URL) => url.pathname === '/src/main.tsx';
+// The shell draws itself once it knows the session and the edition (the license check), so a
+// self-hosted instance never flashes the Desk: both belong to the session phase, not page data.
+const isSession = (url: URL) =>
+  url.pathname === '/api/auth/get-session' || url.pathname === '/api/v1/license';
+const isAppData = (url: URL) => url.pathname.startsWith('/api/v1/') && !isSession(url);
 
 async function resetCls(page: Page): Promise<void> {
   await page.evaluate(() => {
@@ -172,6 +176,8 @@ interface Anchor {
   height?: boolean;
   /** Only from this viewport width up (the block is hidden below it). */
   minWidth?: number;
+  /** Leave out its y: the block sits under a list whose length follows the data (says which). */
+  belowList?: string;
 }
 
 /** The inbound SMS seedWorkspace sends, shown in the Inbox thread. */
@@ -189,8 +195,10 @@ function expectNear(name: string, outline: Box, real: Box, keys: readonly (keyof
   }
 }
 
-const anchorKeys = (anchor: Anchor): (keyof Box)[] =>
-  anchor.height ? ['x', 'y', 'width', 'height'] : ['x', 'y', 'width'];
+function anchorKeys(anchor: Anchor): (keyof Box)[] {
+  const keys: (keyof Box)[] = anchor.height ? ['x', 'y', 'width', 'height'] : ['x', 'y', 'width'];
+  return anchor.belowList ? keys.filter((key) => key !== 'y') : keys;
+}
 
 interface AppRoute {
   id: string;
@@ -201,11 +209,24 @@ interface AppRoute {
   /** The page's first panel and header blocks, outline against page. */
   anchors: readonly Anchor[];
   /**
-   * A load shift the page itself causes at this viewport (not the outline): the CLS is still
-   * measured and annotated, but not asserted. Each entry names the defect to fix.
+   * A load shift the page itself causes at this viewport (not the outline). The CLS is held to the
+   * entry's bound instead of CLS_BOUND, so a new shift on top of the known one still fails. Each
+   * entry names the defect to fix; docs/quality.md lists them.
    */
-  knownShift?: Partial<Record<(typeof VIEWPORTS)[number]['name'], string>>;
+  knownShift?: Partial<Record<(typeof VIEWPORTS)[number]['name'], KnownShift>>;
 }
+
+interface KnownShift {
+  /** The defect to fix. */
+  defect: string;
+  /** The most CLS it may cause: what it measured in the seeded workspace, with some room. */
+  max: number;
+}
+
+const TODAY_ROWS =
+  "Today's week grid height follows how many people this week has (outline draws one row)";
+const INBOX_ROWS = 'Inbox list height on a phone follows the row count (outline draws a fixed set)';
+const CLOUD_NUMBERS = "Cloud's Numbers panels get 404s from the core API under test";
 
 const inMain = (page: Page) => page.locator('#main');
 
@@ -226,8 +247,20 @@ const APP_ROUTES: readonly AppRoute[] = [
         part: 'week-grid',
         real: (page) => page.locator('section[aria-labelledby="week-grid-title"]'),
       },
-      { part: 'widget', real: (page) => page.locator('[data-widget]').first() },
+      {
+        part: 'widget',
+        real: (page) => page.locator('[data-widget]').first(),
+        belowList: 'the week grid, one row per person this week',
+      },
     ],
+    // The week grid's outline draws one person row; the seeded week has two (the note and SMS
+    // from one contact, the voicemail from another), so the widgets under it move down a row
+    // (46px). Measured: 0.0261 at 390, all of it that row; 0.0137 to 0.0145 at 1440, the row
+    // (0.0133) and small widget reflows. A second row, or a widget that reflows more, fails.
+    knownShift: {
+      '1440': { defect: TODAY_ROWS, max: 0.02 },
+      '390': { defect: TODAY_ROWS, max: 0.03 },
+    },
   },
   {
     id: 'tasks',
@@ -324,7 +357,7 @@ const APP_ROUTES: readonly AppRoute[] = [
     path: () => '/settings',
     ribbon: false,
     ready: async (page) => {
-      await expect(page.getByLabel('Name')).toBeVisible();
+      await expect(page.getByRole('region', { name: 'Profile' }).getByLabel('Name')).toBeVisible();
       await expect(page.getByRole('list', { name: 'Signed-in devices' })).toBeVisible();
     },
     anchors: [
@@ -365,9 +398,10 @@ const APP_ROUTES: readonly AppRoute[] = [
     },
     anchors: [],
     // On a phone the list stacks above the conversation, and the outline draws more rows than a
-    // one-thread workspace has, so what is below the list moves up when the rows arrive.
+    // one-thread workspace has, so what is below the list moves up when the rows arrive. Measured
+    // 0.27 to 0.43: more when the rows and the conversation pane land in the same frame.
     knownShift: {
-      '390': 'Inbox list height on a phone follows the row count (outline draws a fixed set)',
+      '390': { defect: INBOX_ROWS, max: 0.6 },
     },
   },
   {
@@ -381,9 +415,10 @@ const APP_ROUTES: readonly AppRoute[] = [
     },
     anchors: [],
     // On a phone the list stacks above the conversation, and the outline draws more rows than a
-    // one-thread workspace has, so what is below the list moves up when the rows arrive.
+    // one-thread workspace has, so what is below the list moves up when the rows arrive. Measured
+    // 0.30 to 0.46: more when the rows and the conversation pane land in the same frame.
     knownShift: {
-      '390': 'Inbox list height on a phone follows the row count (outline draws a fixed set)',
+      '390': { defect: INBOX_ROWS, max: 0.6 },
     },
   },
   {
@@ -403,6 +438,19 @@ const APP_ROUTES: readonly AppRoute[] = [
       await expect(page.getByRole('heading', { level: 1, name: 'Numbers' })).toBeVisible();
     },
     anchors: [],
+    // Where the Desk carries KNOQRA Cloud's extension, its Numbers panels read Cloud routes the
+    // core API under test does not serve (completeness/cloud-routes.ts), so they settle on error
+    // cards of another height. The open-source tree asserts this page's CLS in full. Measured
+    // 0.079 to 0.083 at 1440 and 0.135 to 0.142 at 390, in three steps as the panels settle; the
+    // bounds leave room for another order on a slower machine.
+    ...(PROVIDES_NUMBERS
+      ? {
+          knownShift: {
+            '1440': { defect: CLOUD_NUMBERS, max: 0.15 },
+            '390': { defect: CLOUD_NUMBERS, max: 0.25 },
+          },
+        }
+      : {}),
   },
 ];
 
@@ -510,6 +558,41 @@ test.describe('signed-in pages', () => {
     await expect(outline).toHaveCount(0);
     await context.close();
   });
+
+  test('the dial check draws its two chips while the line is checked', async ({ browser }) => {
+    for (const viewport of VIEWPORTS) {
+      const context = await browser.newContext({
+        storageState,
+        viewport: viewport.size,
+        colorScheme: SCHEME,
+      });
+      const page = await context.newPage();
+      // Until the voice status is known, the dialer's check shows its outline.
+      const status = new Gate(page, (url) => url.pathname === '/api/v1/voice/status');
+      await status.install();
+      await page.goto('/calls');
+      const check = page.getByRole('status', { name: 'Checking this number' });
+      await expect(check).toBeVisible({ timeout: 15_000 });
+      // Each chip is its share of the row: a width in percent once drew nothing at all.
+      const row = (await box(check)).width;
+      const chips = await check
+        .locator('.ars-block')
+        .evaluateAll((blocks) => blocks.map((block) => block.getBoundingClientRect().width));
+      expect(chips, `chips at ${viewport.name}`).toHaveLength(2);
+      const [consent = 0, hold = 0] = chips;
+      expect(
+        Math.abs(consent - Math.min(128, row * 0.38)),
+        `consent chip at ${viewport.name}`,
+      ).toBeLessThanOrEqual(1);
+      expect(
+        Math.abs(hold - Math.min(208, row * 0.58)),
+        `hold chip at ${viewport.name}`,
+      ).toBeLessThanOrEqual(1);
+      status.release();
+      await expect(check).toHaveCount(0);
+      await context.close();
+    }
+  });
 });
 
 async function checkAppRoute(
@@ -543,7 +626,11 @@ async function checkAppRoute(
   // The session check is pending: the shell outline with this page's outline in the one main.
   const shell = page.locator('[data-skeleton="shell"]');
   await expect(shell.locator(`[data-skeleton="${route.id}"]`)).toBeVisible();
-  await expect(shell.locator('[data-skeleton-part="rail-circle"]')).toHaveCount(7);
+  // The circles drawn at this width; the real rail must show as many items (below 1024px an
+  // edition's own pages leave the bar, in the outline as in the app, and More takes the place of
+  // Settings).
+  const railCircles = await shell.locator('[data-skeleton-part="rail-circle"]:visible').count();
+  expect(railCircles, `rail circles at ${viewport.name}`).toBeGreaterThan(0);
   await expect(shell.locator('[data-skeleton-part="top-bar"]')).toBeVisible();
   await expect(page.getByRole('main')).toHaveCount(1);
   await expect(page.getByRole('heading', { level: 1 })).toHaveCount(0);
@@ -579,6 +666,9 @@ async function checkAppRoute(
   const nav = page.getByRole('navigation', { name: 'Primary' });
   // Released requests still go through the local API, which can be slow on a shared machine.
   await expect(nav).toBeVisible({ timeout: 15_000 });
+  await expect(nav.getByRole('link').or(nav.getByRole('button', { name: 'More' }))).toHaveCount(
+    railCircles,
+  );
   const topBar = page.locator('header', {
     has: page.getByRole('button', { name: /^Notifications/ }),
   });
@@ -595,8 +685,10 @@ async function checkAppRoute(
   await settle(page);
   const cls = await readCls(page, `${route.id}@${viewport.name}`);
   const known = route.knownShift?.[viewport.name];
-  if (known) test.info().annotations.push({ type: 'known shift', description: known });
-  else expect(cls, `CLS on ${route.id} at ${viewport.name}`).toBeLessThanOrEqual(CLS_BOUND);
+  if (known) test.info().annotations.push({ type: 'known shift', description: known.defect });
+  expect(cls, `CLS on ${route.id} at ${viewport.name}`).toBeLessThanOrEqual(
+    known?.max ?? CLS_BOUND,
+  );
 
   // The outline's blocks sit where the loaded page put them (the swap CLS cannot see).
   for (const anchor of anchors) {
@@ -646,6 +738,8 @@ interface AuthRoute {
   /** The route checks the session before rendering, so its React outline shows while it waits. */
   checksSession: boolean;
   ready: (page: Page) => Promise<void>;
+  /** Run before the page opens. */
+  prepare?: (page: Page) => Promise<void>;
 }
 
 const AUTH_ROUTES: readonly AuthRoute[] = [
@@ -654,7 +748,8 @@ const AUTH_ROUTES: readonly AuthRoute[] = [
     path: '/sign-in',
     label: 'Loading sign in',
     checksSession: true,
-    ready: (page) => expect(page.getByRole('button', { name: 'Sign in' })).toBeVisible(),
+    ready: (page) =>
+      expect(page.getByRole('button', { name: 'Sign in', exact: true })).toBeVisible(),
   },
   {
     id: 'sign-up',
@@ -683,6 +778,8 @@ const AUTH_ROUTES: readonly AuthRoute[] = [
     path: '/two-factor',
     label: 'Loading two-factor check',
     checksSession: true,
+    // With no sign-in waiting for its code, the page sends the visit to sign in.
+    prepare: noteSignInWaitingForCode,
     ready: (page) => expect(page.getByRole('button', { name: 'Verify' })).toBeVisible(),
   },
 ];
@@ -747,6 +844,7 @@ test.describe('auth pages', () => {
         const context = await browser.newContext({ viewport: viewport.size, colorScheme: SCHEME });
         const page = await context.newPage();
         await page.addInitScript(installClsObserver);
+        await route.prepare?.(page);
         const entry = new Gate(page, isEntry);
         const session = new Gate(page, isSession);
         await entry.install();

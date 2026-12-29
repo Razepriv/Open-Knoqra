@@ -1,6 +1,7 @@
 import {
   auditEvent,
   member,
+  type OttoDraftRow,
   ottoDraft,
   timelineEvent,
   usageEvent,
@@ -9,6 +10,7 @@ import {
 } from '@knoqra/db';
 import { and, eq } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
+import { toOttoDraftJson } from '../src/routes/otto';
 import { get, post, signUp, uniqueEmail, withAdminDb, withAppDb } from './helpers';
 
 type Envelope<T> = { data: T | null; error: { code: string; message: string } | null };
@@ -283,5 +285,31 @@ describe('daily quota', () => {
       withTenant(db, orgId, (tx) => tx.select().from(ottoDraft)),
     );
     expect(drafts).toHaveLength(0);
+  });
+});
+
+describe('toOttoDraftJson', () => {
+  it('cleans a stored text of refs and Markdown and keeps the citations', () => {
+    const ref = 'te_0123456789abcdef0123456789abcdef';
+    const row = {
+      id: 'od_0123456789abcdef0123456789abcdef',
+      organizationId: 'org',
+      userId: 'usr',
+      kind: 'digest',
+      contactId: null,
+      channel: null,
+      instruction: null,
+      text: `**Draft digest — since 2026-12-03T16:38:34.539Z**\n\nMost important first:\n* Geoff called [${ref}]\n- 13 missed calls from Asha [${ref}, ct_1]`,
+      citations: [{ ref, kind: 'timeline', label: 'Call · 3 Dec' }],
+      inputTokens: 5,
+      outputTokens: 7,
+      createdAt: new Date('2026-12-03T16:40:00.000Z'),
+    } as unknown as OttoDraftRow;
+    const json = toOttoDraftJson(row);
+    expect(json.text).toBe(
+      'Draft digest — since 2026-12-03T16:38:34.539Z\n\nMost important first:\n- Geoff called\n- 13 missed calls from Asha',
+    );
+    expect(json.citations).toEqual(row.citations);
+    expect(json.usage).toEqual({ inputTokens: 5, outputTokens: 7 });
   });
 });

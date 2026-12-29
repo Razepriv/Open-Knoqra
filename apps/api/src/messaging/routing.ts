@@ -96,3 +96,22 @@ export async function takeOverRoute(
   );
   return result.rows[0]?.free === true;
 }
+
+/**
+ * Drops this workspace's route of a number it no longer holds, unless it is its sender's own
+ * number (that route goes with the sender). Routes are append-only for the app role, so this goes
+ * through `knoqra_drop_released_route` (sql/rls.sql), inside the workspace's tenant transaction.
+ * Nothing is dropped while the workspace holds the number or the database cannot tell.
+ */
+export async function dropReleasedRoute(
+  tx: Tx,
+  orgId: string,
+  provider: MessageProvider,
+  channel: MessagingChannel,
+  address: string,
+): Promise<boolean> {
+  const result = await tx.execute<{ dropped: boolean }>(
+    sql`select public.knoqra_drop_released_route(${orgId}, ${provider}, ${channel}, ${address}) as dropped`,
+  );
+  return result.rows[0]?.dropped === true;
+}
