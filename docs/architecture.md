@@ -84,7 +84,7 @@ Every tenant-owned table has an `organization_id text not null` column. Isolatio
 - **The runtime role is `knoqra_app`**: `LOGIN`, `NOSUPERUSER`, `NOBYPASSRLS`. Superusers and `BYPASSRLS` roles ignore row-level security, so the app never connects as the owner. Migrations use the admin role through `MIGRATION_DATABASE_URL`, and `rls.sql` grants table privileges (and default privileges for future tables) to `knoqra_app`. The API test setup fails the run if `DATABASE_URL` does not connect as `knoqra_app`.
 - **History tables are append-only for the runtime role.** `rls.sql` revokes `UPDATE` and `DELETE` on `contact_permission_event`, `timeline_event` and `audit_event` from `knoqra_app`, then grants `UPDATE (contact_id)` on the first two, because a merge re-points history to the surviving contact. Foreign-key cascades still run, since referential actions use the table owner. A new history table must be added to that `REVOKE` list. The one exception is account deletion: `knoqra_close_workspace()` (SECURITY DEFINER, callable only inside the workspace's tenant transaction while the closing user is its sole member) deletes a closed workspace's data and keeps its money records; a new tenant table that holds personal data must be added to it.
 - **Tenant-scoped foreign keys.** `contact` has `UNIQUE (organization_id, id)`, and every table that points at a contact uses the composite key `(organization_id, contact_id)`. Foreign-key checks bypass row-level security, so a single-column key could link a row to another tenant's contact. `contact.merged_into_id` is a composite key too, with `ON DELETE SET NULL (merged_into_id)`. It is raw SQL in migration 0003 because Drizzle cannot express it, so never add `.references()` to that column in the schema.
-- **Tables without RLS, on purpose:** Better Auth's own tables (`user`, `session`, `account`, `verification`, `organization`, `member`, `invitation`, `two_factor`, `passkey`) are read by Better Auth outside any tenant context, so isolation there lives in application code (the membership re-check). `user_prefs` has no `organization_id` either: it is keyed by user id and only ever read through the session's user id. `provider_event_raw`, `call_route` and `provider_number_route` are system tables, because webhooks are stored and routed before the owning organization is known. `instance_license` is a one-row system table holding a self-hosted instance's license key, which belongs to the whole instance ([licensing.md](licensing.md)). Never expose them through tenant queries.
+- **Tables without RLS, on purpose:** Better Auth's own tables (`user`, `session`, `account`, `verification`, `organization`, `member`, `invitation`, `two_factor`, `passkey`) are read by Better Auth outside any tenant context, so isolation there lives in application code (the membership re-check). `user_prefs` has no `organization_id` either: it is keyed by user id and only ever read through the session's user id. `provider_event_raw`, `call_route` and `provider_number_route` are system tables, because webhooks are stored and routed before the owning organization is known. `instance_license` is a one-row system table that held a self-hosted instance's license key, and nothing uses it now. Never expose them through tenant queries.
 - **Hyperdrive query caching is disabled; cached SELECTs would ignore the per-transaction tenant context and auth revocation.** Create every Hyperdrive config with `--caching-disabled` (`pnpm knoqra deploy` does; see [self-host.md](self-host.md)).
 - **Audit rows outlive their subjects.** `audit_event` has no foreign key to `organization`. Denied and not-found reads are audited too, in their own tenant transaction.
 
@@ -748,18 +748,11 @@ Statuses: `matched` (zero drift), `adjusted` (drift up to $50, `RECONCILE_MAX_AU
 
 M4 follows M6a's `CronJob`, `CRON_JOBS`, `handleScheduled` and `cron_run` contract: `cron_run` is created by M6a's migration, and a failed run is also reported to Sentry.
 
-## Editions and self-host licensing
+## Editions
 
 The repository is the open-source core. KNOQRA's hosted service adds its own features on top through extension points, never by changing core code: see [EDITIONS.md](../EDITIONS.md).
 
-`KNOQRA_EDITION` (`cloud` or `selfhost`, unset means `selfhost`) decides whether the license check runs.
-
-**Self-host licensing.**
-
-- Ed25519-signed keys are issued by KNOQRA's hosted service after a GitHub sign-in and a star check, and verified offline against the public key embedded in `@knoqra/core`.
-- On a self-hosted instance, `licenseGate` answers `403 license_required` on `/api/v1/*` (except `me` and `license`) until a valid key is set. The Desk shows the license screen instead of the shell.
-
-Details and the risks the owner accepted: [licensing.md](licensing.md).
+`KNOQRA_EDITION` (`cloud` or `selfhost`, unset means `selfhost`) names the edition. `GET /api/v1/license` reports it to the Desk; the path keeps the name of the self-host license key check, which was removed. A self-hosted instance needs no key.
 
 ## Package dependency graph
 

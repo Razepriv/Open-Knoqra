@@ -84,7 +84,7 @@ Every loading placeholder uses `Skeleton` from `@knoqra/ui` (an ASCII glyph patt
 
 The KNOQRA name, logo, the Otto character and `packages/brand` are trademarks, not AGPL code. See [TRADEMARKS.md](TRADEMARKS.md).
 
-- Keep the "Powered by KNOQRA" attribution and the legal notices that [ADDITIONAL-TERMS.md](ADDITIONAL-TERMS.md) requires. Pull requests that remove, hide or weaken them, or the self-host license key check, are declined.
+- Keep the "Powered by KNOQRA" attribution and the legal notices that [ADDITIONAL-TERMS.md](ADDITIONAL-TERMS.md) requires. Pull requests that remove, hide or weaken them are declined.
 - A new user interface, such as a new app or a signed-out screen not built on `AuthLayout`, shows the attribution too. In the Desk, use `PoweredBy` from `apps/web/src/components/powered-by.tsx`.
 - The [CLA](CLA.md) lets the project owner also offer the code under a commercial license. That is how the white-label license works.
 - AI coding agents follow [AGENTS.md](AGENTS.md).

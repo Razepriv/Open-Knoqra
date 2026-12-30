@@ -429,6 +429,129 @@ describe('a call that rings while the first read of the call in progress is on i
   });
 });
 
+describe('the call on screen while a read of it is on its way', () => {
+  /** The call window's read of `/calls/cl_a`, each request answered by hand, oldest first. */
+  function readCall(queryClient: QueryClient) {
+    const requests: { answer: (call: unknown) => void }[] = [];
+    const observer = new QueryObserver(queryClient, {
+      queryKey: ['calls', 'cl_a'],
+      queryFn: () =>
+        new Promise<unknown>((resolve) => {
+          requests.push({ answer: resolve });
+        }),
+    });
+    onTestFinished(observer.subscribe(() => {}));
+    const answer = async (index: number, call: unknown) => {
+      requests[index]?.answer(call);
+      await vi.advanceTimersByTimeAsync(0);
+    };
+    return { requests, answer, shown: () => queryClient.getQueryData(['calls', 'cl_a']) };
+  }
+
+  it('keeps the end of the call when the first read answers from before it', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer, shown } = readCall(queryClient);
+    last().message({ type: 'call.updated', data: CALL('completed') });
+    await answer(0, CALL('connected'));
+    expect(shown()).toEqual(CALL('completed'));
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('keeps the end of the call when a later read answers from before it', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer, shown } = readCall(queryClient);
+    await answer(0, CALL('connected'));
+    void queryClient.invalidateQueries({ queryKey: ['calls', 'cl_a'] });
+    expect(requests).toHaveLength(2);
+    last().message({ type: 'call.updated', data: CALL('completed') });
+    await answer(1, CALL('connected'));
+    expect(shown()).toEqual(CALL('completed'));
+    await answer(2, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('asks again for a frame that comes before the signed-in user is known', async () => {
+    const { queryClient } = setup({ signedIn: false });
+    last().open();
+    const { requests, answer, shown } = readCall(queryClient);
+    last().message({ type: 'call.updated', data: CALL('completed') });
+    await answer(0, CALL('connected'));
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('asks again for a call frame it cannot read', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer, shown } = readCall(queryClient);
+    last().message({ type: 'call.updated', data: { id: 'cl_a', state: 'completed' } });
+    await answer(0, CALL('connected'));
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('asks again on the first open when the call was read before it', async () => {
+    const { queryClient } = setup();
+    const { requests, answer, shown } = readCall(queryClient);
+    await answer(0, CALL('connected'));
+    // The other side hung up here: the frame went out before the socket was open.
+    last().open();
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('asks again on the first open, and drops the read from before it', async () => {
+    const { queryClient } = setup();
+    const { requests, answer, shown } = readCall(queryClient);
+    last().open();
+    await answer(0, CALL('connected'));
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('asks again when the first open only comes after a failed attempt', async () => {
+    const { queryClient } = setup();
+    const { requests, answer, shown } = readCall(queryClient);
+    last().drop();
+    vi.advanceTimersByTime(1_000);
+    last().open();
+    await answer(0, CALL('connected'));
+    expect(requests).toHaveLength(2);
+    await answer(1, CALL('completed'));
+    expect(shown()).toEqual(CALL('completed'));
+  });
+
+  it('does not ask again for a frame when no read is on its way', async () => {
+    const { queryClient } = setup();
+    last().open();
+    const { requests, answer, shown } = readCall(queryClient);
+    await answer(0, CALL('ringing'));
+    last().message({ type: 'call.updated', data: CALL('connected') });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(requests).toHaveLength(1);
+    expect(shown()).toEqual(CALL('connected'));
+  });
+
+  it('is not dropped when a colleague takes another call of mine that rings', async () => {
+    const { queryClient } = setup();
+    last().open();
+    queryClient.setQueryData(['calls', 'active'], CALL('ringing', 'cl_b'));
+    const { requests, answer, shown } = readCall(queryClient);
+    last().message({ type: 'call.updated', data: CALL('connected', 'cl_b', 'u_other') });
+    await answer(0, CALL('connected'));
+    expect(requests).toHaveLength(1);
+    expect(shown()).toEqual(CALL('connected'));
+  });
+});
+
 describe('startRealtime connection', () => {
   it('pings every 25 seconds while open', () => {
     setup();
@@ -473,13 +596,25 @@ describe('startRealtime connection', () => {
     expect(StubSocket.instances.length).toBe(count + 1);
   });
 
-  it('refetches only the call in progress on the first open, and everything on a reconnect', () => {
+  it('refetches only the calls themselves on the first open, and everything on a reconnect', () => {
     const { queryClient } = setup();
-    const spy = vi.spyOn(queryClient, 'invalidateQueries');
+    const calls = [
+      ['calls', 'active'],
+      ['calls', 'cl_a'],
+    ];
+    const others = [
+      ['calls', 'list', 'all'],
+      ['calls', 'preflight', '+12025550171'],
+      ['wallet'],
+      ['voicemails'],
+      ['conversations'],
+    ];
+    for (const key of [...calls, ...others]) queryClient.setQueryData(key, null);
     last().open();
-    // A call that started ringing before the socket opened was never sent to it.
-    expect(spy.mock.calls).toEqual([[{ queryKey: ['calls', 'active'] }]]);
-    spy.mockClear();
+    // A call that rang, moved or ended before the socket opened was never sent to it.
+    const cached = queryClient.getQueryCache().getAll();
+    expect(cached.filter((q) => q.state.isInvalidated).map((q) => q.queryKey)).toEqual(calls);
+    const spy = vi.spyOn(queryClient, 'invalidateQueries');
     last().drop();
     vi.advanceTimersByTime(1_000);
     last().open();

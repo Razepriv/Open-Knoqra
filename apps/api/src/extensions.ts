@@ -160,12 +160,12 @@ export interface ApiExtension {
    */
   authPlugins?: (env: Env, db: Database) => readonly BetterAuthPlugin[];
   /**
-   * Session middleware: mounted after the tenant check, the license gate and the core rate limits,
+   * Session middleware: mounted after the tenant check and the core rate limits,
    * before every core session route, so it can refuse a core request for the edition's reasons
    * (for example a per-workspace call cap). `c.var.tenant` and `c.var.db` are set.
    */
   sessionGuards?: (app: OpenAPIHono<AppEnv>) => void;
-  /** Session routes under `/api/v1/*`, mounted after the tenant check and the license gate. */
+  /** Session routes under `/api/v1/*`, mounted after the tenant check. */
   routes?: (app: OpenAPIHono<AppEnv>) => void;
   /**
    * Adapts a workspace's provider access before any caller uses it (lib/provider-access.ts), inside
@@ -353,6 +353,15 @@ export interface ApiExtension {
    * shared; with none, the caller id traces calls on every connection.
    */
   sharedConnection?: (tx: Tx, env: Env, connectionId: string | null) => Promise<boolean>;
+  /**
+   * Whether the workspace's phones should ring for an incoming call while its Desk is open, read
+   * inside its tenant transaction when a voice token is issued. The provider pushes a call to the
+   * phones beside a signed-in browser only when that browser asked for it at sign-in, and a phone
+   * whose app cannot take such a call would ring without being answerable: an edition answers true
+   * only when every phone of the workspace can. Any extension that answers true turns it on
+   * (`ringPhones` in the voice token); the core has no phones and never does.
+   */
+  ringPhonesBesideDesk?: (tx: Tx, env: Env, orgId: string) => Promise<boolean>;
   /**
    * A Telnyx call leg the edition placed itself to ring a workspace's login for an inbound call
    * (the new leg of a transfer), read from a stored event of that leg, or null for any other leg.

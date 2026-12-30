@@ -2,9 +2,9 @@ import { sql } from 'drizzle-orm';
 import { check, pgTable, smallint, text, timestamp } from 'drizzle-orm/pg-core';
 
 /**
- * System table, deliberately NOT under row-level security: the license key a self-hosted instance
- * runs under. One row (id = 1) for the whole instance, not tenant data. The key is signed and
- * public-key verified on every read, so the row holds nothing secret. Never joined to tenant data.
+ * Unused since self-hosted instances stopped asking for a license key. The table stays because
+ * migrations are never rewritten and dropping it changes live databases; a later migration can.
+ * System table, deliberately NOT under row-level security: one row (id = 1), not tenant data.
  */
 export const instanceLicense = pgTable(
   'instance_license',

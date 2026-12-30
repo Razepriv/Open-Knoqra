@@ -6,7 +6,6 @@ export const WEB_WORKER = 'knoqra-web';
 export const HYPERDRIVE_NAME = 'knoqra';
 export const APP_ROLE = 'knoqra_app';
 export const CONFIG_FILE_NAME = 'wrangler.selfhost.jsonc';
-export const LICENSE_START_URL = 'https://app.knoqra.app/api/license/github/start';
 export const CONNECTOR_NAMES = ['telnyx', 'plivo'];
 export const AI_PROVIDERS = ['mock', 'openai', 'none', 'chatgpt'];
 
@@ -16,7 +15,6 @@ export const SECRET_KEYS = [
   'POSTGRES_OWNER_URL',
   'RESEND_API_KEY',
   'AI_API_KEY',
-  'KNOQRA_LICENSE_KEY',
   'BETTER_AUTH_SECRET',
   'CREDENTIALS_MASTER_KEY',
   'KNOQRA_APP_DB_PASSWORD',
@@ -38,7 +36,6 @@ export const ALL_KEYS = [
   'AI_API_KEY',
   'AI_MODEL',
   'AI_BASE_URL',
-  'KNOQRA_LICENSE_KEY',
   'BETTER_AUTH_SECRET',
   'CREDENTIALS_MASTER_KEY',
   'KNOQRA_APP_DB_PASSWORD',
@@ -121,11 +118,6 @@ export function appDatabaseUrl(ownerUrl, password) {
   url.username = APP_ROLE;
   url.password = password;
   return url.toString();
-}
-
-/** True for a key of the form KNOQRA-LICENSE-1.<base64url>.<base64url>. Shape only. */
-export function isLicenseKeyShape(input) {
-  return /^KNOQRA-LICENSE-1\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(String(input).trim());
 }
 
 /** True for base64 of exactly 32 bytes (a Telnyx Ed25519 public key, a master key). */

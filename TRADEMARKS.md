@@ -65,8 +65,7 @@ We claim these as trademarks whether or not they are registered. Registrations:
 
 1. **Self-host KNOQRA, as is or modified, under the KNOQRA name**, for your own organization,
    with the KNOQRA branding, the "Powered by KNOQRA" attribution and the legal notices left
-   visible and unchanged. Self-hosting needs a free self-host license key (see the
-   [README](README.md#license-brand-and-white-label)).
+   visible and unchanged.
 2. **Keep the attribution.** Displaying "Powered by KNOQRA" with a link to
    <https://knoqra.app>, as the additional terms require, is always allowed.
 3. **Refer to KNOQRA truthfully.** You may say that your integration "works with KNOQRA", that
@@ -94,10 +93,6 @@ Without a written license from us, you may not:
 4. **Run a hosted or managed service for others under the KNOQRA name**, or present any service
    as the official KNOQRA Cloud.
 5. **Suggest endorsement or partnership** that we have not agreed to in writing.
-6. **Use the KNOQRA name on a build that removes or bypasses the self-host license-key check.**
-   The AGPL lets you change the code. It does not let you use our brand on a version we have not
-   approved. Such a build gets no permission to use the KNOQRA Marks, apart from the attribution
-   and notices the additional terms require.
 7. **Change the brand assets** (recolor, redraw or animate the logo or Otto) except to resize
    them, or use them on merchandise.
 

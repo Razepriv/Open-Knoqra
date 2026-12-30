@@ -4,7 +4,7 @@ This guide runs KNOQRA on your own Cloudflare account and your own Postgres data
 
 KNOQRA runs on Cloudflare Workers. There is no Docker deployment.
 
-> **Before you start (December 2026).** A self-hosted KNOQRA needs a free license key to unlock, and we aren't issuing keys yet. You can set it up and deploy it, but a new install stays at the license screen. A self-hosted install also hasn't been tested from start to finish against a live Telnyx or Plivo account.
+> **Before you start (December 2026).** A self-hosted install hasn't been tested from start to finish against a live Telnyx or Plivo account.
 
 ## What you need
 
@@ -14,7 +14,6 @@ KNOQRA runs on Cloudflare Workers. There is no Docker deployment.
 - **A telephony account:** Telnyx (recommended: calls, SMS and WhatsApp) or Plivo (calls and numbers only, not yet tested on a live account). On a real Telnyx line, [answering incoming calls doesn't work yet](live-telnyx.md#what-doesnt-work-on-a-live-line-yet).
 - **Optional:** a [Resend](https://resend.com) account with a verified sending domain, for password-reset mail.
 - **Optional:** an API key for OpenAI or an OpenAI-compatible provider, for Otto's AI drafts.
-- **A license key,** to unlock the Desk (see [step 4](#4-finish-in-the-desk)).
 - **Node 22 and pnpm 10** on your computer.
 
 ## 1. Install
@@ -60,7 +59,6 @@ It asks seven groups of questions. Nothing you paste is shown on screen. Answers
    - **None:** each workspace pastes its own OpenAI API key in Settings → Otto.
    - Whatever you pick, a key pasted in Settings → Otto is used first for that workspace. It is checked with OpenAI, stored encrypted with `CREDENTIALS_MASTER_KEY` and never shown again.
    - "Sign in with ChatGPT" is built but off: OpenAI gives the client id only to approved partners. See `OTTO_CHATGPT_SIGNIN` below.
-7. **License key (optional here).** See [step 4](#4-finish-in-the-desk).
 
 Setup also generates three secrets: `BETTER_AUTH_SECRET`, `CREDENTIALS_MASTER_KEY` and `KNOQRA_APP_DB_PASSWORD`.
 
@@ -89,14 +87,9 @@ Hyperdrive caching stays off because cached reads would ignore each workspace's 
 ## 4. Finish in the Desk
 
 1. Open the Desk address and sign up.
-2. **License key.** A self-hosted KNOQRA asks for a free license key before it unlocks. We aren't issuing keys yet: the key page below answers with an error (503), so a new install stops here and you can't go on to the steps below. Once keys are issued:
-   - Star the KNOQRA repository on GitHub.
-   - Open <https://app.knoqra.app/api/license/github/start> and sign in with GitHub.
-   - Copy the key and paste it on the license screen. If you gave it to setup, the Desk is already unlocked.
-   - The key is not a software license: your rights to the code come from the [AGPL-3.0](../LICENSE). See [licensing.md](licensing.md) for how the key works.
-3. **Connect your provider** in Settings › Connectors.
-4. **Follow the Setup page** to add phone numbers.
-5. **Enable messaging** in the Inbox, under Channels:
+2. **Connect your provider** in Settings › Connectors.
+3. **Follow the Setup page** to add phone numbers.
+4. **Enable messaging** in the Inbox, under Channels:
    - **SMS:** press Enable and fill in your business details. KNOQRA registers your number for US business texting (10DLC) with your own Telnyx account: brand, campaign and number. Telnyx bills the registration fees. Sending switches on when carriers approve it, usually within 1 to 3 business days.
    - **WhatsApp:** connect a WhatsApp Business number in the Telnyx portal, then press Enable and Check again. KNOQRA finds the number and shows it as live once Meta approves it.
 
@@ -125,6 +118,8 @@ pnpm knoqra deploy
 ```
 
 Deploy is safe to repeat: it updates what exists and creates what is missing. Migrations only apply what is new.
+
+If your version still asks for a license key, upgrade: current versions don't need one. You can then delete `KNOQRA_LICENSE_KEY` from `.env.selfhost`.
 
 ## Trying it first: `--dry-run`
 
@@ -166,7 +161,6 @@ The generated API config always sets `KNOQRA_EDITION` to `selfhost`, `PROVIDER` 
 | `AI_PROVIDER` | `mock`, `openai` or `none` (`chatgpt`, an older value, means `none`). |
 | `AI_API_KEY`, `AI_MODEL`, `AI_BASE_URL` | For `openai` only. The model and base URL are optional; the default model is `gpt-6-luna`. With `AI_BASE_URL=https://openrouter.ai/api/v1`, every request routes only to endpoints that neither train on nor keep prompts, and `AI_MODEL` may list a fallback after a comma. |
 | `OTTO_CHATGPT_SIGNIN`, `OPENAI_SIWC_CLIENT_ID`, `OPENAI_SIWC_CLIENT_SECRET` | Optional. `on` plus a client id OpenAI issued to you turns on "Sign in with ChatGPT" in Settings → Otto. The redirect URI to register is `https://<desk address>/api/v1/otto/connection/chatgpt/callback`. |
-| `KNOQRA_LICENSE_KEY` | Optional. The license key, instead of pasting it in the Desk. |
 | `TWO_FACTOR_STEP_UP` | Optional. `on` asks for a two-factor code, besides the password, before two-factor is turned off, new backup codes are made or a passkey is added. See [Two-factor recovery](#two-factor-recovery). |
 | `BETTER_AUTH_SECRET`, `CREDENTIALS_MASTER_KEY`, `KNOQRA_APP_DB_PASSWORD` | Generated by setup. |
 
@@ -212,7 +206,6 @@ Desk first. To switch it on, add `TWO_FACTOR_STEP_UP=on` to `.env.selfhost` and 
 - **"No Hyperdrive config named knoqra yet."** Run `pnpm knoqra deploy cloudflare`.
 - **The Desk or API address does not answer right after the first deploy.** A new custom domain needs a few minutes for its certificate. Run `pnpm knoqra deploy status` again later.
 - **Password-reset mail is not sent.** Set both the Resend API key and the sender, then run `pnpm knoqra deploy secrets`.
-- **The license screen does not accept the key.** Copy the whole key, starting with `KNOQRA-LICENSE-1.`. See [licensing.md](licensing.md).
 - **A secret you removed is still on the Worker.** Deploy only adds and updates secrets. Remove one with `pnpm exec wrangler secret delete <NAME> -c wrangler.selfhost.jsonc` in `apps/api`.
 - **Rate limits are shared with another Worker.** Two Workers in one Cloudflare account that use the same namespace ids share counters. KNOQRA uses 1001 to 1004.
 - **`node: <path>: not found` with `--env-file`.** Node 22 checks a file passed as `--env-file` itself, even after the script name. Create the file first, or call `node -- scripts/knoqra/cli.mjs` directly.

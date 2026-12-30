@@ -8,13 +8,12 @@ import { IncomingCall } from '../components/calls/incoming-call';
 import { NotificationPrompt } from '../components/calls/notification-prompt';
 import { OutcomeDialog } from '../components/calls/outcome-dialog';
 import { SoundChip } from '../components/calls/sound-chip';
-import { LicenseGate } from '../components/license/license-gate';
 import { OutageState } from '../components/outage';
 import { AppShell } from '../components/shell/app-shell';
 import { ShellSkeleton } from '../components/skeletons/shell-skeleton';
 import { isUnreachable, signInSearch, useMe } from '../lib/api';
 import { createAppUnauthorizedHandler, currentSession } from '../lib/auth';
-import { needsLicense, useLicense } from '../lib/license';
+import { useLicense } from '../lib/license';
 import { useAnalyticsConsent } from '../lib/observability/use-analytics-consent';
 import { loadFailed } from '../lib/query-state';
 import { useRealtime } from '../lib/realtime';
@@ -53,7 +52,6 @@ function AppLayout() {
   const { session } = Route.useRouteContext();
   const router = useRouter();
   const me = useMe({ enabled: session !== null });
-  // Self-hosted instances stay locked until a license key is entered; cloud answers at once.
   const license = useLicense(session !== null);
   useAnalyticsConsent(me.data);
   const [rechecking, setRechecking] = useState(false);
@@ -69,12 +67,9 @@ function AppLayout() {
   if (loadFailed(me) && isUnreachable(me.error)) {
     return <OutageMain onRetry={() => me.refetch()} retrying={me.isFetching} />;
   }
-  // Until the edition is known the Desk is not drawn, so a self-hosted instance never flashes it.
-  // If the check itself fails the Desk loads anyway: the API enforces the license on its own.
+  // Until the edition is known the Desk is not drawn, so Cloud's parts never pop in after it. If the
+  // check itself fails the Desk loads anyway, as a self-hosted instance.
   if (license.isPending) return <ShellSkeleton />;
-  if (license.data && needsLicense(license.data)) {
-    return <LicenseGate status={license.data} email={me.data?.user.email ?? session.user.email} />;
-  }
   const user = {
     name: me.data?.user.name ?? session.user.name,
     email: me.data?.user.email ?? session.user.email,

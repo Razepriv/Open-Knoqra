@@ -8,7 +8,6 @@ KNOQRA comes in two editions built from one codebase.
 | Who runs it | You, on your own Cloudflare account and Postgres ([self-host guide](docs/self-host.md)) | KNOQRA |
 | Source | [github.com/Razepriv/Open-Knoqra](https://github.com/Razepriv/Open-Knoqra) | Private |
 | Telephony | Your own Telnyx or Plivo account, connected in the Desk | KNOQRA's account, or your own |
-| License key | Free, but none are being issued yet, so a new install can't be unlocked ([licensing](docs/licensing.md)) | Not needed |
 
 ## What the open-source edition includes
 
@@ -23,7 +22,7 @@ Calls, messages and contacts for one person, which is Phase 1 on the [roadmap](R
 - **Otto:** the assistant that drafts messages, writes contact briefs and summarizes what you missed, with every output labelled a draft and citing its sources. You connect your own model: each workspace pastes its OpenAI API key in Settings (stored encrypted), or the server uses one OpenAI-compatible key for everyone. "Sign in with ChatGPT" is built behind a flag, for when OpenAI admits the app to its partner program. The recommendation and personalization layer is the same in every edition.
 - **AI agents:** a built-in MCP server lets an AI agent import contacts, add notes and tasks and prepare call lists. It can't place a call or send a message ([Connect an AI agent](docs/connect-ai-agents.md)).
 - **Connectors:** Telnyx (calls, SMS and WhatsApp) or Plivo (calls and numbers only, not yet tested on a live account).
-- **Self-host tooling:** `pnpm knoqra setup` and `pnpm knoqra deploy`, and the self-host license key check.
+- **Self-host tooling:** `pnpm knoqra setup` and `pnpm knoqra deploy`.
 
 Automated tests use a fake provider. A self-hosted install hasn't been tested from start to finish against a live Telnyx or Plivo account. The [README](README.md#not-proven-or-not-built-yet) lists what is unproven or missing.
 
@@ -35,7 +34,6 @@ These are not part of this repository:
 - per-destination call prices and a per-minute platform fee;
 - numbers bought on KNOQRA's own telephony account, identity verification and the purchase gate;
 - call recording and live call transcription;
-- the service that issues self-host license keys, which is switched off today;
 - the iPhone and Android apps and their push notifications;
 - team features from Phase 2 (seats, a shared inbox and a CRM), which are not on sale yet.
 

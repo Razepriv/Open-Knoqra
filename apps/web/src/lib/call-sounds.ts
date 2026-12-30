@@ -8,12 +8,6 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
 export const RINGTONE_URL = '/ringtone.wav';
 export const RINGBACK_URL = '/ringback.wav';
 
-/**
- * Whether Telnyx also pushes a notification to the user's phone while this Desk is open and
- * connected. Off until the live pilot says otherwise: one constant, passed to the login.
- */
-export const PUSH_WHEN_ACTIVE = false;
-
 interface UserActivation {
   hasBeenActive: boolean;
 }

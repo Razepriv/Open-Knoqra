@@ -15,8 +15,8 @@ export const HTML_PAGE_CSP =
   "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /**
- * Security headers on every API response. A header the route already set wins: the unsubscribe and
- * license pages, media files and identity documents carry their own Content-Security-Policy.
+ * Security headers on every API response. A header the route already set wins: the unsubscribe
+ * page, media files and identity documents carry their own Content-Security-Policy.
  *
  * - `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`.
  * - `Content-Security-Policy`: API_CSP, or HTML_PAGE_CSP for an HTML page.

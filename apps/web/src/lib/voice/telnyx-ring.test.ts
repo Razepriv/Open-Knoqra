@@ -61,7 +61,7 @@ function ring(stub: StubClient, number = '+12025550142', name?: string) {
 }
 
 describe('ring sounds on the Telnyx line', () => {
-  it('gives the SDK the ringtone and ringback files, and leaves the push-while-active flag off', async () => {
+  it('gives the SDK the ringtone and ringback files', async () => {
     const { stub } = await connected();
     expect(stub.options).toMatchObject({
       ringtoneFile: '/ringtone.wav',

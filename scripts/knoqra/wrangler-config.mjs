@@ -16,7 +16,7 @@ export const CONFIG_HEADER = [
   '',
 ].join('\n');
 
-/** A self-hosted deployment always runs the selfhost edition, so the license check stays on. */
+/** A self-hosted deployment always runs the selfhost edition. */
 const EDITION = 'selfhost';
 
 /** The base config without its `env` blocks and without fields this generator always sets. */

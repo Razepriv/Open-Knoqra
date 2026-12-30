@@ -1,6 +1,6 @@
 # Running on a live Telnyx account
 
-The fake provider covers development and tests. A self-hosted install hasn't been tested from start to finish against a live Telnyx account. This page lists what doesn't work yet, what only a real account can verify, and the steps before your first real call. Deploying is covered in the [self-host guide](self-host.md). A new self-hosted install also needs a [license key](licensing.md), and none are being issued yet.
+The fake provider covers development and tests. A self-hosted install hasn't been tested from start to finish against a live Telnyx account. This page lists what doesn't work yet, what only a real account can verify, and the steps before your first real call. Deploying is covered in the [self-host guide](self-host.md).
 
 ## What doesn't work on a live line yet
 

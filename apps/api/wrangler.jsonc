@@ -16,8 +16,8 @@
   // Cron triggers, one per CRON_JOBS entry in src/cron/jobs.ts: stale-call sweep, provider balance
   // poll, ledger reconcile. Env blocks redeclare them.
   "triggers": { "crons": ["*/5 * * * *", "*/30 * * * *", "15 3 * * *"] },
-  // KNOQRA_EDITION: local development and tests run as the cloud edition, so the license screen
-  // never blocks contributors. Set KNOQRA_EDITION=selfhost in .dev.vars to try it. A self-hosted
+  // KNOQRA_EDITION: local development and tests run as the cloud edition. Set
+  // KNOQRA_EDITION=selfhost in .dev.vars to run as a self-hosted instance. A self-hosted
   // deployment sets "selfhost" (wrangler.selfhost.jsonc does; unset also means selfhost).
   "vars": {
     "APP_ENV": "development",

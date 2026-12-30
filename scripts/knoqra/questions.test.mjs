@@ -14,7 +14,6 @@ import {
   fakeDb,
   fixedRandom,
   fullSettings,
-  LICENSE_KEY,
   scriptedPrompt,
   secretsIn,
   TELNYX_KEY,
@@ -86,7 +85,6 @@ describe('runSetup', () => {
     assert.equal(v.TELNYX_PUBLIC_KEY, TELNYX_KEY);
     assert.equal(v.AI_PROVIDER, 'mock');
     assert.equal(v.RESEND_API_KEY ?? '', '');
-    assert.equal(v.KNOQRA_LICENSE_KEY ?? '', '');
     assert.ok(isBase64Of32Bytes(v.BETTER_AUTH_SECRET));
     assert.ok(isBase64Of32Bytes(v.CREDENTIALS_MASTER_KEY));
     assert.match(v.KNOQRA_APP_DB_PASSWORD, /^[0-9a-f]{48}$/);
@@ -105,7 +103,7 @@ describe('runSetup', () => {
     assert.match(run.output, /Edit Cloudflare Workers/);
     assert.match(run.output, /CREDENTIALS_MASTER_KEY is lost/);
     assert.match(run.output, /Next: pnpm knoqra deploy/);
-    assert.equal(run.saves.length, 8, 'saved after every step');
+    assert.equal(run.saves.length, 7, 'saved after every step');
     assert.deepEqual(run.saves.at(-1), v);
     assert.equal(run.db.calls[0].url, v.POSTGRES_OWNER_URL, 'tests the direct host');
     assert.ok(run.requests.every((r) => r.method === 'GET'));
@@ -145,7 +143,7 @@ describe('runSetup', () => {
     assertNoSecrets(run.output, v);
   });
 
-  it('both providers, ChatGPT sign-in, email and a license key', async () => {
+  it('both providers, ChatGPT sign-in and email', async () => {
     const run = await setup({
       ...base,
       KNOQRA_ADDRESS: '1',
@@ -155,7 +153,6 @@ describe('runSetup', () => {
       RESEND_API_KEY: 're_resend_SECRET_0002',
       EMAIL_FROM: 'KNOQRA <no-reply@example.com>',
       AI_PROVIDER: 'none',
-      KNOQRA_LICENSE_KEY: ['KNOQRA-LICENSE-2.abc.def', LICENSE_KEY],
     });
     const v = run.result;
     assert.equal(v.KNOQRA_DOMAIN, 'example.com');
@@ -166,12 +163,7 @@ describe('runSetup', () => {
     assert.equal(v.EMAIL_FROM, 'KNOQRA <no-reply@example.com>');
     assert.equal(v.AI_PROVIDER, 'none');
     assert.match(run.output, /connects its own OpenAI key/);
-    assert.equal(v.KNOQRA_LICENSE_KEY, LICENSE_KEY);
-    assert.match(run.output, /not a license key/);
-    assert.match(run.output, /api\/license\/github\/start/);
-    assert.match(run.output, /not a software license/);
-    assert.match(run.output, /AGPL-3\.0/);
-    assert.ok(run.prompt.asked.find((q) => q.id === 'KNOQRA_LICENSE_KEY').secret);
+    assert.doesNotMatch(run.output, /license key/i);
     assertNoSecrets(run.output, v);
   });
 

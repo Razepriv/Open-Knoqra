@@ -144,12 +144,10 @@ export interface Env {
   RL_MESSAGE_SEND?: RateLimit;
   APP_ENV: AppEnvironment;
   /**
-   * `cloud` for KNOQRA's hosted service and local development (no license check) or `selfhost`
-   * (license check on). Unset or anything else means `selfhost`. See docs/licensing.md.
+   * `cloud` for KNOQRA's hosted service and local development, or `selfhost`. Unset or anything
+   * else means `selfhost`. See docs/architecture.md, Editions.
    */
   KNOQRA_EDITION?: string;
-  /** Self-host, optional: the license key, instead of entering it in the Desk. */
-  KNOQRA_LICENSE_KEY?: string;
   /**
    * Not a binding: the extensions this Worker was built with (extensions.ts), attached by
    * `createWorker` and `createApp` so routes, queue handlers and cron jobs reach the same hooks.

@@ -1,7 +1,9 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { act, cleanup, renderHook } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { soundsMayBeBlocked, useSoundsBlocked } from './call-sounds';
+import { RINGBACK_URL, RINGTONE_URL, soundsMayBeBlocked, useSoundsBlocked } from './call-sounds';
 
 function setActivation(hasBeenActive: boolean | undefined) {
   Object.defineProperty(navigator, 'userActivation', {
@@ -14,6 +16,16 @@ afterEach(() => {
   cleanup();
   setActivation(undefined);
   vi.restoreAllMocks();
+});
+
+describe('the call sound files', () => {
+  // The Desk answers an unknown path with its HTML page, so a wrong name would ring silently.
+  it('serves the ring and the ringback as WAV files', () => {
+    for (const url of [RINGTONE_URL, RINGBACK_URL]) {
+      const head = readFileSync(join(process.cwd(), 'public', url)).subarray(0, 4);
+      expect(head.toString('latin1')).toBe('RIFF');
+    }
+  });
 });
 
 describe('call sounds and the browser autoplay rule', () => {

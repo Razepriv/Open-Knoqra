@@ -411,7 +411,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** This instance's edition and, when self-hosted, whether its license key is valid */
+        /** This instance's edition */
         get: {
             parameters: {
                 query?: never;
@@ -421,14 +421,14 @@ export interface paths {
             };
             requestBody?: never;
             responses: {
-                /** @description License status */
+                /** @description The edition */
                 200: {
                     headers: {
                         [name: string]: unknown;
                     };
                     content: {
                         "application/json": {
-                            data: components["schemas"]["LicenseStatus"];
+                            data: components["schemas"]["Edition"];
                             error: null;
                         };
                     };
@@ -444,70 +444,7 @@ export interface paths {
                 };
             };
         };
-        /** Enter the license key of a self-hosted instance */
-        put: {
-            parameters: {
-                query?: never;
-                header?: never;
-                path?: never;
-                cookie?: never;
-            };
-            requestBody: {
-                content: {
-                    "application/json": components["schemas"]["EnterLicense"];
-                };
-            };
-            responses: {
-                /** @description License status */
-                200: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": {
-                            data: components["schemas"]["LicenseStatus"];
-                            error: null;
-                        };
-                    };
-                };
-                /** @description Not a valid license key */
-                400: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description No valid session */
-                401: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Only owners and admins can enter the key */
-                403: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-                /** @description Cloud instances take no license key */
-                404: {
-                    headers: {
-                        [name: string]: unknown;
-                    };
-                    content: {
-                        "application/json": components["schemas"]["Error"];
-                    };
-                };
-            };
-        };
+        put?: never;
         post?: never;
         delete?: never;
         options?: never;
@@ -9887,7 +9824,7 @@ export interface components {
             data: null;
             error: {
                 /** @enum {string} */
-                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                 message: string;
             };
         };
@@ -9942,26 +9879,9 @@ export interface components {
             /** @description With two-factor on, while the server asks for it (ACCOUNT_DELETE_TWO_FACTOR): a code from the authenticator app (six digits) or a backup code, checked as at sign-in. A backup code is used up. Ignored otherwise. */
             code?: string;
         };
-        LicenseStatus: {
+        Edition: {
             /** @enum {string} */
             edition: "cloud" | "selfhost";
-            required: boolean;
-            licensed: boolean;
-            /** @enum {string|null} */
-            source: "env" | "stored" | null;
-            license: {
-                login: string;
-                githubId: string;
-                issuedAt: string;
-                /** @enum {string} */
-                edition: "selfhost";
-            } | null;
-            /** @enum {string|null} */
-            reason: "missing" | "no_public_key" | "malformed" | "bad_signature" | "wrong_edition" | "future_date" | null;
-            message: string | null;
-        };
-        EnterLicense: {
-            key: string;
         };
         UpdatePrefs: {
             timezone?: string | null;
@@ -9981,7 +9901,7 @@ export interface components {
                 contactId: string | null;
                 error: {
                     /** @enum {string} */
-                    code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                    code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                     message: string;
                 } | null;
             }[];
@@ -10929,6 +10849,8 @@ export interface components {
             token: string;
             /** Format: date-time */
             expiresAt: string;
+            /** @description Whether a browser or an open app signing in with this token should ask the provider to ring the workspace's phones too. Missing means no. */
+            ringPhones?: boolean;
         };
         Connectors: {
             providers: components["schemas"]["ConnectorProvider"][];
@@ -11353,7 +11275,7 @@ export interface components {
             } | null;
             error: {
                 /** @enum {string} */
-                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "license_required" | "license_invalid" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
+                code: "unauthenticated" | "no_active_org" | "forbidden" | "origin_not_allowed" | "invalid_phone" | "emergency_not_supported" | "duplicate_contact" | "not_found" | "invalid_signature" | "invalid_payload" | "validation_error" | "payload_too_large" | "internal_error" | "quota_exceeded" | "ai_unavailable" | "ai_busy" | "otto_not_connected" | "otto_upgrade_required" | "invalid_api_key" | "send_blocked" | "not_textable" | "send_paused" | "template_required" | "duplicate_template" | "consent_reason_required" | "not_configured" | "voice_not_configured" | "call_blocked" | "needs_review" | "call_in_progress" | "spend_blocked" | "price_changed" | "invalid_state" | "outcome_exists" | "number_not_owned" | "provider_auth" | "provider_unavailable" | "number_not_synced" | "credential_changed" | "rate_limited" | "quote_invalid" | "connector_conflict" | "rate_unavailable" | "invalid_password" | "invalid_two_factor_code" | "sole_owner_with_members" | "admin_two_factor_required" | "reauth_required" | "session_not_fresh" | "search_timeout" | "seats_full" | "invite_invalid" | "seat_lapsed" | "recording_consent_required" | "recording_unavailable" | "outside_calling_window" | "daily_call_cap" | "us_call_confirmation_required";
                 message: string;
             };
         };

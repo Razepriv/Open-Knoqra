@@ -202,8 +202,6 @@
                   "quote_invalid",
                   "connector_conflict",
                   "rate_unavailable",
-                  "license_required",
-                  "license_invalid",
                   "invalid_password",
                   "invalid_two_factor_code",
                   "sole_owner_with_members",
@@ -376,70 +374,15 @@
         },
         "required": ["password"]
       },
-      "LicenseStatus": {
+      "Edition": {
         "type": "object",
         "properties": {
           "edition": {
             "type": "string",
             "enum": ["cloud", "selfhost"]
-          },
-          "required": {
-            "type": "boolean"
-          },
-          "licensed": {
-            "type": "boolean"
-          },
-          "source": {
-            "type": ["string", "null"],
-            "enum": ["env", "stored", null]
-          },
-          "license": {
-            "type": ["object", "null"],
-            "properties": {
-              "login": {
-                "type": "string"
-              },
-              "githubId": {
-                "type": "string"
-              },
-              "issuedAt": {
-                "type": "string"
-              },
-              "edition": {
-                "type": "string",
-                "enum": ["selfhost"]
-              }
-            },
-            "required": ["login", "githubId", "issuedAt", "edition"]
-          },
-          "reason": {
-            "type": ["string", "null"],
-            "enum": [
-              "missing",
-              "no_public_key",
-              "malformed",
-              "bad_signature",
-              "wrong_edition",
-              "future_date",
-              null
-            ]
-          },
-          "message": {
-            "type": ["string", "null"]
           }
         },
-        "required": ["edition", "required", "licensed", "source", "license", "reason", "message"]
-      },
-      "EnterLicense": {
-        "type": "object",
-        "properties": {
-          "key": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 1024
-          }
-        },
-        "required": ["key"]
+        "required": ["edition"]
       },
       "UpdatePrefs": {
         "type": "object",
@@ -535,8 +478,6 @@
                         "quote_invalid",
                         "connector_conflict",
                         "rate_unavailable",
-                        "license_required",
-                        "license_invalid",
                         "invalid_password",
                         "invalid_two_factor_code",
                         "sole_owner_with_members",
@@ -3733,6 +3674,10 @@
           "expiresAt": {
             "type": "string",
             "format": "date-time"
+          },
+          "ringPhones": {
+            "type": "boolean",
+            "description": "Whether a browser or an open app signing in with this token should ask the provider to ring the workspace's phones too. Missing means no."
           }
         },
         "required": ["provider", "token", "expiresAt"]
@@ -5194,8 +5139,6 @@
                   "quote_invalid",
                   "connector_conflict",
                   "rate_unavailable",
-                  "license_required",
-                  "license_invalid",
                   "invalid_password",
                   "invalid_two_factor_code",
                   "sole_owner_with_members",
@@ -5877,8 +5820,8 @@
     },
     "/api/v1/license": {
       "get": {
-        "tags": ["license"],
-        "summary": "This instance's edition and, when self-hosted, whether its license key is valid",
+        "tags": ["edition"],
+        "summary": "This instance's edition",
         "security": [
           {
             "session": []
@@ -5886,14 +5829,14 @@
         ],
         "responses": {
           "200": {
-            "description": "License status",
+            "description": "The edition",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
                     "data": {
-                      "$ref": "#/components/schemas/LicenseStatus"
+                      "$ref": "#/components/schemas/Edition"
                     },
                     "error": {
                       "type": "null"
@@ -5906,86 +5849,6 @@
           },
           "401": {
             "description": "No valid session",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          }
-        }
-      },
-      "put": {
-        "tags": ["license"],
-        "summary": "Enter the license key of a self-hosted instance",
-        "security": [
-          {
-            "session": []
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/EnterLicense"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "License status",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "$ref": "#/components/schemas/LicenseStatus"
-                    },
-                    "error": {
-                      "type": "null"
-                    }
-                  },
-                  "required": ["data", "error"]
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Not a valid license key",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "401": {
-            "description": "No valid session",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Only owners and admins can enter the key",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Error"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Cloud instances take no license key",
             "content": {
               "application/json": {
                 "schema": {

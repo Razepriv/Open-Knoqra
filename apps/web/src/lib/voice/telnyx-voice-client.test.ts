@@ -82,6 +82,19 @@ describe('TelnyxVoiceClient', () => {
     });
   });
 
+  it('asks Telnyx to ring the phones too only when the server says every phone can answer', async () => {
+    for (const [ringPhones, pushWhenActive] of [
+      [true, true],
+      [false, false],
+      [undefined, false],
+    ] as const) {
+      const h = harness();
+      const client = new TelnyxVoiceClient({ loadSdk: async () => ({ TelnyxRTC: h.Ctor }) });
+      await client.connect({ provider: 'telnyx', token: 't', ringPhones });
+      expect(h.instance().options).toMatchObject({ pushWhenActive });
+    }
+  });
+
   it('fails connect_failed when the SDK reports an error', async () => {
     const h = harness('telnyx.error');
     const client = new TelnyxVoiceClient({ loadSdk: async () => ({ TelnyxRTC: h.Ctor }) });

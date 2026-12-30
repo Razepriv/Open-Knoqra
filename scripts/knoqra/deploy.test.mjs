@@ -107,7 +107,7 @@ describe('pnpm knoqra deploy --dry-run', () => {
       '$ cd apps/api && pnpm exec wrangler deploy -c wrangler.selfhost.jsonc',
       'API secrets',
       '$ cd apps/api && pnpm exec wrangler secret bulk <secrets-file> -c wrangler.selfhost.jsonc',
-      'Would set: BETTER_AUTH_SECRET, BETTER_AUTH_URL, CREDENTIALS_MASTER_KEY, TELNYX_PUBLIC_KEY, RESEND_API_KEY, EMAIL_FROM, AI_API_KEY, KNOQRA_LICENSE_KEY',
+      'Would set: BETTER_AUTH_SECRET, BETTER_AUTH_URL, CREDENTIALS_MASTER_KEY, TELNYX_PUBLIC_KEY, RESEND_API_KEY, EMAIL_FROM, AI_API_KEY',
       'Build and deploy the Desk → https://app.example.com',
       '$ pnpm --filter @knoqra/web build',
       'Would delete the *.map files under apps/web/dist',
@@ -117,7 +117,6 @@ describe('pnpm knoqra deploy --dry-run', () => {
       '/api/health: 200',
       'Next steps',
       '1. Open the Desk at https://app.example.com and sign up.',
-      'The license key is set',
       'Settings › Connectors',
       'Setup page',
       'https://api.example.com/webhooks/telnyx',
@@ -353,7 +352,6 @@ describe('deploy helpers', () => {
         CONNECTORS: 'plivo',
         EMAIL_FROM: '',
         AI_PROVIDER: 'mock',
-        KNOQRA_LICENSE_KEY: '',
       }),
     );
     assert.deepEqual(Object.keys(minimal), [

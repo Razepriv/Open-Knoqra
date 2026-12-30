@@ -1,4 +1,4 @@
-import { PUSH_WHEN_ACTIVE, RINGBACK_URL, RINGTONE_URL } from '../call-sounds';
+import { RINGBACK_URL, RINGTONE_URL } from '../call-sounds';
 import {
   type AnswerInput,
   type CallAudioStreams,
@@ -200,7 +200,8 @@ export class TelnyxVoiceClient implements VoiceClient {
         hangupOnBeforeUnload: false,
         ringtoneFile: this.options.ringtoneFile ?? RINGTONE_URL,
         ringbackFile: this.options.ringbackFile ?? RINGBACK_URL,
-        pushWhenActive: PUSH_WHEN_ACTIVE,
+        // Without it Telnyx pushes a call to no phone while this browser is signed in.
+        pushWhenActive: cred.ringPhones === true,
       });
       client.on('telnyx.notification', (payload) => this.onNotification(payload));
       await this.waitReady(client);

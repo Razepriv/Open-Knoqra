@@ -8,8 +8,10 @@ import {
 import { and, eq, inArray } from 'drizzle-orm';
 import { beforeAll, describe, expect, it } from 'vitest';
 import type { Env } from '../src/env';
+import type { ApiExtension } from '../src/extensions';
 import {
   issueTelnyxToken,
+  ringPhonesBesideDesk,
   selectVoiceProvider,
   VoiceUpstreamError,
 } from '../src/lib/voice-provider';
@@ -511,6 +513,37 @@ describe('voice token', () => {
     );
     expect(r.status).toBe(409);
     expect(((await r.json()) as Envelope<unknown>).error?.code).toBe('voice_not_configured');
+  });
+});
+
+describe('ringPhonesBesideDesk', () => {
+  const ask = (...extensions: ApiExtension[]) =>
+    withAppDb((db) => ringPhonesBesideDesk(db, { EXTENSIONS: extensions } as unknown as Env, orgB));
+
+  it('is no without an edition that has phones, and follows the one that does', async () => {
+    expect(await withAppDb((db) => ringPhonesBesideDesk(db, {} as Env, orgB))).toBe(false);
+    expect(await ask({ name: 'no-phones' })).toBe(false);
+    const asked: string[] = [];
+    const phones = (answer: boolean): ApiExtension => ({
+      name: 'phones',
+      ringPhonesBesideDesk: async (_tx, _env, orgId) => {
+        asked.push(orgId);
+        return answer;
+      },
+    });
+    expect(await ask(phones(false))).toBe(false);
+    expect(await ask({ name: 'no-phones' }, phones(true))).toBe(true);
+    expect(asked).toEqual([orgB, orgB]);
+  });
+
+  it('answers no when the read fails, so signing in to the line still works', async () => {
+    const failing: ApiExtension = {
+      name: 'failing',
+      ringPhonesBesideDesk: async () => {
+        throw new Error('devices unreadable');
+      },
+    };
+    expect(await ask(failing)).toBe(false);
   });
 });
 

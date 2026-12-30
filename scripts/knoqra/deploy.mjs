@@ -12,7 +12,6 @@ import {
   CONFIG_FILE_NAME,
   connectorsOf,
   HYPERDRIVE_NAME,
-  LICENSE_START_URL,
   originsOf,
   SetupError,
   secretStrings,
@@ -59,7 +58,6 @@ export function workerSecrets(values) {
     secrets.EMAIL_FROM = values.EMAIL_FROM;
   }
   if (values.AI_API_KEY && values.AI_PROVIDER === 'openai') secrets.AI_API_KEY = values.AI_API_KEY;
-  if (values.KNOQRA_LICENSE_KEY) secrets.KNOQRA_LICENSE_KEY = values.KNOQRA_LICENSE_KEY;
   return secrets;
 }
 
@@ -359,13 +357,8 @@ function nextSteps(ctx) {
   const connectors = connectorsOf(values);
   ui.step('Next steps');
   ui.text(`1. Open the Desk at ${origins.desk} and sign up.`);
-  if (values.KNOQRA_LICENSE_KEY) ui.text('2. The license key is set, so the Desk opens unlocked.');
-  else {
-    ui.text('2. Paste your license key on the license screen. To get one, star the KNOQRA');
-    ui.text(`   repository on GitHub, then open ${LICENSE_START_URL}`);
-  }
-  ui.text('3. Connect your provider account in Settings › Connectors.');
-  ui.text('4. Follow the Setup page to add phone numbers and WhatsApp.');
+  ui.text('2. Connect your provider account in Settings › Connectors.');
+  ui.text('3. Follow the Setup page to add phone numbers and WhatsApp.');
   if (connectors.includes('telnyx')) {
     ui.info(`Telnyx webhooks go to ${origins.api}/webhooks/telnyx (the Desk shows each`);
     ui.info("connection's exact URL).");

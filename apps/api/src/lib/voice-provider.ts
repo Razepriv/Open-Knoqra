@@ -91,6 +91,31 @@ export async function loadVoiceChoice(
 }
 
 /**
+ * Whether a browser signing in should ask the provider to ring the workspace's phones too
+ * (ApiExtension.ringPhonesBesideDesk). Never throws: a failed read must not cost anyone their phone
+ * line, so it answers no and calls ring as if there were no phones.
+ */
+export async function ringPhonesBesideDesk(
+  db: Database,
+  env: Env,
+  orgId: string,
+): Promise<boolean> {
+  const asked = (env.EXTENSIONS ?? []).filter((e) => e.ringPhonesBesideDesk);
+  if (asked.length === 0) return false;
+  try {
+    return await withTenant(db, orgId, async (tx) => {
+      for (const extension of asked) {
+        if (await extension.ringPhonesBesideDesk?.(tx, env, orgId)) return true;
+      }
+      return false;
+    });
+  } catch (error) {
+    logger.warn('voice.ring_phones_read_failed', { orgId, error });
+    return false;
+  }
+}
+
+/**
  * A workspace on the fake provider gets the development starter credit, only where this deployment
  * runs the fake provider (never on KNOQRA Cloud outside local development and tests).
  */

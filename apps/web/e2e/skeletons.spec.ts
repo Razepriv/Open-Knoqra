@@ -104,7 +104,7 @@ class Gate {
   }
 }
 
-// The shell draws itself once it knows the session and the edition (the license check), so a
+// The shell draws itself once it knows the session and the edition, so a
 // self-hosted instance never flashes the Desk: both belong to the session phase, not page data.
 const isSession = (url: URL) =>
   url.pathname === '/api/auth/get-session' || url.pathname === '/api/v1/license';

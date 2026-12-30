@@ -110,6 +110,14 @@ describe('a dead phone line is never silent', () => {
     expect(screen.queryByRole('alert')).toBeNull();
   });
 
+  it('hands the line what the server says about ringing the phones too', async () => {
+    const plain = token();
+    mint.mockResolvedValue({ ...plain, data: { data: { ...plain.data.data, ringPhones: true } } });
+    renderDesk();
+    await waitFor(() => expect(screen.getByTestId('line').textContent).toBe('ready'));
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({ ringPhones: true }));
+  });
+
   it('shows the banner when the voice token cannot be minted, and logs no token', async () => {
     mint.mockResolvedValue(refused(401));
     renderDesk();

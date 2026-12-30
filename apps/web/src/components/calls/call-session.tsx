@@ -608,7 +608,11 @@ export function CallSessionProvider({
       },
     });
     try {
-      await client.connect({ provider: token.provider, token: token.token });
+      await client.connect({
+        provider: token.provider,
+        token: token.token,
+        ringPhones: token.ringPhones,
+      });
     } catch (caught) {
       warn('The phone line is offline: it could not connect.', {
         code: caught instanceof VoiceError ? caught.code : null,

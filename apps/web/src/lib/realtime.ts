@@ -1,4 +1,9 @@
-import { type QueryClient, useQueryClient } from '@tanstack/react-query';
+import {
+  type QueryClient,
+  type QueryFilters,
+  type QueryKey,
+  useQueryClient,
+} from '@tanstack/react-query';
 import { useEffect, useState } from 'react';
 import { meQueryKey } from './api';
 import {
@@ -146,31 +151,48 @@ function isStale(queryClient: QueryClient, data: CallLike, active: CallLike | nu
   return callStateRank(data.state) < known;
 }
 
+/** The call in progress and each call read by its id, but not the lists or the pre-call checks. */
+const callRecords: QueryFilters = {
+  queryKey: callsRoot,
+  predicate: (query) => query.queryKey.length === activeCallKey.length,
+};
+
 /**
- * Drops a read of the call in progress that is still on its way, before asking again. Its answer
- * may be from before the call rang, and invalidating alone would keep it: React Query restarts a
- * running read only when the query already has data, which the page's first read does not.
+ * Drops any read of these calls still on its way. Always invalidate the same calls next, or the
+ * dropped read is never made. Its answer may be from before the call rang, moved or ended, and
+ * invalidating alone would keep it: React Query restarts a running read only when the query already
+ * has data, which a first read does not.
  */
-function dropActiveCallRead(queryClient: QueryClient): void {
-  void queryClient.cancelQueries({ queryKey: activeCallKey });
+function dropReads(queryClient: QueryClient, calls: QueryFilters): void {
+  void queryClient.cancelQueries(calls);
+}
+
+/**
+ * After a write: a read still on its way would put its older answer over it, so ask again instead.
+ * The query has data by now, so invalidating restarts the read (cancelling would undo the write).
+ */
+function restartRead(queryClient: QueryClient, queryKey: QueryKey): void {
+  if (queryClient.isFetching({ queryKey }) > 0) void queryClient.invalidateQueries({ queryKey });
 }
 
 function applyCall(queryClient: QueryClient, data: unknown): void {
   if (!isCall(data)) {
-    dropActiveCallRead(queryClient);
+    dropReads(queryClient, callRecords);
     void queryClient.invalidateQueries({ queryKey: callsRoot });
     return;
   }
   const active = queryClient.getQueryData<CallLike | null>(activeCallKey);
   // Every member of the workspace hears every call. Another member's call only refreshes the
-  // lists; while we do not know who is signed in, the active call is asked of the server instead.
+  // lists; while we do not know who is signed in, the call is asked of the server instead.
   // A call of mine that someone else took (they answered it first) is asked again too, so its
   // incoming dialog stops ringing here.
   const me = signedInUserId(queryClient);
   if (data.userId !== me) {
     if (me === undefined || active?.id === data.id) {
-      dropActiveCallRead(queryClient);
-      void queryClient.invalidateQueries({ queryKey: activeCallKey });
+      for (const queryKey of [activeCallKey, callKey(data.id)]) {
+        dropReads(queryClient, { queryKey });
+        void queryClient.invalidateQueries({ queryKey });
+      }
     }
     void queryClient.invalidateQueries({ queryKey: callsListRoot });
     return;
@@ -183,12 +205,9 @@ function applyCall(queryClient: QueryClient, data: unknown): void {
   } else {
     queryClient.setQueryData(activeCallKey, data);
   }
-  // A read still on its way would put its older answer over this one: ask again instead. The query
-  // has data by now, so invalidating restarts the read (cancelling it would undo the write).
-  if (queryClient.isFetching({ queryKey: activeCallKey }) > 0) {
-    void queryClient.invalidateQueries({ queryKey: activeCallKey });
-  }
+  restartRead(queryClient, activeCallKey);
   queryClient.setQueryData(callKey(data.id), data);
+  restartRead(queryClient, callKey(data.id));
   void queryClient.invalidateQueries({ queryKey: callsListRoot });
 }
 
@@ -278,10 +297,11 @@ export interface StartRealtimeOptions {
  * reconnect, since events may have been missed. Returns a function that stops it.
  *
  * The page's first reads usually answer before the socket opens, and a frame sent in between never
- * arrives. So the first open refetches the call in progress: a call that started ringing in that
- * gap would otherwise never ring here, since nothing polls while no call is live. The other caches
- * are not read twice on every page load for that gap. A first open that only came after failed
- * attempts may have missed seconds of frames, so it refetches everything, as a reconnect does.
+ * arrives. So the first open refetches the call in progress and the call on screen: a call that
+ * started ringing in that gap would otherwise never ring here, and one that ended in it would stay
+ * on screen, since nothing polls once the socket is open. The other caches are not read twice on
+ * every page load for that gap. A first open that only came after failed attempts may have missed
+ * seconds of frames, so it refetches everything, as a reconnect does.
  */
 export function startRealtime(options: StartRealtimeOptions): () => void {
   const { url, queryClient, WebSocketCtor, onStatus } = options;
@@ -306,7 +326,7 @@ export function startRealtime(options: StartRealtimeOptions): () => void {
       if (stopped) return;
       backoff = BACKOFF_START_MS;
       onStatus('open');
-      dropActiveCallRead(queryClient);
+      dropReads(queryClient, callRecords);
       if (missedFrames) {
         void queryClient.invalidateQueries({ queryKey: callsRoot });
         void queryClient.invalidateQueries({ queryKey: walletKey });
@@ -314,7 +334,7 @@ export function startRealtime(options: StartRealtimeOptions): () => void {
         refreshInbox(queryClient);
         tellExtensions({ type: 'reconnected', queryClient });
       } else {
-        void queryClient.invalidateQueries({ queryKey: activeCallKey });
+        void queryClient.invalidateQueries(callRecords);
       }
       missedFrames = false;
       stopPing();

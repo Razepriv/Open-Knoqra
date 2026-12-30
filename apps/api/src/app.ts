@@ -1,5 +1,4 @@
 import { OpenAPIHono } from '@hono/zod-openapi';
-import { LICENSE_PUBLIC_KEY } from '@knoqra/core';
 import type { ErrorHandler } from 'hono';
 import { createMiddleware } from 'hono/factory';
 import { HTTPException } from 'hono/http-exception';
@@ -22,7 +21,6 @@ import {
   sessionSecretLimit,
 } from './lib/rate-limit';
 import { redactPath } from './lib/redact-path';
-import { createLicenseChecker } from './license/status';
 import { mountMcp } from './mcp/routes';
 import { authBodyLimit } from './middleware/auth-body-limit';
 import { healthCors } from './middleware/health-cors';
@@ -45,7 +43,7 @@ import { dialSessions } from './routes/dial-sessions';
 import { emailUnsubscribe } from './routes/email-unsubscribe';
 import { health } from './routes/health';
 import { healthDeep } from './routes/health-deep';
-import { licenseGate, licenseRoutes } from './routes/license';
+import { edition } from './routes/license';
 import { me } from './routes/me';
 import { media, mediaFile } from './routes/media';
 import { messageSearch } from './routes/message-search';
@@ -156,7 +154,7 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   for (const extension of extensions) extension.webhooks?.(app);
   app.route('/', webhooks);
 
-  // Extension pages with no session (for example the cloud's license key issuing pages).
+  // Extension pages with no session (for example the cloud's team invitations).
   for (const extension of extensions) extension.publicRoutes?.(app);
 
   // The newsletter's signed unsubscribe link: no session, limited per address like the auth routes.
@@ -201,9 +199,6 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   // Before the session chain: upgrade and Origin checks need no database (see routes/realtime.ts).
   app.use(REALTIME_PATH, realtimeGuard);
   app.use('/api/v1/*', requestDb, requestAuth, tenant());
-  // A self-hosted instance answers 403 license_required until a valid key is set (routes/license.ts).
-  const licenseChecker = createLicenseChecker(LICENSE_PUBLIC_KEY);
-  app.use('/api/v1/*', licenseGate(licenseChecker));
   // Durable per-user and per-organization limits. After tenant(), which supplies the keys, and
   // before the route handlers, so a limited dial makes no call row, reserve or lock.
   app.on('POST', ['/api/v1/calls', '/api/v1/calls/:id/answer'], rateLimit(RULES.dial));
@@ -252,7 +247,7 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   // Extension guards on core session routes: after the limits above, before the routes below.
   for (const extension of extensions) extension.sessionGuards?.(app);
   app.route('/', me);
-  app.route('/', licenseRoutes(licenseChecker));
+  app.route('/', edition);
   app.route('/', prefs);
   app.route('/', contactImport);
   app.route('/', contacts);
@@ -288,7 +283,7 @@ export function createApp(extensions: readonly ApiExtension[] = []): OpenAPIHono
   app.route('/', devFakeVoice);
   app.route('/', devFakeProvider);
   app.route('/', realtime);
-  // Extension session routes: after the tenant check and the license gate above.
+  // Extension session routes: after the tenant check above.
   for (const extension of extensions) extension.routes?.(app);
 
   app.doc31('/api/openapi.json', openApiDocConfig);

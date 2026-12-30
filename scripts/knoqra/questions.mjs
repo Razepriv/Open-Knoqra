@@ -8,9 +8,7 @@ import {
   directHost,
   isBase64Of32Bytes,
   isDomain,
-  isLicenseKeyShape,
   isPostgresUrl,
-  LICENSE_START_URL,
   normalizeDomain,
   normalizeSubdomain,
   originsOf,
@@ -89,7 +87,7 @@ function cloudflareFor(ctx) {
 
 async function cloudflareStep(ctx) {
   const { ui, values } = ctx;
-  ui.step('1/7  Cloudflare (hosting: Workers, Hyperdrive, Queues)');
+  ui.step('1/6  Cloudflare (hosting: Workers, Hyperdrive, Queues)');
   ui.info(
     'dash.cloudflare.com → My Profile → API Tokens → Create Token → "Edit Cloudflare Workers".',
   );
@@ -150,7 +148,7 @@ async function cloudflareStep(ctx) {
 
 async function postgresStep(ctx) {
   const { ui, values } = ctx;
-  ui.step('2/7  Postgres (the database)');
+  ui.step('2/6  Postgres (the database)');
   ui.info(
     'Any Postgres 15 or newer works. Neon (neon.tech) is recommended: free to start, no server.',
   );
@@ -196,7 +194,7 @@ async function postgresStep(ctx) {
 
 async function addressStep(ctx) {
   const { ui, values } = ctx;
-  ui.step('3/7  Address (where the Desk and the API live)');
+  ui.step('3/6  Address (where the Desk and the API live)');
   values.KNOQRA_ADDRESS = await choose(ctx, {
     id: 'KNOQRA_ADDRESS',
     label: 'Address',
@@ -264,7 +262,7 @@ async function addressStep(ctx) {
 
 async function providerStep(ctx) {
   const { ui, values } = ctx;
-  ui.step('4/7  Telephony provider');
+  ui.step('4/6  Telephony provider');
   values.CONNECTORS = await choose(ctx, {
     id: 'CONNECTORS',
     label: 'Provider',
@@ -292,7 +290,7 @@ async function providerStep(ctx) {
 
 async function emailStep(ctx) {
   const { ui, values } = ctx;
-  ui.step('5/7  Email (optional)');
+  ui.step('5/6  Email (optional)');
   ui.info('Password-reset mail goes through Resend (resend.com), with a verified sending domain.');
   ui.info('Without both values below, password-reset mail is not sent. Everything else works.');
   values.RESEND_API_KEY = await askValue(ctx, {
@@ -312,7 +310,7 @@ async function emailStep(ctx) {
 
 async function aiStep(ctx) {
   const { ui, values } = ctx;
-  ui.step('6/7  AI for Otto');
+  ui.step('6/6  AI for Otto');
   values.AI_PROVIDER = await choose(ctx, {
     id: 'AI_PROVIDER',
     label: 'AI',
@@ -348,25 +346,6 @@ async function aiStep(ctx) {
   } else {
     ui.ok('Otto will use the mock. Re-run setup any time to change it.');
   }
-}
-
-async function licenseStep(ctx) {
-  const { ui, values } = ctx;
-  ui.step('7/7  License key (optional here)');
-  ui.info('A self-hosted KNOQRA asks for a free license key before it unlocks. To get one:');
-  ui.info('  1. Star the KNOQRA repository on GitHub.');
-  ui.info(`  2. Open ${LICENSE_START_URL} and sign in with GitHub.`);
-  ui.info('  3. Copy the key the page shows.');
-  ui.info('You can also skip this and paste the key in the Desk after you sign up.');
-  ui.info('The key is not a software license: your rights to the code come from the AGPL-3.0.');
-  values.KNOQRA_LICENSE_KEY = await askValue(ctx, {
-    id: 'KNOQRA_LICENSE_KEY',
-    label: 'License key',
-    secret: true,
-    normalize: (v) => v.replace(/\s+/g, ''),
-    validate: (v) =>
-      isLicenseKeyShape(v) ? null : 'That is not a license key (it starts with KNOQRA-LICENSE-1.).',
-  });
 }
 
 function generateStep(ctx) {
@@ -437,7 +416,6 @@ export async function runSetup(deps) {
     providerStep,
     emailStep,
     aiStep,
-    licenseStep,
     generateStep,
   ];
   for (const step of steps) {

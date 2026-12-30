@@ -80,8 +80,8 @@ REVOKE UPDATE, DELETE ON number_quote FROM knoqra_app;
 REVOKE UPDATE, DELETE ON number_order FROM knoqra_app;
 GRANT UPDATE (status, provider_order_id, failure_code, updated_at) ON number_order TO knoqra_app;
 
--- Self-host licensing: instance_license is a one-row system table with no RLS (the blanket grant
--- above covers it); the key may be replaced but never deleted.
+-- instance_license is a one-row system table with no RLS, unused since license keys were removed
+-- (packages/db/src/schema/license.ts).
 REVOKE DELETE ON instance_license FROM knoqra_app;
 
 -- Messaging upgrade: attachments, reactions and US texting registrations are tenant tables with the

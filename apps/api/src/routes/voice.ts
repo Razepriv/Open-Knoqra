@@ -22,6 +22,7 @@ import {
   issueVoiceToken,
   loadConnection,
   loadVoiceChoice,
+  ringPhonesBesideDesk,
   selectVoiceProvider,
   VoiceUpstreamError,
 } from '../lib/voice-provider';
@@ -52,6 +53,10 @@ const VoiceTokenSchema = z
     provider: z.enum(['fake', 'telnyx', 'plivo']),
     token: z.string(),
     expiresAt: z.iso.datetime(),
+    ringPhones: z.boolean().optional().openapi({
+      description:
+        "Whether a browser or an open app signing in with this token should ask the provider to ring the workspace's phones too. Missing means no.",
+    }),
   })
   .openapi('VoiceToken');
 
@@ -337,13 +342,16 @@ export const voice = new OpenAPIHono<AppEnv>()
           'Voice credentials are not configured on this server.',
         );
       }
-      const token = await issueVoiceToken(db, c.env, tenant, choice.connection, masterKeyBase64);
+      const [token, ringPhones] = await Promise.all([
+        issueVoiceToken(db, c.env, tenant, choice.connection, masterKeyBase64),
+        ringPhonesBesideDesk(db, c.env, tenant.orgId),
+      ]);
       await auditVoiceAlone(db, tenant, {
         action: 'voice.token.create',
         outcome: 'allowed',
         metadata: { provider: token.provider },
       });
-      return ok(c, token, 200);
+      return ok(c, { ...token, ringPhones }, 200);
     } catch (error) {
       if (error instanceof VoiceUpstreamError) {
         return fail(c, 502, 'internal_error', 'The voice provider refused the request.');

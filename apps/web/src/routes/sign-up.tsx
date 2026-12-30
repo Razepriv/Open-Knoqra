@@ -119,7 +119,7 @@ function SignUp() {
   return (
     <AuthLayout
       headline="Your business number, on the web and on your phone."
-      lede="Calls, texts and WhatsApp for your whole team, with every contact's history in one calm place."
+      lede="Calls, texts and WhatsApp in one calm place, with every contact's history."
       eyebrow={invite ? 'Join your team' : 'Create your workspace'}
       title="Start with your name"
       footer={

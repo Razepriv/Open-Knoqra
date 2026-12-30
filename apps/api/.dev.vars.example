@@ -33,7 +33,5 @@ CREDENTIALS_MASTER_KEY=replace-me-with-openssl-rand-base64-32
 # SENTRY_TRACES_SAMPLE_RATE=
 # POSTHOG_KEY=
 # POSTHOG_HOST=
-# Edition: local dev runs without the license screen (wrangler.jsonc). Uncomment to try it.
+# Edition: local dev runs as cloud (wrangler.jsonc). Uncomment to run as a self-hosted instance.
 # KNOQRA_EDITION=selfhost
-# Self-host only, optional: the license key, instead of entering it in the Desk.
-# KNOQRA_LICENSE_KEY=

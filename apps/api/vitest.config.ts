@@ -35,7 +35,7 @@ const testBindings = {
   FAKE_WEBHOOK_SECRET: 'test-only-fake-webhook-secret',
   // Test-only, non-secret: 32 bytes of the repeating pattern 0x01..0x20, base64. Never a real key.
   CREDENTIALS_MASTER_KEY: 'AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=',
-  // Tests run without the license screen; license tests set `selfhost` themselves.
+  // Tests run as the cloud edition; tests of a self-hosted instance set `selfhost` themselves.
   KNOQRA_EDITION: 'cloud',
   // Test-only: lets tests break fixtures the app role may not touch. Worker code never reads it.
   MIGRATION_DATABASE_URL,

@@ -22,6 +22,11 @@ export class VoiceError extends Error {
 export interface VoiceCredential {
   provider: VoiceProvider;
   token: string;
+  /**
+   * Ask the provider to ring the workspace's phones for an incoming call while this browser is
+   * signed in. The server says so (`ringPhones` in the voice token) only when every phone can answer.
+   */
+  ringPhones?: boolean | undefined;
 }
 
 export interface DialInput {

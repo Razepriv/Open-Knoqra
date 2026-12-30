@@ -47,8 +47,6 @@ export const ERROR_CODES = [
   'quote_invalid',
   'connector_conflict',
   'rate_unavailable',
-  'license_required',
-  'license_invalid',
   'invalid_password',
   // Account deletion with two-factor on: no code from the authenticator app or backup code was
   // given, or it is not right (routes/me.ts).

@@ -6,7 +6,6 @@ import { dirname, join } from 'node:path';
 
 export const ACCOUNT_ID = '0123456789abcdef0123456789abcdef';
 export const TELNYX_KEY = Buffer.alloc(32, 3).toString('base64');
-export const LICENSE_KEY = 'KNOQRA-LICENSE-1.eyJ2IjoxfQ.c2lnbmF0dXJl';
 
 /** A base API config like apps/api/wrangler.jsonc, with an env block that must not leak. */
 export const API_BASE = `{
@@ -98,7 +97,6 @@ export function fullSettings(overrides = {}) {
     AI_API_KEY: 'sk-ai-SECRET-0003',
     AI_MODEL: 'example-model',
     AI_BASE_URL: 'https://ai.example.com/v1',
-    KNOQRA_LICENSE_KEY: LICENSE_KEY,
     BETTER_AUTH_SECRET: Buffer.alloc(32, 1).toString('base64'),
     CREDENTIALS_MASTER_KEY: Buffer.alloc(32, 2).toString('base64'),
     KNOQRA_APP_DB_PASSWORD: 'abcdef0123456789abcdef0123456789abcdef0123456789',
@@ -115,7 +113,6 @@ export function secretsIn(settings) {
     'pg/owner-SECRET',
     settings.RESEND_API_KEY,
     settings.AI_API_KEY,
-    settings.KNOQRA_LICENSE_KEY,
     settings.BETTER_AUTH_SECRET,
     settings.CREDENTIALS_MASTER_KEY,
     settings.KNOQRA_APP_DB_PASSWORD,
